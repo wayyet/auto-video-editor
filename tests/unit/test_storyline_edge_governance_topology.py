@@ -205,7 +205,7 @@ def test_storyline_barrier_shapes_locked() -> None:
     """约简后屏障形状锁定(2026-11-14 依赖约简阶段1;只锁 storyline 段,不耦合外层 fan-in)。
 
     BGM/转场/GAT 三道屏障已缩为单源普通边(GV→SB、SB→RTR、RTR→GAT,
-    形状由 wiring 的 NEIGHBORS 表锁定);屏障只剩 PTP 两源与 PTAT 双源。
+    形状由 wiring 的 NEIGHBORS 表锁定);当前锁定 PTP、GS、分组预热与 PTAT 屏障。
     """
     g = _build()
     barriers = {(frozenset(s), t) for s, t in getattr(g, "waiting_edges", set())}
@@ -213,6 +213,10 @@ def test_storyline_barrier_shapes_locked() -> None:
     assert storyline_barriers == {
         (frozenset({_RTR, _TXT}), _PTP),      # 2026-11-14 依赖约简:六源缩两源
         (frozenset({_STR, _WT}), _GS),        # 2026-11-14 阶段5:检索并行汇入(每轮必跑)
+        (
+            frozenset({"storyline_filter_clips", "prewarm_subtitle_scout"}),
+            _GC,
+        ),
         (frozenset({_PTP, _GAT}), _PTAT),     # AI 开:基础时间线 + AI 转场
     }
     # D10 语义更新(2026-11-14 阶段5):STR/WT 均为每轮必跑节点,合法作为

@@ -28,6 +28,8 @@ ROOT = Path(__file__).resolve().parents[2]
 FLAG_ENV_NAMES = (
     "STORYLINE_ENABLE_WEB_TOPIC",
     "STORYLINE_ENABLE_AI_TRANSITION",
+    "EN_TTS_SPLIT_ENABLED",
+    "SUBTITLE_SCOUT_PREWARM_ENABLED",
 )
 
 _PROBE = r"""
@@ -38,6 +40,8 @@ from storyline_capabilities import ai_transition_client as c
 print(json.dumps({
     "STORYLINE_ENABLE_WEB_TOPIC": config.STORYLINE_ENABLE_WEB_TOPIC,
     "STORYLINE_ENABLE_AI_TRANSITION": config.STORYLINE_ENABLE_AI_TRANSITION,
+    "EN_TTS_SPLIT_ENABLED": config.EN_TTS_SPLIT_ENABLED,
+    "SUBTITLE_SCOUT_PREWARM_ENABLED": config.SUBTITLE_SCOUT_PREWARM_ENABLED,
     "client.ENABLE_AI_TRANSITION": c.ENABLE_AI_TRANSITION,
 }))
 """
@@ -62,6 +66,8 @@ def test_flags_default_to_on_and_ai_copies_agree() -> None:
     got = _probe()
     assert got["STORYLINE_ENABLE_WEB_TOPIC"] is True
     assert got["STORYLINE_ENABLE_AI_TRANSITION"] is True
+    assert got["EN_TTS_SPLIT_ENABLED"] is True
+    assert got["SUBTITLE_SCOUT_PREWARM_ENABLED"] is True
     assert got["client.ENABLE_AI_TRANSITION"] is True
     assert got["STORYLINE_ENABLE_AI_TRANSITION"] == got["client.ENABLE_AI_TRANSITION"]
 
@@ -72,6 +78,8 @@ def test_zero_turns_each_flag_off_including_both_ai_copies(off_value: str) -> No
     assert got == {
         "STORYLINE_ENABLE_WEB_TOPIC": False,
         "STORYLINE_ENABLE_AI_TRANSITION": False,
+        "EN_TTS_SPLIT_ENABLED": False,
+        "SUBTITLE_SCOUT_PREWARM_ENABLED": False,
         "client.ENABLE_AI_TRANSITION": False,
     }
 

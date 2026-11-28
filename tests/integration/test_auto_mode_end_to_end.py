@@ -68,7 +68,7 @@ def _make_state(**overrides: Any) -> dict:
     return base
 
 
-def _write_load_media_artifact(outputs_root: Path) -> Path:
+def _write_load_media_artifact(outputs_root: Path, video_path: Path) -> Path:
     out = outputs_root / "storyline" / "load_media.json"
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(
@@ -77,8 +77,8 @@ def _write_load_media_artifact(outputs_root: Path) -> Path:
                 "media": [
                     {
                         "media_id": "media_0001",
-                        "path": "test.mp4",
-                        "file_uri": "file:///test.mp4",
+                        "path": str(video_path),
+                        "file_uri": video_path.as_uri(),
                         "media_type": "video",
                         "metadata": {
                             "duration_ms": 60000,
@@ -138,14 +138,14 @@ def _write_split_shots_artifact(outputs_root: Path) -> Path:
 
 
 def test_load_media_then_split_shots_then_qa_gate_chain(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, tiny_video: Path
 ) -> None:
     """plan §2.2 拓扑片段:LM → SS → qa_gate(空 plan 路径)。"""
     monkeypatch.setenv("STORYLINE_MODE", "auto")
 
     outputs_root = tmp_path / "out"
     state = _make_state(_outputs_root=str(outputs_root))
-    state["video_input_path"] = "test.mp4"
+    state["video_input_path"] = str(tiny_video)
 
     # 1. load_media
     from nodes.storyline.node_load_media import storyline_load_media_node
@@ -155,13 +155,13 @@ def test_load_media_then_split_shots_then_qa_gate_chain(
         "load_media_done" in t for t in delta["status_log"]
     )
 
-    # 2. split_shots:写假 media 让 split 能跑通;此处 stub 让产物路径即可
+    # 2. split_shots:用共享 fixture 的真实临时视频让切镜链路实际运行
     media_artifact = delta["storyline_media_artifact"]
-    _write_load_media_artifact(outputs_root)
+    _write_load_media_artifact(outputs_root, tiny_video)
 
     from nodes.storyline.node_split_shots import storyline_split_shots_node
     state.update(delta)
-    state["storyline_media_artifact"] = _write_load_media_artifact(outputs_root)
+    state["storyline_media_artifact"] = _write_load_media_artifact(outputs_root, tiny_video)
     delta = storyline_split_shots_node(state)
     assert "storyline_shots_artifact" in delta
 

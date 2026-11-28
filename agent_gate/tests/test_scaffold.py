@@ -42,7 +42,10 @@ def test_init_writes_expected_files(tmp_path):
     assert srv["timeout"] == 150000
     assert srv["env"]["AGENT_GATE_REPO_ROOT"] == FIX.resolve().as_posix()
     assert FIX.resolve().as_posix() in srv["env"]["PYTHONPATH"].split(os.pathsep)
-    assert "\\" not in json.dumps([srv["command"], *srv["args"], srv["env"]])      # 全是正斜杠
+    assert all(
+        "\\" not in value
+        for value in [srv["command"], *srv["args"], *srv["env"].values()]
+    )
     assert Path(srv["command"]).exists()
 
     assert (ops / "CLAUDE.md").read_text(encoding="utf-8") == RULES_TEXT

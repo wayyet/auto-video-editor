@@ -79,6 +79,15 @@ python -m pip install --upgrade pip
 python -m pip install -r requirements.txt
 ```
 
+Linux 复用原有虚拟环境，不新建 venv、不自动安装系统包：
+
+```bash
+export AVE_LINUX_VENV="$HOME/.venvs/auto-video-editor-linux-py314"
+./scripts/check_linux_env.sh
+# 仅在需要补齐 Python 依赖时显式执行，安装目标仍是上述 venv
+./scripts/check_linux_env.sh --install-deps
+```
+
 ### 2.3 验证安装
 
 ```powershell
@@ -120,6 +129,18 @@ $env:POSTGRES_URI = "postgresql://postgres:devpass@localhost:5432/video_workflow
 $env:WORKFLOW_ENV = "production"
 .\.venv\Scripts\python.exe -m pytest tests\integration\test_postgres_checkpointer.py -v
 ```
+
+Linux 默认复用 `ave-linux-test-pg` / `ave-linux-test-pgdata`，生产库名沿用 `video_workflow`，测试基库为 `video_workflow_linux_test`：
+
+```bash
+./scripts/start_postgres.sh
+./scripts/start_postgres.sh status
+./scripts/stop_postgres.sh
+# 只删除容器，数据卷永远保留
+./scripts/stop_postgres.sh --remove
+```
+
+Docker socket 需要 sudo 时显式设置 `AVE_DOCKER_USE_SUDO=1`；脚本不会启动系统服务或修改用户组。完整测试入口为 `./scripts/run_tests_linux.sh all`，固定使用原 venv，并且不通过 deselect 掩盖失败。
 
 如需永久设置当前 Windows 用户的 `POSTGRES_URI`，可执行：
 
@@ -236,6 +257,16 @@ New-Item -ItemType Directory -Force -Path inputs | Out-Null
 .\stop_production.ps1 -WhatIf                # 只打印计划,零副作用
 ```
 
+Linux 入口与 Windows 的生命周期语义一致，但固定调用原 venv：
+
+```bash
+./start_production.sh --what-if
+./start_production.sh --thread-id video-001 --postgres-uri 'postgresql://postgres:devpass@127.0.0.1:5432/video_workflow'
+./stop_production.sh
+```
+
+Linux 脚本保证 Python 编排、监控和 PostgreSQL 生命周期可运行；剪映 GUI/UI 自动化仍沿用 Windows 依赖与 fail-closed 行为，不等同于无头剪映完整替代。
+
 > **所有权口径**:启动时若 `:7860` 已被健康的监控服务占用,脚本会**复用**它
 > (不启第二个进程),PID 文件(`logs\monitor_pids_*.json`)标记 `reused=true`。
 > `stop_production.ps1` 遇到 `reused=true` 时**既不按 PID kill、也不走命令行兜底** ——
@@ -317,6 +348,33 @@ python -m agent_gate resume --thread-id drive-20261105-001 --outputs-root output
   --checkpoint "<status 返回的 checkpoint>" --value true
 ```
 
+**Qoder CLI(可选)**:
+
+```powershell
+# 先确认入口:必须输出版本号;qoder 可能是 Qoder Desktop,不要用它替代 qodercli
+qodercli --version
+qodercli --list-models
+
+# 无人值守认证(也可复用本机 qodercli 登录态)
+$env:QODER_PERSONAL_ACCESS_TOKEN = "<PAT>"
+# 可选:显式指定 CLI 路径
+$env:AGENT_GATE_QODER_BIN = "C:\Users\wayyet\.qoder\bin\qodercli\qodercli.exe"
+
+# 创建台 /console 的「Agent 智能体」下拉框选择 qoder-cli
+
+# Agent Gate 操作员模式
+python -m agent_gate drive `
+  --thread-id drive-qoder-001 `
+  --outputs-root outputs `
+  --agent qoder `
+  --project-dir "E:\Documents\kuaishou\video-ops" `
+  --video "E:\Documents\kuaishou\video-ops\inputs\30s.mp4"
+```
+
+`qoder-cli` 每次调用使用无工具、无 MCP、无会话持久化的 `qodercli -p`;`qoder`
+操作员只加载项目 `.mcp.json` 的 `video-agent` MCP,并禁用内置工具与 `human_resume`。
+PAT 只通过服务进程环境传递,不要写入 `.mcp.json`、运行记录或仓库。
+
 > ⚠️ **恢复语义不混用**(ADR-2026-11-04):入口 A 启动的运行只能由
 > `scripts\resume_workflow.py` 恢复;入口 B(agent_gate worker)启动的运行只能由
 > `agent_gate resume` 恢复。两者共享 PostgreSQL checkpoint 与事件表,但不共享控制状态。
@@ -348,7 +406,8 @@ python -m agent_gate resume --thread-id drive-20261105-001 --outputs-root output
 4. 点「创建并运行工作流」—— 服务端生成 `console-<12hex>` thread_id,
    视频落盘 `outputs/<thread_id>/inputs/`,写 `initial_state.json`
    (提示词只进 `storyline_targets.user_request/script_request`,绝不写 `query`),
-   以 `--llm-backend`(来自服务端 `CONSOLE_LLM_BACKEND`,不接受浏览器指定)启动子进程;
+   以 `--llm-backend`(浏览器显式选择 `claude-cli` / `mcode-cli` / `qoder-cli`,
+   未选择时使用服务端 `CONSOLE_LLM_BACKEND`)启动子进程;
 5. 页面自动订阅既有 SSE 显示节点事件;「查看完整监控」跳转 `/?thread_id=`(自动订阅)。
 
 约束与安全:
@@ -463,7 +522,7 @@ async def main():
 
 ### 4.3 心跳监控
 
-编排进程启动时 `build_graph()` 自动调用 `start_heartbeat()`(后台 daemon 线程,默认 10s 写一次时间戳到 `C:\ProgramData\VideoWorkflow\heartbeat.txt`)。
+编排进程启动时 `build_graph()` 自动调用 `start_heartbeat()`(后台 daemon 线程,默认 10s 写一次时间戳)。Windows 默认 `C:\ProgramData\VideoWorkflow\heartbeat.txt`；Linux 默认 `${XDG_STATE_HOME:-$HOME/.local/state}/auto-video-editor/heartbeat.txt`，可用 `AVE_HEARTBEAT_FILE` 覆盖。
 
 注册外部监控:
 
@@ -525,7 +584,10 @@ result = await resume_all_pending(
 Week 5 把 `node_16_translate_subtitles`(翻译 + interrupt + 写 SRT 三合一)拆成两个独立节点;
 2026-10 调序后英文线又补了 `node_08b` / `node_10b`,关卡③ 的挂载点后移到 `node_10b` 之后
 (历史:2026-11-15 第六期已把关卡③ `node_checkpoint3_layout_review` 整体删除,
-条件边改 `node_10b` 直连 `node_17`,布局自动检测一并下线——下图已是删除后的拓扑):
+布局自动检测一并下线。2026-11 节点调序后,`node_10b` 与 `node_17a` 在列表屏障汇入 `node_17`):
+
+字幕侦察已前移为 `prewarm_subtitle_scout`:由 `storyline_split_shots` 触发,与
+`storyline_understand_clips` 并行,只读源视频;`node_08` 优先使用 `subtitle_scout_report`,缺失或失败时现场侦察。
 
 ```
 bridge_snapshot2
@@ -533,20 +595,25 @@ bridge_snapshot2
   │                                      → node_15_localize_covers_en ───────────┐
   └─→ [英文线] fork_draft_for_english_branch                                    │
                → node_16a_translate_and_check                                     │
-               → node_08b_add_subtitles_en    (英文字幕写入英文分支草稿)          │
-               → node_10b_inject_text_fx_en   (英文花字)                           │
-               → node_17_inject_english_tts ──────────────────────────────────────┤
+                 ├→ node_08b_add_subtitles_en → node_10b_inject_text_fx_en ───────┤
+                 └→ node_17a_synthesize_english_tts(预合成,不碰草稿) ──────────────┤
+                                                                  [10b,17a] → node_17_inject_english_tts ─┤
                                                                                 ▼
      ⇒ node_09_inject_fx(汇合屏障:15 与 17 都完成才触发,只触发一次)
-     → node_11_inject_sticker → node_12_human_add_bgm ⏸ interrupt("②")
+     → node_11_inject_sticker → node_09b_inject_opening_hook
+     → node_12_human_add_bgm ⏸ interrupt("②")
      → node_13_adjust_volume → join_before_delivery(交付前 QA 闸门)→ END
 ```
 
 - **`node_16a_translate_and_check`**:翻译 + 写 marker + 写 `state["subtitle_segments_en"]` + 写 SRT,**不调 interrupt**(Week 5 计划 §2.1 "关键发现①")。完全幂等,resume 重放由 `_marker_exists` 守住。历史:曾在此做布局检测(产出 `layout_issues` 等供关卡③人工复核),2026-11-15 随关卡③删除一并下线,本节点回归纯翻译职责。
 - **`node_08b_add_subtitles_en`**:把英文字幕写进英文分支草稿。此前英文草稿里没有任何文本素材,整表替换 `materials.texts`,天然幂等。
-- **`node_10b_inject_text_fx_en`**:英文花字。2026-11-15 关卡③删除后普通直连 `node_17_inject_english_tts`(15/17 列表 fan-in 汇入 `node_09` 不变)。
+- **`node_10b_inject_text_fx_en`**:英文花字;与 `node_17a` 列表 fan-in 汇入 `node_17`(15/17 列表 fan-in 汇入 `node_09` 不变)。
+- **`node_17a_synthesize_english_tts`**:由 `node_16a` 触发,与 `node_08b` / `node_15` 并行预合成英文配音;只产音频,不碰任何草稿。失败时只记状态标签,`node_17` 会自行合成。
+- **`node_17_inject_english_tts`**:只负责把英文配音写入英文分支草稿;优先复用 `node_17a` 的结果,文本/音色/语速指纹不一致或音频文件缺失时自行合成。
+- **`prewarm_subtitle_scout`**:字幕侦察预热,只读源视频并写 `subtitle_scout_report`;失败或关闭时写 `None`,避免旧 checkpoint 报告被误用。
+
+`EN_TTS_SPLIT_ENABLED` 与 `SUBTITLE_SCOUT_PREWARM_ENABLED` 默认开启;设为 `0` / `false` / `no` 时对应预备节点跳过,正式节点沿用原路径。两个开关都在进程启动时读取,修改后须重启。
 - **(历史,2026-11-15 删除)`node_checkpoint3_layout_review` 与 `route_after_translate`**:曾按 `state["layout_issues_detected"]` 条件触发③人工复核并在 resume 后重写 SRT;随第六期改造整体移除,四个 state 键(`layout_issues` / `layout_issues_detected` / `preview_video_path` / `subtitle_qc_evidence_frames`)与恢复面板的 issues/预览/证据帧展示一并下线。产品行为变化:英文字幕布局不再自动检测。
-- **`node_17_inject_english_tts_stub`**:Week 5 升级为在 `draft_dir_en_branch` 下写 `en_dub.wav` 空 wav 占位(>5KB),产出 `en_audio_path` 字段,让阶段五 `acceptance_check.py` "英文配音音轨非空" 断言通过。真实 FireRedTTS2 留 Week 6+。
 
 **尾链 09 / 11 / 12 / 13 同时作用于中英两份草稿**:这四个节点被推迟到 `node_17` 之后,此时两份草稿
 都已定稿,因此每个节点内部各跑一遍中文主草稿(`state["draft_path"]`)与英文分支草稿
@@ -555,7 +622,7 @@ bridge_snapshot2
 - 不新增 09b/11b/12b/13b 四个英文实例节点:同一超步内并排写两份整份 state 会撞 LangGraph 的 LastValue 通道(`InvalidUpdateError`),而且关卡② 会被迫挂起两次(人工选两次曲)。改成**同一节点内部顺序处理**后,既不新增并发写冲突,关卡② 也只需人工做一次。
 - 关卡② 仍只 `interrupt()` 一次;`post_resume` 之后把中文草稿里的 BGM 轨(含被引用的 `materials.audios`)**整轨复制**进英文草稿,segment id 不 remap(两份草稿视频时间轴相同)。英文侧音量随后由 13 统一处理。
 - **英文草稿缺失 / 目录不存在 / 文件不存在时一律降级只处理中文草稿**并写 `error_log`,不抛异常 —— 与尾链既有的"模板库缺失降级""无音轨降级"同一档。
-- ⚠️ 已知边界(R2):`node_17` 目前只合成音频文件、不写草稿,所以英文草稿没有主音轨 `audio_main`。13 对英文草稿只能调到关卡② 镜像过去的 BGM 轨;英文主音轨音量要等 node_17 落地写草稿后才生效。
+- `node_17` 会把英文配音写成 `en_voiceover` 标记轨;`node_13` 随后统一调整中英文草稿音量。
 
 ### 4.7 关卡 payload 字段统一 — "①" / "②"
 

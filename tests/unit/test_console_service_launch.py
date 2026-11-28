@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -135,6 +136,22 @@ class TestLaunchBackendOverride:
         assert argv[argv.index("--llm-backend") + 1] == "claude-cli"
         assert record["llm_backend"] == "claude-cli"
 
+    def test_explicit_qoder_backend_overrides_env(self, prepared, monkeypatch):
+        captured: dict = {}
+
+        def fake_popen(argv, **kwargs):
+            captured["argv"] = argv
+            return FakeProc(4321)
+
+        monkeypatch.setattr(config, "CONSOLE_LLM_BACKEND", "stub")
+        record = start_run(
+            prepared["task_dir"], llm_backend="qoder-cli",
+            popen=fake_popen, pg_check=lambda: None,
+        )
+        argv = captured["argv"]
+        assert argv[argv.index("--llm-backend") + 1] == "qoder-cli"
+        assert record["llm_backend"] == "qoder-cli"
+
     def test_explicit_backend_works_without_env(self, prepared, monkeypatch):
         """env 未配置时,显式真实后端仍可启动(不构成静默 Stub)。"""
         monkeypatch.setattr(config, "CONSOLE_LLM_BACKEND", "")
@@ -152,7 +169,7 @@ class TestLaunchBackendOverride:
         )
         assert record["llm_backend"] == "stub"
 
-    @pytest.mark.parametrize("backend", ["gpt-4", "gate", "stub", "claude cli"])
+    @pytest.mark.parametrize("backend", ["gpt-4", "gate", "stub", "qoder", "claude cli"])
     def test_invalid_requested_rejected_400_no_popen(self, prepared, backend):
         """白名单外(含 stub)一律 400,且绝不 Popen。"""
 
@@ -279,3 +296,24 @@ class TestLaunchFailuresAndConflicts:
                 pg_check=lambda: None,
             )
         assert ei.value.status_code == 404
+
+
+def test_default_venv_python_honors_explicit_override(monkeypatch):
+    monkeypatch.setenv("WORKFLOW_PYTHON", "/custom/venv/bin/python")
+    assert cs._default_venv_python() == "/custom/venv/bin/python"
+
+
+def test_default_venv_python_ignores_windows_venv_on_posix(monkeypatch):
+    if os.name == "nt":
+        pytest.skip("POSIX-only interpreter selection")
+    monkeypatch.delenv("WORKFLOW_PYTHON", raising=False)
+    monkeypatch.setattr(cs.sys, "executable", "/home/test/.venvs/auto-video-editor-linux-py314/bin/python")
+    assert cs._default_venv_python() == cs.sys.executable
+
+
+def test_process_group_kwargs_are_platform_native():
+    kwargs = cs._process_group_kwargs()
+    if os.name == "nt":
+        assert "creationflags" in kwargs
+    else:
+        assert kwargs == {"start_new_session": True}

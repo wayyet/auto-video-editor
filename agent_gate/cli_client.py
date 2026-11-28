@@ -1,4 +1,4 @@
-"""方案 B(备选):每次 chat() 拉起一次 `claude -p` 或 `mcode exec`,当作「无状态大模型」。
+"""方案 B(备选):每次 chat() 拉起一次 `claude -p`、`mcode exec` 或 `qodercli -p`,当作「无状态大模型」。
 
 什么时候用:
     - 没有人守着、任务又小,不想让 Agent 自己跑流程。
@@ -8,8 +8,9 @@
     - temperature / top_p / max_tokens 传不给 CLI,会被忽略。
     - claude 用 `--tools ""` 去掉全部工具;mcode 用 `--mode lightweight`(请求里没有任何工具,0.6.9 沙箱实测)。
       mcode 的 lightweight 会忽略自定义系统提示词,所以适配器把系统提示词并进用户提示。
+    - qodercli 没有输出 JSON Schema 的 CLI 参数,适配器把 Schema 写进提示词,再复用基类校验与重试。
 
-两个适配器都继承 Exception:仓库里 11 处 chat 调用外面的 `except Exception` 会接住并降级。
+三个适配器都继承 Exception:仓库里 11 处 chat 调用外面的 `except Exception` 会接住并降级。
 """
 from __future__ import annotations
 
@@ -21,10 +22,11 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence
 
-from agent_gate.agent_bin import resolve_agent_bin
+from agent_gate.agent_bin import resolve_agent_bin, resolve_qoder_cli_bin
 from agent_gate.media import extract_frames, is_image
 from agent_gate.validate import NotJSON, parse_json_value, validate_result
 
@@ -129,16 +131,32 @@ def _mime(path: str) -> str:
 #: ``clean_env=True`` 时子进程只继承这些环境变量。
 CLEAN_ENV_KEEP = frozenset({"PATH", "SYSTEMROOT", "COMSPEC", "TEMP", "TMP", "LANG", "LC_ALL"})
 
+#: Qoder 需要用户目录/登录态;只在 Qoder 链路追加,不扩大其它 Agent 的隔离面。
+QODER_ENV_KEEP = frozenset({
+    "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+    "QODER_PERSONAL_ACCESS_TOKEN", "QODER_CONFIG_DIR",
+})
 
-def build_agent_env(clean_env: bool, extra_env: Mapping[str, str]) -> dict[str, str]:
+#: mcode 0.8 的多个进程共享同一 HOME/runtime SQLite；并行启动会互相争用迁移锁。
+_MCODE_PROCESS_LOCK = threading.Lock()
+
+
+def build_agent_env(
+    clean_env: bool,
+    extra_env: Mapping[str, str],
+    *,
+    preserve_env: Sequence[str] = (),
+) -> dict[str, str]:
     """构造 agent 子进程的环境变量(``_CLIClient`` 与 ``AgentLauncher`` 共用)。
 
     ``clean_env=False`` 继承当前进程全部环境变量;``True`` 只保留
-    :data:`CLEAN_ENV_KEEP`,其余靠 ``extra_env`` 显式给。两种情况都强制
-    ``PYTHONUTF8=1``,最后叠加 ``extra_env``(同名时 ``extra_env`` 优先)。
+    :data:`CLEAN_ENV_KEEP` 及调用方显式追加的 ``preserve_env``,其余靠
+    ``extra_env`` 显式给。两种情况都强制 ``PYTHONUTF8=1``,最后叠加
+    ``extra_env``(同名时 ``extra_env`` 优先)。
     """
     if clean_env:
-        env = {k: v for k, v in os.environ.items() if k in CLEAN_ENV_KEEP}
+        keep = CLEAN_ENV_KEEP | frozenset(preserve_env)
+        env = {k: v for k, v in os.environ.items() if k in keep}
     else:
         env = dict(os.environ)
     env["PYTHONUTF8"] = "1"
@@ -402,6 +420,10 @@ class McodeCLIClient(_CLIClient):
             cmd += ["--model", self.model]
         return cmd + self.extra_args
 
+    def _run(self, cmd: list[str], stdin_text: str, cwd: Path) -> tuple[int, str, str]:
+        with _MCODE_PROCESS_LOCK:
+            return super()._run(cmd, stdin_text, cwd)
+
     def _invoke(self, system_prompt: str, prompt: str, images: list[str],
                 json_schema: Optional[dict[str, Any]], tmp: Path) -> Any:
         code, out, err = self._run(self.build_command(tmp, system_prompt, images, json_schema),
@@ -426,6 +448,9 @@ class McodeCLIClient(_CLIClient):
         status = res.get("status")
         if status == "succeeded":
             return res.get("output")
+        out_flat = out.strip()
+        if "structured output did not match --output-schema" in (err + "\n" + out_flat).lower():
+            raise _BadAnswer("结构化输出不合格", raw_head=out_flat[-_ATTEMPT_RAW_HEAD_CHARS:])
         error = res.get("error") or {}
         if error.get("code") == "STRUCTURED_OUTPUT_INVALID":
             # 2026-11-20 审查 §5.1:结构化输出被拒时把 stdout 尾部随 _BadAnswer
@@ -443,3 +468,102 @@ class McodeCLIClient(_CLIClient):
         raise CLIBackendFailed(f"mcode 失败:exit={code} status={status} error={error or None} "
                                f"stderr={err.strip()[:300]} "
                                f"stdout_tail={(out_flat[-600:] if out_flat else '<空>')!r}")
+
+
+_QODER_EXIT_ERRORS: dict[int, str] = {
+    1: "一般失败",
+    41: "认证失败",
+    42: "参数错误",
+    52: "配置错误",
+    53: "turn 限制",
+    54: "工具失败",
+    130: "已取消",
+}
+
+
+class QoderCLIClient(_CLIClient):
+    """`qodercli -p`:无工具、无 MCP、无会话持久化的无状态 LLM 后端。
+
+    Qoder CLI 的 ``-o json`` 只负责输出 JSON envelope,不能约束 envelope 里的
+    ``result`` 符合业务 JSON Schema;因此 Schema 被写进 stdin,解析/校验/重试
+    仍由 :class:`_CLIClient` 统一完成。
+    """
+
+    backend_name = "qoder-cli"
+    env_bin = "AGENT_GATE_QODER_BIN"
+    default_bin = "qodercli"
+
+    def __init__(self, *, executable: Optional[str] = None, **kw: Any) -> None:
+        resolved = resolve_qoder_cli_bin(
+            executable or os.environ.get(self.env_bin) or os.environ.get("QODERCLI_BIN") or self.default_bin
+        )
+        super().__init__(executable=resolved, **kw)
+
+    def _env(self) -> dict[str, str]:
+        return build_agent_env(self.clean_env, self.extra_env, preserve_env=QODER_ENV_KEEP)
+
+    @staticmethod
+    def compose_prompt(system_prompt: str, prompt: str, json_schema: Optional[dict[str, Any]]) -> str:
+        parts: list[str] = []
+        if system_prompt:
+            parts.append(f"【角色与规则】\n{system_prompt}")
+        if json_schema:
+            parts.append(
+                "【输出 JSON Schema】\n"
+                + json.dumps(json_schema, ensure_ascii=False)
+                + "\n只输出符合上述 Schema 的 JSON,不要解释,不要使用 Markdown 代码围栏。"
+            )
+        parts.append(f"【任务】\n{prompt}")
+        return "\n\n".join(parts)
+
+    def build_command(self, images: Sequence[str]) -> list[str]:
+        cmd = [
+            self.executable, "-p",
+            "--input-format", "text", "--output-format", "json",
+            "--tools", "",                       # 纯问答:不给任何内置工具
+            "--mcp-config", '{"mcpServers":{}}',  # 不加载项目或用户 MCP
+            "--strict-mcp-config",
+            "--permission-mode", "dont_ask",
+            "--no-session-persistence",
+        ]
+        for path in images:
+            cmd += ["--attachment", str(Path(path).resolve())]
+        if self.model:
+            cmd += ["--model", self.model]
+        return cmd + self.extra_args
+
+    @staticmethod
+    def parse_result(stdout: str) -> str:
+        text = stdout.lstrip("\ufeff").strip()
+        try:
+            obj = json.loads(text)
+        except json.JSONDecodeError as e:
+            raise CLIBackendFailed(f"qoder 输出不是单个 JSON 对象:{e}") from e
+        if not isinstance(obj, dict):
+            raise CLIBackendFailed("qoder 输出 JSON 顶层不是对象")
+        result = obj.get("result")
+        if not isinstance(result, str):
+            raise CLIBackendFailed("qoder 输出缺少字符串 result 字段")
+        if obj.get("is_error"):
+            detail = f"subtype={obj.get('subtype')} error_code={obj.get('error_code')}"
+            raise CLIBackendFailed(f"qoder 失败:{detail}")
+        return result
+
+    def _invoke(self, system_prompt: str, prompt: str, images: list[str],
+                json_schema: Optional[dict[str, Any]], tmp: Path) -> Any:
+        code, out, err = self._run(
+            self.build_command(images),
+            self.compose_prompt(system_prompt, prompt, json_schema),
+            tmp,
+        )
+        if code != 0:
+            kind = _QODER_EXIT_ERRORS.get(code, "未知 CLI 失败")
+            # 1.1.100 原生 CLI 未登录实测 exit=1 + "Not logged in";SDK 文档则列出
+            # exit=41。两种都按认证失败归类,避免操作员看到误导性的"一般失败"。
+            if code == 1 and "not logged in" in err.lower():
+                kind = "认证失败"
+            raise CLIBackendFailed(
+                f"qoder 失败:exit={code} kind={kind} "
+                f"stderr={err.strip()[:300]} stdout_tail={(out.strip()[-600:] if out.strip() else '<空>')!r}"
+            )
+        return self.parse_result(out)

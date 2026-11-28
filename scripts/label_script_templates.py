@@ -66,7 +66,7 @@ def _parse_args() -> argparse.Namespace:
     p.add_argument("--apply", action="store_true", help="写回 meta.json(默认 dry-run 只预览)")
     p.add_argument(
         "--llm-backend",
-        choices=("stub", "claude-cli", "mcode-cli"),
+        choices=("stub", "claude-cli", "mcode-cli", "qoder-cli"),
         default=None,
         help="标注所需 LLM 后端;不传 = 当前默认 client(通常是 stub,无法真实标注)",
     )
@@ -180,7 +180,7 @@ def main() -> int:
         if client_is_stub:
             print(
                 f"[错误] {rel_path} 需要(重新)标注,但当前 LLM 是 Stub。"
-                "请加 --apply --llm-backend mcode-cli(或 claude-cli)后重跑。",
+                "请加 --apply --llm-backend mcode-cli(或 claude-cli / qoder-cli)后重跑。",
                 file=sys.stderr,
             )
             return 1

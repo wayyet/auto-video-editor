@@ -43,6 +43,7 @@ def _seed(
     asr_segments_zh: list[dict] | None = None,
     storyline_plan: dict | None = None,
     script_narration: dict[str, str] | None = None,
+    segment_count: int = 1,
 ) -> dict:
     """预置 35s 草稿;默认**不**预置 asr_segments_zh(B1 ASR 移除后的常态输入)。
 
@@ -58,28 +59,38 @@ def _seed(
     draft_dir.mkdir(parents=True)
     dur = 35_000_000
     draft_file = draft_dir / "draft_content.json"
+    video_path = tmp_path / "fake.mp4"
+    video_path.write_bytes(b"fake")
     # 2026-11-22 SDK 链转正:段必须带 material 联结(提取器 dangling 即阻断编译)
-    segment: dict = {
-        "id": "s1", "material_id": "v1",
-        "target_timerange": {"start": 0, "duration": dur},
-    }
-    if storyline_plan is not None:
-        segment["source_timerange"] = {"start": 0, "duration": dur}
+    segment_dur = dur // segment_count
+    segments = []
+    for i in range(segment_count):
+        segment: dict = {
+            "id": f"s{i + 1}", "material_id": "v1",
+            "target_timerange": {"start": i * segment_dur, "duration": segment_dur},
+        }
+        if storyline_plan is not None:
+            segment["source_timerange"] = {"start": i * segment_dur, "duration": segment_dur}
+        segments.append(segment)
     draft_file.write_text(json.dumps({
         "canvas_config": {"width": 1080, "height": 1920},
         "duration": dur,
-        "materials": {"videos": [{"id": "v1", "path": "C:/tmp/fake.mp4",
+        "materials": {"videos": [{"id": "v1", "path": str(video_path),
                                   "material_name": "clip_0001"}]},
-        "tracks": [{"type": "video", "fps": 30, "segments": [segment]}],
+        "tracks": [{"type": "video", "fps": 30, "segments": segments}],
     }, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setenv("AUTO_VIDEO_EDITOR_DRAFT_DIR", str(draft_dir))
     state = {
         "session_id": "reorder",
-        "video_input_path": "C:/tmp/fake.mp4",
+        "video_input_path": str(video_path),
         "draft_path": str(draft_file),
         "draft_encryption_status": "plaintext",
         "draft_version_strategy": "strategy_a_version_lock",
-        "shot_plan": {"video_path": "", "shots": [{"id": "sh1", "start_s": 0.0, "end_s": 5.0}]},
+        "shot_plan": {"video_path": "", "shots": [
+            {"id": f"sh{i + 1}", "start_s": i * segment_dur / 1_000_000,
+             "end_s": (i + 1) * segment_dur / 1_000_000}
+            for i in range(segment_count)
+        ]},
         "error_log": [],
         "status_log": ["node_05_generate_draft_done"],
         # 2026-11-20 条件挂起:QC 已关(见 _qc_channel_off),直接构造关卡①
@@ -276,11 +287,11 @@ def test_tail_chain_applies_to_both_drafts(tmp_path, monkeypatch):
     """K2=B:尾链 09/11 的产物在中英两份草稿上都存在,且条数一致。
 
     - transitions:node_09 对两份草稿各注入一次(>0)
-    - video_effects:2026-11-11 起模板清空(全片模糊类特效致成片模糊)→ 两侧都为 0
+    - video_effects:尾链特效与开场 hook 特效在中英两份草稿上对称
     - stickers:node_11 对两份草稿各注入一次(占位资源 fail-closed,当前 0;一致即对称)
     - 中文草稿不含 ``Subtitles_en`` 轨,英文草稿不含 ``Subtitles`` 轨(字幕不串台)
     """
-    _, _, final = _drive(_seed(tmp_path, monkeypatch))
+    _, _, final = _drive(_seed(tmp_path, monkeypatch, segment_count=7))
 
     zh = json.loads(Path(final["draft_path"]).read_text(encoding="utf-8"))
     en = json.loads((Path(final["draft_dir_en_branch"]) / "draft_content.json").read_text(encoding="utf-8"))
@@ -291,9 +302,11 @@ def test_tail_chain_applies_to_both_drafts(tmp_path, monkeypatch):
     assert len(en_m["transitions"]) == len(zh_m["transitions"]), (
         f"transitions 条数不一致:zh={len(zh_m['transitions'])} en={len(en_m['transitions'])}"
     )
-    assert len(en_m["video_effects"]) == 0 and len(zh_m["video_effects"]) == 0, (
-        "video_effects 已停用(全片模糊类特效),中英两侧都应为空"
+    assert len(en_m["video_effects"]) == len(zh_m["video_effects"]), (
+        f"video_effects 条数不一致:zh={len(zh_m['video_effects'])} en={len(en_m['video_effects'])}"
     )
+    assert any(e.get("id") == "hook-effect-1" for e in en_m["video_effects"])
+    assert any(e.get("id") == "hook-effect-1" for e in zh_m["video_effects"])
 
     # 贴纸(阶段 4):模板占位资源 fail-closed → 两侧一致(当前为 0);
     # 真实 ID 实机回填后自然转正。条数一致仍验证 node_11 双草稿对称性。
@@ -327,7 +340,7 @@ def test_zh_draft_gets_native_subtitles(tmp_path, monkeypatch):
     plan = {
         "schema_version": "1.0", "job_id": "reorder", "created_at_ms": 0,
         "source_media": [{
-            "media_id": "media_0001", "file_uri": "file:///C:/tmp/fake.mp4",
+            "media_id": "media_0001", "file_uri": (tmp_path / "fake.mp4").as_uri(),
             "duration_ms": 35000, "media_type": "video",
         }],
         "clips": [{

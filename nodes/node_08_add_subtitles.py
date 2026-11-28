@@ -950,7 +950,9 @@ def add_subtitles(state: WorkflowState) -> dict:
     # 9 工具迁移 §6.4 step 1 / §7.1:scout 失败 → 沿用 _JIANYING_DEFAULT_STYLE。
     # 换算结果暂无草稿落点(ASR 字幕素材通道已移除),但 scout 报告与换算说明
     # 仍按原契约落到 state / status_log;``_style_from_scout`` 本身仍被 08b 复用。
-    scout_report = _run_subtitle_scout(state.get("video_input_path", ""))
+    scout_report = state.get("subtitle_scout_report")
+    if scout_report is None:
+        scout_report = _run_subtitle_scout(state.get("video_input_path", ""))
     _style, scout_notes = _style_from_scout(scout_report)
     # P4(决定 2 选 A):storyline 推荐(storyline_text_style_plan)叠加在 scout 换算
     # 结果之上 —— 字幕基础样式的单一决策点。B1 后 zh 侧换算结果暂无草稿落点,

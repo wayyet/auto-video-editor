@@ -32,7 +32,7 @@ _NOTICE_NO_BACKEND = (
 _REJECT_TEMPLATE = (
     "[llm] 检测到环境变量 {env}={value!r},但入口 A 不读取该变量"
     "(只有 agent_gate 读取);继续跑只会得到 stub 假答案,已拒绝执行。"
-    "如需真实模型,请显式传 --llm-backend <stub|claude-cli|mcode-cli>。"
+    "如需真实模型,请显式传 --llm-backend <stub|claude-cli|mcode-cli|qoder-cli>。"
 )
 
 

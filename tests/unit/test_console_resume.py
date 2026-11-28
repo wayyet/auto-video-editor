@@ -227,6 +227,24 @@ class TestResumeRunService:
         argv = captured["argv"]
         assert argv[argv.index("--llm-backend") + 1] == "claude-cli"
 
+    def test_resume_uses_recorded_qoder_backend(self, waiting_env, monkeypatch):
+        """记录固化 qoder-cli、env 已漂移为 mcode-cli → 恢复仍用 qoder-cli。"""
+        result, root = waiting_env
+        record_path = cs.console_run_json_path(result["task_dir"])
+        stored = json.loads(record_path.read_text(encoding="utf-8"))
+        stored["llm_backend"] = "qoder-cli"
+        cs._write_run_json(result["task_dir"], stored)
+        captured: dict = {}
+
+        def fake_popen(argv, **kwargs):
+            captured["argv"] = argv
+            return FakeProc(4321)
+
+        monkeypatch.setattr(config, "CONSOLE_LLM_BACKEND", "mcode-cli")
+        resume_run(result["thread_id"], popen=fake_popen, pg_check=lambda: None)
+        argv = captured["argv"]
+        assert argv[argv.index("--llm-backend") + 1] == "qoder-cli"
+
     def test_resume_recorded_stub_blocked_without_allow(self, waiting_env, monkeypatch):
         """记录固化 stub 但 ALLOW_STUB 已收回 → 503(防御配置漂移)。"""
         result, root = waiting_env

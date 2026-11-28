@@ -20,7 +20,10 @@ from unittest.mock import patch
 import pytest
 
 from assembly_capabilities.result import ToolResult
-from nodes.node_17_inject_english_tts import node_17_inject_english_tts
+from nodes.node_17_inject_english_tts import (
+    node_17_inject_english_tts,
+    tts_fingerprint,
+)
 
 
 def _empty_state() -> dict:
@@ -473,3 +476,88 @@ def test_node_17_duration_unknown_skips_track(tmp_path: Path) -> None:
     draft = json.loads(en_file.read_text(encoding="utf-8"))
     assert not [t for t in draft["tracks"] if t.get("name") == _EN_VOICEOVER_TRACK_NAME]
     assert any("duration" in e for e in out["error_log"])
+
+
+def test_node_17_reuses_17a_synth_when_fingerprint_matches(tmp_path: Path) -> None:
+    wav = tmp_path / "tts.wav"
+    wav.write_bytes(b"wav")
+    state = _state_with_segments([{"text_en": "Hello"}])
+    state["en_tts_synth"] = {
+        "status": "ok",
+        "audio_path": str(wav),
+        "duration_ms": 777,
+        "fingerprint": tts_fingerprint("Hello"),
+    }
+
+    with patch(
+        "nodes.node_17_inject_english_tts.speech_synthesize",
+        side_effect=AssertionError("不该再合成"),
+    ):
+        out = node_17_inject_english_tts(state)
+
+    assert out["en_audio_path"] == str(wav)
+    assert out["tts_issue"] is None
+    assert out.get("error_log", []) == []
+
+
+def test_node_17_resynthesizes_when_fingerprint_differs(tmp_path: Path) -> None:
+    wav = tmp_path / "new.wav"
+    state = _state_with_segments([{"text_en": "Hello"}])
+    state["en_tts_synth"] = {
+        "status": "ok",
+        "audio_path": str(tmp_path / "old.wav"),
+        "duration_ms": 777,
+        "fingerprint": tts_fingerprint("Other text"),
+    }
+    result = ToolResult(text="ok", data={"audio_path": str(wav), "duration_ms": 500})
+
+    with patch(
+        "nodes.node_17_inject_english_tts.speech_synthesize",
+        return_value=result,
+    ) as fake_synth:
+        out = node_17_inject_english_tts(state)
+
+    fake_synth.assert_called_once()
+    assert out["en_audio_path"] == str(wav)
+
+
+def test_node_17_resynthesizes_when_audio_file_missing(tmp_path: Path) -> None:
+    wav = tmp_path / "new.wav"
+    state = _state_with_segments([{"text_en": "Hello"}])
+    state["en_tts_synth"] = {
+        "status": "ok",
+        "audio_path": str(tmp_path / "missing.wav"),
+        "duration_ms": 777,
+        "fingerprint": tts_fingerprint("Hello"),
+    }
+    result = ToolResult(text="ok", data={"audio_path": str(wav), "duration_ms": 500})
+
+    with patch(
+        "nodes.node_17_inject_english_tts.speech_synthesize",
+        return_value=result,
+    ) as fake_synth:
+        out = node_17_inject_english_tts(state)
+
+    fake_synth.assert_called_once()
+    assert out["en_audio_path"] == str(wav)
+
+
+@pytest.mark.parametrize("synth", [None, {"status": "failed"}])
+def test_node_17_resynthesizes_when_17a_failed_or_absent(
+    tmp_path: Path, synth: dict | None
+) -> None:
+    wav = tmp_path / "new.wav"
+    state = _state_with_segments([{"text_en": "Hello"}])
+    if synth is not None:
+        state["en_tts_synth"] = synth
+    result = ToolResult(text="ok", data={"audio_path": str(wav), "duration_ms": 500})
+
+    with patch(
+        "nodes.node_17_inject_english_tts.speech_synthesize",
+        return_value=result,
+    ) as fake_synth:
+        out = node_17_inject_english_tts(state)
+
+    fake_synth.assert_called_once()
+    assert out["en_audio_path"] == str(wav)
+    assert out["tts_issue"] is None

@@ -3,7 +3,7 @@
 一次性准备:init                      —— 生成「操作员目录」(.mcp.json、CLAUDE.md、AGENTS.md、.claude/ 配置)
            mcode-lock                —— (可选)生成加锁的 MiniMax Code 配置:去掉 bash / 读写文件等内置工具
 给 Agent 用(也可手动用):start / status / tasks / task / submit / submit-batch / events
-无人值守:drive                       —— 反复拉起 claude / mcode 处理任务,直到完成或停在人工关卡
+无人值守:drive                       —— 反复拉起 claude / mcode / qoder 处理任务,直到完成或停在人工关卡
 给人用(Agent 不应调用):resume   —— 默认要求在交互终端里运行
 内部用:worker                       —— 由 start / resume / drive 拉起,不要手动调
 所有子命令只往 stdout 打一个 JSON,方便 Agent 解析。读 JSON / 配置文件一律用 utf-8-sig:能容忍 Windows PowerShell 5.1 写出的 BOM。
@@ -70,7 +70,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--video", help="视频路径;没给 --initial-state-file 时用它生成最小初始 state")
     p.add_argument("--video-paths", nargs="+", default=None,
                    help="多个视频路径(多视频导入);给了它就优先于 --video")
-    p.add_argument("--backend", default="gate", choices=["gate", "claude-cli", "mcode-cli", "stub"])
+    p.add_argument("--backend", default="gate", choices=["gate", "claude-cli", "mcode-cli", "qoder-cli", "stub"])
     p.add_argument("--require-preflight", action="store_true",
                    help="让图跑 preflight(默认跳过)")
     p.add_argument("--continue", dest="cont", action="store_true",
@@ -79,7 +79,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("drive", help="无人值守:反复拉起 Agent 处理任务,直到完成或停在人工关卡")
     _common(p)
     p.add_argument("--graph-factory", default=gf_default)
-    p.add_argument("--agent", required=True, choices=["claude", "mcode"])
+    p.add_argument("--agent", required=True, choices=["claude", "mcode", "qoder"])
     p.add_argument("--project-dir", required=True,
                    help="放着 .mcp.json 和 CLAUDE.md / AGENTS.md 的目录(Agent 在这里启动)")
     p.add_argument("--video", help="视频路径;还没有运行记录时用它生成最小初始 state")
@@ -90,7 +90,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-sessions", type=int, default=40, help="最多拉起几个 Agent 会话")
     p.add_argument("--max-wall-s", type=float, default=7200.0, help="总时长上限(秒)")
     p.add_argument("--session-timeout-s", type=float, default=900.0, help="单个 Agent 会话时长上限(秒)")
-    p.add_argument("--agent-bin", help="Agent 可执行文件(默认 PATH 里的 claude / mcode)")
+    p.add_argument("--agent-bin", help="Agent 可执行文件(默认 PATH 里的 claude / mcode / qodercli)")
     p.add_argument("--model", help="覆盖 Agent 使用的模型")
     p.add_argument("--permission", default="smart", choices=["smart", "full", "off"],
                    help="仅 mcode:--permission 取值")
@@ -137,7 +137,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--graph-factory", default=gf_default)
     p.add_argument("--checkpoint", required=True, help="关卡标识,如 ① ②(③ 已于 2026-11-15 删除)")
     p.add_argument("--value", default="true", help="传给 interrupt 的值(JSON),默认 true")
-    p.add_argument("--backend", default="gate", choices=["gate", "claude-cli", "mcode-cli", "stub"])
+    p.add_argument("--backend", default="gate", choices=["gate", "claude-cli", "mcode-cli", "qoder-cli", "stub"])
     p.add_argument("--force-no-tty", action="store_true",
                    help="允许在非交互环境运行(仅限 CI;Agent 不应使用)")
     return ap

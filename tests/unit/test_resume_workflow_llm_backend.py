@@ -39,7 +39,7 @@ class TestParseArgs:
         assert rw._parse_args().llm_backend is None
 
     def test_accepts_known_backends(self, monkeypatch):
-        for backend in ("stub", "claude-cli", "mcode-cli"):
+        for backend in ("stub", "claude-cli", "mcode-cli", "qoder-cli"):
             monkeypatch.setattr(
                 sys, "argv",
                 ["resume_workflow", "--thread-id", "t", "--llm-backend", backend],

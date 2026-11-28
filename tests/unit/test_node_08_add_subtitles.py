@@ -1077,3 +1077,44 @@ def test_zh_voiceover_large_overflow_trimmed_without_overlap(tmp_path: Path) -> 
     assert s1["speed"] == pytest.approx(1.0)
     assert s1["target_timerange"]["duration"] <= s2["target_timerange"]["start"]
     assert any("已裁尾" in x for x in out["status_log"])
+
+
+def test_node_08_prefers_prewarmed_scout_report(tmp_draft: Path) -> None:
+    from unittest.mock import patch
+
+    report = {
+        "preset": "shortform_zh",
+        "video": {"width": 1080, "height": 1920, "duration": 30.0},
+    }
+    state = _state(tmp_draft)
+    state["subtitle_scout_report"] = report
+    with patch("nodes.node_08_add_subtitles.subtitle_scout") as fake_scout:
+        out = add_subtitles(state)
+
+    fake_scout.assert_not_called()
+    assert out["subtitle_scout_report"] == report
+
+
+@pytest.mark.parametrize("report_present", [False, True])
+def test_node_08_falls_back_to_live_scout_when_report_missing(
+    tmp_draft: Path, report_present: bool
+) -> None:
+    from unittest.mock import patch
+
+    from assembly_capabilities.result import ToolResult
+
+    state = _state(tmp_draft)
+    if report_present:
+        state["subtitle_scout_report"] = None
+    report = {
+        "preset": "shortform_zh",
+        "video": {"width": 1080, "height": 1920, "duration": 30.0},
+    }
+    with patch(
+        "nodes.node_08_add_subtitles.subtitle_scout",
+        return_value=ToolResult(text="ok", data=report),
+    ) as fake_scout:
+        out = add_subtitles(state)
+
+    fake_scout.assert_called_once()
+    assert out["subtitle_scout_report"] == report

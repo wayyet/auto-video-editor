@@ -12,7 +12,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from support import CLAUDE_BIN, MCODE_BIN, claude_env, mcode_env, needs_claude, needs_mcode, tool_names
+from support import CLAUDE_BIN, MCODE_BIN, claude_env, mcode_env, needs_claude, needs_mcode, tool_names, tool_results
 
 from agent_gate import runner, service
 from agent_gate.drive import drive
@@ -78,7 +78,10 @@ def _init_file(outputs: Path, thread: str, video: Path) -> Path:
 
 
 def _kill_worker(outputs: Path, thread: str) -> None:
-    pid = (Mailbox(runner.gate_root(outputs, thread)).read_status() or {}).get("pid")
+    status = Mailbox(runner.gate_root(outputs, thread)).read_status() or {}
+    if status.get("state") not in ("starting", "running"):
+        return
+    pid = status.get("pid")
     if pid:
         try:
             os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
@@ -159,6 +162,7 @@ def test_cli_drive_warns_when_mcode_is_not_locked(tmp_path):
     assert warned["outcome"] == "need_input" and "mcode-lock" in warned["warnings"][0]
     assert "warnings" not in run("--agent", "mcode", "--mcode-config", str(tmp_path / "locked.yaml"))
     assert "warnings" not in run("--agent", "claude")                  # claude 用启动参数硬隔离,不需要配置文件
+    assert "warnings" not in run("--agent", "qoder")                   # qoder 用 tools/MCP 启动参数硬隔离
 
 
 def test_launcher_commands(tmp_path):
@@ -201,29 +205,38 @@ def test_drive_restarts_a_crashed_worker_once(tmp_path, monkeypatch):
 def _project(tmp_path: Path, out: Path) -> Path:
     """用 `agent_gate init` 同一个函数生成操作员目录,再补上测试专用的环境变量。"""
     proj = tmp_path / "proj"
-    init_project(project_dir=proj, repo_root=FIX, outputs_root=out, graph_factory=GRAPH, python=sys.executable)
-    p = proj / ".mcp.json"
-    cfg = json.loads(p.read_text(encoding="utf-8"))
-    cfg["mcpServers"]["video-agent"]["env"].update({
-        "TOY_CKPT_DIR": str(tmp_path / "ckpt"), "AGENT_GATE_HEARTBEAT_S": "0.3", "AGENT_GATE_STALE_AFTER_S": "1.5"})
-    p.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    mcp_env = {
+        "TOY_CKPT_DIR": str(tmp_path / "ckpt"),
+        "AGENT_GATE_HEARTBEAT_S": "0.3",
+        "AGENT_GATE_STALE_AFTER_S": "1.5",
+    }
+    for key in ("AGENT_GATE_POSTGRES_URI", "POSTGRES_URI"):
+        if os.environ.get(key):
+            mcp_env[key] = os.environ[key]
+    init_project(
+        project_dir=proj, repo_root=FIX, outputs_root=out,
+        graph_factory=GRAPH, python=sys.executable, env=mcp_env,
+    )
     return proj
 
 
 def _two_phase(out, thread, launcher, init):
-    res = _run(out, thread, launcher, init, batch=2, max_sessions=20)
-    assert res["outcome"] == "ask_human", res
-    assert res["status"]["answered_tasks"] == 6
-    assert res["sessions"] >= 2                          # 每会话最多 5 次工具调用,必须分好几个会话
-    assert res["status"]["interrupts"][0]["checkpoint"] == "①"
-    events = Mailbox(runner.gate_root(out, thread)).read_events(500)
-    sessions = [e for e in events if e["event"] == "agent_session"]
-    assert sessions and all(e["returncode"] == 0 and not e["timed_out"] for e in sessions)
-    assert not any(e.get("permission_denials") for e in sessions)      # 没有工具被拒
+    try:
+        res = _run(out, thread, launcher, init, batch=2, max_sessions=20)
+        assert res["outcome"] == "ask_human", res
+        assert res["status"]["answered_tasks"] == 6
+        assert res["sessions"] >= 2                          # 每会话最多 5 次工具调用,必须分好几个会话
+        assert res["status"]["interrupts"][0]["checkpoint"] == "①"
+        events = Mailbox(runner.gate_root(out, thread)).read_events(500)
+        sessions = [e for e in events if e["event"] == "agent_session"]
+        assert sessions and all(e["returncode"] == 0 and not e["timed_out"] for e in sessions)
+        assert not any(e.get("permission_denials") for e in sessions)      # 没有工具被拒
 
-    _human_resume(out, thread)
-    res2 = _run(out, thread, launcher, init, batch=2, max_sessions=20)
-    assert (res2["outcome"], res2["status"]["answered_tasks"]) == ("done", 7)
+        _human_resume(out, thread)
+        res2 = _run(out, thread, launcher, init, batch=2, max_sessions=20)
+        assert (res2["outcome"], res2["status"]["answered_tasks"]) == ("done", 7)
+    finally:
+        _kill_worker(out, thread)
 
 
 @needs_claude
@@ -243,7 +256,10 @@ def test_drive_with_real_claude(tmp_path, monkeypatch, mock):
 
 MCP_TOOLS = ("run_start", "run_status", "gate_next_tasks", "gate_get_task", "gate_submit_result", "gate_submit_batch")
 # mcode 加锁后仍会留下的内置工具(沙箱实测):查任务、跳技能、设目标——都碰不到文件、命令行、网络
-MCODE_HARMLESS = {"skill", "task_query", "task_output", "task_stop", "update_goal", "get_goal"}
+MCODE_HARMLESS = {
+    "skill", "task_query", "task_output", "task_stop", "update_goal", "get_goal",
+    "tool_search", "mcp_invoke",
+}
 
 
 def _tool_set(srv) -> set:
@@ -288,3 +304,42 @@ def test_drive_with_real_mcode_locked_config(tmp_path, monkeypatch, mock):
     mcp = {n for n in names if n.endswith(MCP_TOOLS)}
     assert len(mcp) == 6, names                                          # 6 个 MCP 工具都在
     assert names - mcp <= MCODE_HARMLESS, sorted(names - mcp - MCODE_HARMLESS)   # 除此之外没有别的有风险的工具
+
+
+@needs_mcode
+def test_mcode_locked_config_blocks_dangerous_deferred_tools(tmp_path, monkeypatch, mock):
+    out, _ = _setup(tmp_path, monkeypatch, "m3")
+    srv = mock({
+        "main_models": ["mock-main"],
+        "openai": [
+            {"tools": [{"name": "tool_search", "input": {"query": "bash", "top_k": 20}}]},
+            {"tools": [{"name": "mcp_invoke", "input": {
+                "tool_name": "bash", "arguments": {"command": "printf blocked"},
+            }}]},
+            {"text": "done"},
+        ],
+        "default_text": "done",
+    })
+    data_dir = tmp_path / "mm_data"
+    env = mcode_env(tmp_path, srv.port, data_dir=data_dir)
+    locked = tmp_path / "mcode.locked.yaml"
+    cp = subprocess.run(
+        [sys.executable, "-m", "agent_gate", "mcode-lock", "--base", str(data_dir / "config.yaml"),
+         "--out", str(locked)],
+        capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60,
+    )
+    assert cp.returncode == 0, cp.stdout + cp.stderr
+    launcher = McodeLauncher(
+        project_dir=_project(tmp_path, out), executable=MCODE_BIN,
+        session_timeout_s=120, clean_env=True, extra_env=env, config=locked,
+    )
+    result = launcher.run("检查锁定配置的工具边界。")
+    assert result.returncode == 0 and not result.timed_out, (result.stdout[-800:], result.stderr[-800:])
+
+    results = [item for req in srv.main_requests() for item in tool_results(req["body"])]
+    search = next((text for name, _, text in results if name == "tool_search"), "")
+    invoke = next((text for name, _, text in results if name == "mcp_invoke"), "")
+    assert search and "bash" not in search.lower(), search
+    assert invoke and any(
+        marker in invoke.lower() for marker in ("error", "not found", "unknown tool_name")
+    ), invoke

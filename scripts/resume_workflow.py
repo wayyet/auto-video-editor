@@ -155,7 +155,7 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--llm-backend",
-        choices=("stub", "claude-cli", "mcode-cli"),
+        choices=("stub", "claude-cli", "mcode-cli", "qoder-cli"),
         default=None,
         help=(
             "可选:恢复执行前把指定 LLM 后端注入 storyline_capabilities 默认 client"

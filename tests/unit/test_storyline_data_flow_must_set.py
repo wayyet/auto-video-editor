@@ -3,8 +3,8 @@
 
 背景:第5期依赖约简(a9c0288 / 156daad)把 fan-in 屏障约简成更少的来源、并把检索节点并行化。
 约简成立的前提是"被删来源必在保留来源的祖先链上"。本测试把这个前提固化成可执行的结构守卫:
-以后任何人再改 add_edge / 屏障,只要某节点读取的上游产物不再被"必经保证",或屏障里混进了
-"有时跑有时不跑"的节点,本测试立刻变红 —— 不依赖节点跑出来的次数,也不依赖"碰巧先完成"的超步时序。
+以后任何人再改 add_edge / 屏障,只要某节点读取的上游产物不再被"必经保证",或重试回路内的屏障混进了
+"每轮不会重跑"的节点,本测试立刻变红。重试入口 group_clips 的初始屏障允许一次性预热源。
 
 名词:
 - 必经集合 must(n):去掉 QA→GC 回边后,节点 n 启动前"本轮必然已完成"的节点集合。
@@ -171,15 +171,15 @@ def unconditional_loop_nodes(g) -> set[str]:
 
 
 def check_barrier_sources(g) -> list[str]:
-    """D10 守卫:Storyline 屏障的每个来源都必须每轮必跑(在重试回路体内,且不经条件出口)。
+    """D10 守卫:重试回路内的屏障来源必须每轮必跑。
 
-    条件触发的节点(路由可能不放行)、重试点上游的节点(SS 等,重试轮不会重跑)进屏障,
-    重试轮屏障凑不齐 → 图静默 END(runner 按 next==() 判"完成",没有草稿也没有失败)。
+    ``group_clips`` 是重试入口:QA 重试由条件边直接触发它,不经过初始分组屏障,
+    因此该屏障允许使用只跑一次的上游预热源。其他回路内屏障仍要求来源每轮必跑。
     """
     every_round = unconditional_loop_nodes(g)
     problems: list[str] = []
     for srcs, target in g.waiting_edges:
-        if not target.startswith("storyline_"):
+        if not target.startswith("storyline_") or target == _GC:
             continue
         for s in srcs:
             if s not in every_round:

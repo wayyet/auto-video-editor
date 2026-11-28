@@ -1,6 +1,7 @@
-"""测试共用:本地假模型服务,以及 claude / mcode 的隔离运行环境。
+"""测试共用:本地假模型服务,以及 claude / mcode / qodercli 的隔离运行环境。
 
 claude 或 mcode 不在本机时,对应测试用 needs_claude / needs_mcode 自动跳过。
+Qoder 真机测试默认跳过,必须显式设置 RUN_QODER_LIVE=1。
 mcode 的位置:环境变量 AGENT_GATE_MCODE_BIN → PATH → ``~/.minimax-code``
 (见 :func:`agent_gate.agent_bin.resolve_executable`)。
 
@@ -29,11 +30,16 @@ MOCK = HERE / "mock_llm_server.py"
 
 CLAUDE_BIN = resolve_executable("claude")
 MCODE_BIN = resolve_executable("mcode")
+QODER_BIN = resolve_executable("qodercli")
 FFMPEG_BIN = resolve_executable("ffmpeg")
 needs_claude = pytest.mark.skipif(not CLAUDE_BIN, reason="本机没有 claude")
 needs_mcode = pytest.mark.skipif(
     not MCODE_BIN,
     reason="本机没有 mcode(PATH、AGENT_GATE_MCODE_BIN、~/.minimax-code 都找不到)",
+)
+needs_qoder_live = pytest.mark.skipif(
+    os.environ.get("RUN_QODER_LIVE") != "1" or not QODER_BIN,
+    reason="需 RUN_QODER_LIVE=1 且本机有 qodercli;真机测试默认跳过",
 )
 
 

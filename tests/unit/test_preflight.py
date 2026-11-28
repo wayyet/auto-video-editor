@@ -118,13 +118,66 @@ def test_config_from_env_invalid_int_falls_back(monkeypatch: pytest.MonkeyPatch)
 # ---------------------------------------------------------------------------
 # 3. run_preflight() 平台判断
 # ---------------------------------------------------------------------------
-def test_run_preflight_raises_on_non_windows(monkeypatch: pytest.MonkeyPatch) -> None:
-    """非 Windows 平台 → 抛 NotImplementedError,不调 PowerShell。"""
+def test_run_preflight_dispatches_on_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    """非 Windows 平台走 Linux 分支,不调用 PowerShell。"""
     monkeypatch.setattr("runtime.preflight.sys.platform", "linux")
-    with mock.patch("runtime.preflight._run_powershell_step") as fake_run:
-        with pytest.raises(NotImplementedError, match="Windows"):
-            run_preflight(PreflightConfig())
-        fake_run.assert_not_called()
+    expected = PreflightResult(ok=True, steps=[], total_duration_ms=0)
+    fake_linux = mock.MagicMock(return_value=expected)
+    fake_pwsh = mock.MagicMock()
+    monkeypatch.setattr("runtime.preflight._run_linux_preflight", fake_linux)
+    monkeypatch.setattr("runtime.preflight._run_powershell_step", fake_pwsh)
+    assert run_preflight(PreflightConfig()) is expected
+    fake_linux.assert_called_once()
+    fake_pwsh.assert_not_called()
+
+
+def test_linux_preflight_reuses_reachable_postgres(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("runtime.preflight.sys.platform", "linux")
+    monkeypatch.setattr("runtime.preflight._postgres_connectable", lambda uri: True)
+    monkeypatch.setattr(
+        "runtime.preflight.subprocess.run",
+        mock.MagicMock(return_value=subprocess.CompletedProcess([], 0, "ok", "")),
+    )
+    result = run_preflight(PreflightConfig())
+    assert result.ok
+    assert [step.step for step in result.steps] == [
+        "docker_service", "daemon", "proxy", "postgres_container", "postgres_connect", "schema",
+    ]
+
+
+def test_linux_preflight_aligns_missing_local_db_without_docker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("runtime.preflight.sys.platform", "linux")
+    monkeypatch.setattr(
+        "runtime.preflight._postgres_connectable",
+        mock.MagicMock(side_effect=[False, True]),
+    )
+    ensure = mock.MagicMock()
+    monkeypatch.setattr("runtime.linux_env._ensure_postgres", ensure)
+    monkeypatch.setattr(
+        "runtime.preflight.subprocess.run",
+        mock.MagicMock(return_value=subprocess.CompletedProcess([], 0, "ok", "")),
+    )
+    result = run_preflight(PreflightConfig())
+    assert result.ok
+    ensure.assert_called_once()
+
+
+def test_linux_preflight_reports_schema_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("runtime.preflight.sys.platform", "linux")
+    monkeypatch.setattr("runtime.preflight._postgres_connectable", lambda uri: True)
+    monkeypatch.setattr(
+        "runtime.preflight.subprocess.run",
+        mock.MagicMock(side_effect=[
+            subprocess.CompletedProcess([], 0, "ok", ""),
+            subprocess.CompletedProcess([], 1, "", "schema failed"),
+        ]),
+    )
+    result = run_preflight(PreflightConfig())
+    assert not result.ok
+    assert result.first_failure() is not None
+    assert result.first_failure().step == "schema"
 
 
 # ---------------------------------------------------------------------------

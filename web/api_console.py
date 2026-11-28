@@ -244,7 +244,7 @@ def create_run(
 
     成功返回 202 与 thread_id,`state="starting"`(子进程已创建,执行不等待);
     同步 def 由 FastAPI 放线程池跑,落盘/Popen/PG 预检不阻塞事件循环。
-    llm_backend 可选(仅 claude-cli/mcode-cli,浏览器显式选择即生效);缺省
+    llm_backend 可选(仅 claude-cli/mcode-cli/qoder-cli,浏览器显式选择即生效);缺省
     跟随服务端 CONSOLE_LLM_BACKEND 门禁;stub 不可由浏览器指定。
     阶段 6(效果缺失修复):``require_*`` 必需功能显式声明(浏览器全量下发);
     全缺省(None)时由 ``resolve_required_features`` 按运行时能力推导。

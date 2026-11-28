@@ -2,7 +2,7 @@
 
     <project_dir>/
       .mcp.json                 告诉 Agent 怎么启动 video-agent MCP 服务
-      CLAUDE.md / AGENTS.md     操作规则(Claude Code 读前者,MiniMax Code 读后者;内容一样)
+      CLAUDE.md / AGENTS.md     操作规则(Claude Code 读前者,MiniMax Code / Qoder CLI 读后者;内容一样)
       .claude/settings.json     仅 Claude Code:拒绝 human_resume + 注册 PreToolUse 钩子
       .claude/hooks/guard_hook.py
       mcode.lock.snippet.yaml   仅 MiniMax Code:追加到 mcode 配置末尾,去掉内置工具(见 mcode-lock 命令)

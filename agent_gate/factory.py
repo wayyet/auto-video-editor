@@ -5,6 +5,7 @@
     gate        方案 A:LLM 任务闸门,Agent 通过 MCP / CLI 领任务、交答案
     claude-cli  方案 B:每次调用拉起 `claude -p`
     mcode-cli   方案 B:每次调用拉起 `mcode exec`
+    qoder-cli   方案 B:每次调用拉起 `qodercli -p`
 """
 from __future__ import annotations
 
@@ -35,7 +36,11 @@ def build_client(backend: str, mailbox: Optional[Mailbox] = None) -> Any:
         from agent_gate.cli_client import McodeCLIClient
 
         return McodeCLIClient()
-    raise ValueError(f"未知后端:{backend!r}(可选:stub / gate / claude-cli / mcode-cli)")
+    if b == "qoder-cli":
+        from agent_gate.cli_client import QoderCLIClient
+
+        return QoderCLIClient()
+    raise ValueError(f"未知后端:{backend!r}(可选:stub / gate / claude-cli / mcode-cli / qoder-cli)")
 
 
 def register_from_env() -> Any:

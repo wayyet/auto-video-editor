@@ -216,11 +216,13 @@ async def test_normal_run_sequence_parallel_and_fanin(isolated_postgres_db, monk
     assert types[0] == "run.started"
     assert types[-1] == "run.completed"
 
-    # 起止序列:a → b1/b2 → gate
+    # 起止序列:a → b1/b2 → gate;兄弟节点的完成顺序不是调度契约。
     started = [(e["node_id"], e["attempt"]) for e in _by_type(events, "node.started")]
-    assert started == [("a", 1), ("b1", 1), ("b2", 1), ("gate", 1)]
+    assert started[0] == ("a", 1) and started[-1] == ("gate", 1)
+    assert sorted(started[1:-1]) == [("b1", 1), ("b2", 1)]
     succeeded_nodes = [e["node_id"] for e in _by_type(events, "node.succeeded")]
-    assert succeeded_nodes == ["a", "b1", "b2", "gate"]
+    assert succeeded_nodes[0] == "a" and succeeded_nodes[-1] == "gate"
+    assert sorted(succeeded_nodes[1:-1]) == ["b1", "b2"]
 
     # 并行超步:b1/b2 都在任一 succeeded 之前 started(§9.6:同时 started)
     idx = {f"{e['event_type']}:{e['node_id']}": i for i, e in enumerate(events)}

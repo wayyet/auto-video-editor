@@ -258,6 +258,8 @@ class WorkflowState(TypedDict, total=False):
     # ===== Week 5 新增字段(对齐第 5 周计划 §1.1 / §4.1)=====
     # 节点 17 写,验收脚本读。Week 5 仍是 stub,产出 en_dub.wav 占位空 wav。
     en_audio_path: NotRequired[Optional[str]]
+    # node_17a 合成结果;node_17 仅在指纹与音频文件均有效时复用。
+    en_tts_synth: NotRequired[Optional[dict]]
     # 占位字段 — Week 5 暂不实写,阶段五 acceptance_check.py 读。
     final_video_path: NotRequired[Optional[str]]
     # build_graph() 启动时生成(uuid),各节点需要时读(Week 5 计划 §4.1)。

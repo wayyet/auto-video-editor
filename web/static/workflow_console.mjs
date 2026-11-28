@@ -60,7 +60,7 @@ export const CONSOLE_API_PATHS = Object.freeze({
 // 冻结契约一致;stub 永不可由浏览器指定)
 // ---------------------------------------------------------------------------
 
-export const CONSOLE_BACKENDS = Object.freeze(["claude-cli", "mcode-cli"]);
+export const CONSOLE_BACKENDS = Object.freeze(["claude-cli", "mcode-cli", "qoder-cli"]);
 
 // ---------------------------------------------------------------------------
 // 客户端限制默认值(config 端点不可用时的兜底;与服务端 config.py 默认一致)

@@ -101,7 +101,7 @@ def _parse_args() -> argparse.Namespace:
     )
     p.add_argument(
         "--llm-backend",
-        choices=("stub", "claude-cli", "mcode-cli"),
+        choices=("stub", "claude-cli", "mcode-cli", "qoder-cli"),
         default=None,
         help=(
             "可选:执行前把指定 LLM 后端注入 storyline_capabilities 默认 client"
@@ -150,7 +150,7 @@ def _maybe_preflight(args: argparse.Namespace) -> int:
         print(f"[pre-flight] ✗ {e}", file=sys.stderr)
         return 2
     except NotImplementedError as e:
-        # 非 Windows 平台:直接抛错,降级路径留给调用方
+        # 未实现的平台分支:保留明确失败,不静默跳过 pre-flight
         print(f"[pre-flight] ✗ {e}", file=sys.stderr)
         return 2
 
@@ -333,7 +333,7 @@ async def _main_async(args: argparse.Namespace) -> int:
     if getattr(args, "production", False) and not getattr(args, "llm_backend", None):
         print(
             "[llm] --production 且未指定 --llm-backend:生产模式禁止静默使用 "
-            "stub 假答案,已拒绝执行。请显式传 --llm-backend <stub|claude-cli|mcode-cli>。",
+            "stub 假答案,已拒绝执行。请显式传 --llm-backend <stub|claude-cli|mcode-cli|qoder-cli>。",
             file=sys.stderr,
         )
         return 2

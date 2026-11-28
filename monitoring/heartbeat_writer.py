@@ -13,9 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-# 默认落到 C:\ProgramData\VideoWorkflow\heartbeat.txt — 监控脚本读取同一路径。
-HEARTBEAT_FILE: Path = Path(r"C:\ProgramData\VideoWorkflow\heartbeat.txt")
-HEARTBEAT_INTERVAL_SECONDS: int = 10
+from config import HEARTBEAT_FILE, HEARTBEAT_INTERVAL_SECONDS
 
 _thread: threading.Thread | None = None
 _lock = threading.Lock()

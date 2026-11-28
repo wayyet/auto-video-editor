@@ -4,8 +4,8 @@
 --------
 - 把 ``scripts/preflight.ps1`` 这个 PowerShell 服务控制脚本包装成可被主程序
   调用的同步 API,提供结构化结果与测试替身。
-- 跨平台:Windows 上调 PowerShell 子进程;其他平台直接抛 ``NotImplementedError``,
-  由主程序 ``scripts/run_workflow.py`` 决定是否降级。
+- 跨平台:Windows 上调 PowerShell 子进程;Linux 直接检查 Docker/Postgres 并运行
+  Python 版 schema 脚本。
 - 单测友好:核心入口 ``run_preflight`` 和辅助函数都接受依赖注入的「子进程包装器」,
   便于 ``pytest-mock`` 替换。
 
@@ -14,7 +14,7 @@
 - ``PreflightConfig`` —— 数据类,可从环境变量 ``AUTO_VIDEO_EDITOR_PREFLIGHT_*`` 覆盖。
 - ``PreflightStepResult`` / ``PreflightResult`` —— 结构化结果。
 - ``PreflightError`` —— 顶层失败异常(带 step 名 + 原始 stderr 摘要)。
-- ``run_preflight(config)`` —— 主入口(Windows spawn PowerShell)。
+- ``run_preflight(config)`` —— 主入口(Windows/Linux 分平台执行)。
 - ``_postgres_reachable(uri, timeout)`` —— TCP 探测(从测试复制,独立单测)。
 - ``_run_powershell_step(script, args, timeout)`` —— 子进程包装,可被 mock。
 
@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -224,6 +225,120 @@ def _run_powershell_step(
     return completed.returncode, completed.stdout or "", completed.stderr or ""
 
 
+def _linux_docker_argv() -> list[str]:
+    return ["sudo", "docker"] if os.environ.get("AVE_DOCKER_USE_SUDO") == "1" else ["docker"]
+
+
+def _local_managed_postgres(uri: str) -> bool:
+    from urllib.parse import urlparse
+
+    try:
+        parsed = urlparse(uri)
+        return parsed.hostname in ("localhost", "127.0.0.1", "::1") and (parsed.port or 5432) == 5432
+    except ValueError:
+        return False
+
+
+def _postgres_connectable(uri: str) -> bool:
+    try:
+        import psycopg
+
+        with psycopg.connect(uri, connect_timeout=3) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT 1")
+                cur.fetchone()
+        return True
+    except Exception:
+        return False
+
+
+def _admin_postgres_uri(uri: str) -> str:
+    from urllib.parse import urlparse, urlunparse
+
+    return urlunparse(urlparse(uri)._replace(path="/postgres"))
+
+
+def _run_linux_preflight(config: PreflightConfig) -> PreflightResult:
+    uri = os.environ.get("POSTGRES_URI", "postgresql://postgres:devpass@localhost:5432/video_workflow")
+    started = _now_ms()
+    steps: list[PreflightStepResult] = []
+    local_managed = _local_managed_postgres(uri)
+    postgres_already_reachable = _postgres_connectable(uri)
+    admin_reachable = local_managed and _postgres_connectable(_admin_postgres_uri(uri))
+
+    def record(name: str, action) -> None:
+        step_started = _now_ms()
+        try:
+            error = action()
+        except Exception as exc:  # noqa: BLE001 — 任一步失败都转成结构化结果
+            error = str(exc)
+        steps.append(PreflightStepResult(
+            step=name, ok=error is None, duration_ms=_now_ms() - step_started, error=error,
+        ))
+
+    def docker_service() -> Optional[str]:
+        if (
+            config.skip_docker_service
+            or not local_managed
+            or postgres_already_reachable
+            or admin_reachable
+        ):
+            return None
+        return None if shutil.which("docker") else "找不到 docker"
+
+    def daemon() -> Optional[str]:
+        if not local_managed or postgres_already_reachable or admin_reachable:
+            return None
+        cp = subprocess.run(
+            _linux_docker_argv() + ["info"], capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=30, check=False,
+        )
+        return None if cp.returncode == 0 else _truncate(cp.stderr or cp.stdout)
+
+    def proxy() -> Optional[str]:
+        return None
+
+    def postgres_container() -> Optional[str]:
+        if config.skip_postgres_start or postgres_already_reachable or not local_managed:
+            return None
+        from runtime.linux_env import _ensure_postgres
+
+        _ensure_postgres(uri)
+        return None
+
+    def postgres_connect() -> Optional[str]:
+        if not _postgres_reachable(uri):
+            return "Postgres 不可达"
+        cp = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "verify_postgres.py"), "--allow-missing-tables"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60, check=False, env={**os.environ, "POSTGRES_URI": uri},
+        )
+        return None if cp.returncode == 0 else _truncate(cp.stderr or cp.stdout)
+
+    def schema() -> Optional[str]:
+        if config.skip_schema_setup:
+            return None
+        cp = subprocess.run(
+            [sys.executable, str(SCRIPTS_DIR / "setup_postgres_schema.py")],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=120, check=False, env={**os.environ, "POSTGRES_URI": uri},
+        )
+        return None if cp.returncode == 0 else _truncate(cp.stderr or cp.stdout)
+
+    for name, action in (
+        ("docker_service", docker_service), ("daemon", daemon), ("proxy", proxy),
+        ("postgres_container", postgres_container), ("postgres_connect", postgres_connect),
+        ("schema", schema),
+    ):
+        if steps and not steps[-1].ok:
+            break
+        record(name, action)
+    return PreflightResult(
+        ok=all(step.ok for step in steps), steps=steps, total_duration_ms=_now_ms() - started,
+    )
+
+
 # ---------------------------------------------------------------------------
 # 主入口
 # ---------------------------------------------------------------------------
@@ -237,14 +352,8 @@ def run_preflight(config: Optional[PreflightConfig] = None) -> PreflightResult:
         ``PreflightResult``:每个 step 的执行结果 + 总耗时。
 
     Raises:
-        NotImplementedError: 非 Windows 平台。
-        PreflightError: 任一步骤失败 / PowerShell 不可用 / 子进程超时。
+        PreflightError: Windows PowerShell 不可用 / 子进程超时等顶层错误。
     """
-    if sys.platform != "win32":
-        raise NotImplementedError(
-            "pre-flight 当前仅支持 Windows(Docker Desktop 是 Windows 服务)"
-        )
-
     cfg = config or PreflightConfig()
     if cfg.dry_run:
         # DryRun 模式只打印计划,不实际执行;全 step 标 ok=True。
@@ -258,6 +367,9 @@ def run_preflight(config: Optional[PreflightConfig] = None) -> PreflightResult:
             for step_name in _STEP_ORDER
         ]
         return PreflightResult(ok=True, steps=steps, total_duration_ms=0)
+
+    if sys.platform != "win32":
+        return _run_linux_preflight(cfg)
 
     script = Path(cfg.powershell_script)
     if not script.is_absolute():
@@ -365,6 +477,30 @@ def _config_to_pwsh_args(cfg: PreflightConfig) -> list[str]:
     return args
 
 
+def main(argv: Optional[list[str]] = None) -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(prog="runtime.preflight")
+    parser.add_argument("--postgres-uri")
+    parser.add_argument("--skip-postgres-start", action="store_true")
+    parser.add_argument("--skip-schema-setup", action="store_true")
+    parser.add_argument("--dry-run", action="store_true")
+    args = parser.parse_args(argv)
+    if args.postgres_uri:
+        os.environ["POSTGRES_URI"] = args.postgres_uri
+    base = PreflightConfig.from_env()
+    cfg = PreflightConfig(
+        skip_postgres_start=base.skip_postgres_start or args.skip_postgres_start,
+        skip_schema_setup=base.skip_schema_setup or args.skip_schema_setup,
+        dry_run=base.dry_run or args.dry_run,
+    )
+    result = run_preflight(cfg)
+    for step in result.steps:
+        suffix = f" — {step.error}" if step.error else ""
+        print(f"[pre-flight] {'✓' if step.ok else '✗'} {step.step} ({step.duration_ms}ms){suffix}")
+    return 0 if result.ok else 2
+
+
 __all__ = [
     "PreflightConfig",
     "PreflightStepResult",
@@ -377,3 +513,7 @@ __all__ = [
     "REPO_ROOT",
     "SCRIPTS_DIR",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

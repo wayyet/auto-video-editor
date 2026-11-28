@@ -44,6 +44,7 @@ _PTP = "storyline_plan_timeline_pro"
 _PTAT = "storyline_plan_timeline_ai_transition"
 _QA = "storyline_qa_gate"
 _JOIN = "storyline_join"
+_SCOUT = "prewarm_subtitle_scout"
 
 _STOP_NODE = "assembly_discover_and_probe"  # QC 开时 JOIN 之后的第一站
 
@@ -117,7 +118,7 @@ _CONSUMES = {
 
 #: 每轮必跑的回路节点(SW_EN 由 GC 并行 fan-out,每轮必跑)
 _LOOP_BASE = [_GC, _STR, _SW, _SW_EN, _GS, _GV, _TXT, _SB, _RTR, _PTP, _QA]
-_ONCE = [_LM, _SS, _UC, _FC]
+_ONCE = [_LM, _SS, _UC, _FC, _SCOUT]
 
 
 def _stamp_of(val):
@@ -176,6 +177,7 @@ def _run_scenario(monkeypatch: pytest.MonkeyPatch, *, web: bool, ai: bool, retri
         monkeypatch.setattr(obj, attr, h.make_stub(name))
     monkeypatch.setattr(graph_module, "is_ai_transition_enabled", lambda: ai)
     monkeypatch.setattr(config, "ASSEMBLY_QC_GATE_ENABLED", True)
+    monkeypatch.setattr(config, "SUBTITLE_SCOUT_PREWARM_ENABLED", True)
 
     g = graph_module._build_state_graph()
     compiled = g.compile(

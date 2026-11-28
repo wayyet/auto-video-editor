@@ -51,6 +51,7 @@ packaging==26.3
 # pyJianYingDraft(vendor/pyJianYingDraft/sdk,第10期效果模块迁移)运行时依赖:
 # 上游 requirements.txt 三件;uiautomation 仅因 __init__.py 顶层 import 存在性需要。
 imageio==2.38.2
+jieba==0.42.1
 numpy==2.5.3
 opencv-python-headless==4.10.0.84
 pillow==12.3.0

@@ -16,6 +16,7 @@ PostgreSQL 统一改造(方案 §4.1 / 阶段 C):
 from __future__ import annotations
 
 import fnmatch
+import ntpath
 import os
 from dataclasses import dataclass
 from pathlib import Path
@@ -596,7 +597,14 @@ WORKFLOW_ENV: str = os.environ.get("WORKFLOW_ENV", "development")  # "developmen
 # ---------------------------------------------------------------------------
 # Week 3 — 心跳监控常量
 # ---------------------------------------------------------------------------
-HEARTBEAT_FILE: Path = Path(r"C:\ProgramData\VideoWorkflow\heartbeat.txt")
+_DEFAULT_HEARTBEAT_FILE = (
+    Path(r"C:\ProgramData\VideoWorkflow\heartbeat.txt")
+    if os.name == "nt"
+    else Path(os.environ.get("XDG_STATE_HOME") or (Path.home() / ".local" / "state"))
+    / "auto-video-editor"
+    / "heartbeat.txt"
+)
+HEARTBEAT_FILE: Path = Path(os.environ.get("AVE_HEARTBEAT_FILE") or _DEFAULT_HEARTBEAT_FILE)
 HEARTBEAT_INTERVAL_SECONDS: int = 10
 HEARTBEAT_MONITOR_THRESHOLD_S: int = 120  # 外部监控判定心跳超时的阈值
 
@@ -787,6 +795,18 @@ JY_AUTO_BGM: bool = (
 # 关闭 → 退回阶段四之前的纯记录行为(只写 state.subtitle_scout_report,样式不动)。
 SUBTITLE_SCOUT_STYLE_ENABLED: bool = (
     os.environ.get("SUBTITLE_SCOUT_STYLE_ENABLED", "true").lower().strip()
+    in ("1", "true", "yes")
+)
+
+# 关闭时 node_17a 跳过,node_17 自行合成英文配音。
+EN_TTS_SPLIT_ENABLED: bool = (
+    os.environ.get("EN_TTS_SPLIT_ENABLED", "true").lower().strip()
+    in ("1", "true", "yes")
+)
+
+# 关闭时预热节点跳过,node_08 现场侦察。
+SUBTITLE_SCOUT_PREWARM_ENABLED: bool = (
+    os.environ.get("SUBTITLE_SCOUT_PREWARM_ENABLED", "true").lower().strip()
     in ("1", "true", "yes")
 )
 
@@ -1117,11 +1137,16 @@ CACHE_GLOB_SPECS: list[CacheGlobSpec] = [
 
 def _expand_cache_raw(raw: str) -> Path:
     """把清单条目展开为 Path:先替换仓库锚点占位符,再展开环境变量。"""
-    return Path(
-        os.path.expandvars(
-            raw.format(repo_root=str(REPO_ROOT), kuaishou_root=str(KUAISHOU_ROOT))
+    expanded = os.path.expandvars(
+        raw.replace("{repo_root}", str(REPO_ROOT)).replace(
+            "{kuaishou_root}", str(KUAISHOU_ROOT)
         )
     )
+    return Path(ntpath.expandvars(expanded).replace("\\", os.sep))
+
+
+def _cache_match_text(path: str | Path) -> str:
+    return str(path).replace("\\", "/")
 
 
 def _expand_spec(spec: CacheGlobSpec) -> list[Path]:
@@ -1139,9 +1164,11 @@ def _expand_spec(spec: CacheGlobSpec) -> list[Path]:
     if not root.exists():
         return []
 
+    tokens = tuple(_cache_match_text(token) for token in spec.exclude_substr)
+
     def keep(p: Path) -> bool:
-        s = str(p)
-        return not any(token in s for token in spec.exclude_substr)
+        s = _cache_match_text(p) + "/"
+        return not any(token in s for token in tokens)
 
     if spec.kind in ("dir_recurse", "file_recurse"):
         want_dirs = spec.kind == "dir_recurse"
@@ -1151,7 +1178,10 @@ def _expand_spec(spec: CacheGlobSpec) -> list[Path]:
             # 命中形如 ``\\.venv\\`` 的 token);walk 内原地改 dirnames 生效。
             dirnames[:] = [
                 d for d in dirnames
-                if not any(token in str(Path(dirpath) / d) + os.sep for token in spec.exclude_substr)
+                if not any(
+                    token in _cache_match_text(Path(dirpath) / d) + "/"
+                    for token in tokens
+                )
             ]
             if want_dirs:
                 out.extend(Path(dirpath) / d for d in dirnames if fnmatch.fnmatch(d, spec.pattern))

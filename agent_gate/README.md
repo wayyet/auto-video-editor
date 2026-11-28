@@ -1,6 +1,6 @@
 # agent_gate
 
-让 Agent 程序(MiniMax Code / Claude Code)直接驱动 `auto-video-editor` 的闸门层。
+让 Agent 程序(MiniMax Code / Claude Code / Qoder CLI)直接驱动 `auto-video-editor` 的闸门层。
 
 `auto-video-editor` 里 11 处 LLM 调用全部走 `storyline_capabilities.vlm_client` 的
 `LLMClient` 协议。`agent_gate` 提供 `GateLLMClient` —— 一个把调用转成**文件信箱任务**的
@@ -27,6 +27,17 @@ Set-Location $REPO
 & $PY -m agent_gate status --thread-id smoke-stub --outputs-root "$REPO\outputs"
 ```
 
+Linux 固定复用原虚拟环境：
+
+```bash
+REPO='/run/media/wayyet/Windows/Users/wayyet/OneDrive/Downloads/开发代码/kuaishou/auto-video-editor'
+PY="$HOME/.venvs/auto-video-editor-linux-py314/bin/python"
+cd "$REPO"
+"$PY" -m agent_gate start --thread-id smoke-stub --outputs-root "$REPO/outputs" \
+  --graph-factory graph:build_graph --backend stub --video "$REPO/inputs/30s.mp4"
+"$PY" -m agent_gate status --thread-id smoke-stub --outputs-root "$REPO/outputs"
+```
+
 完整设计、端到端时序、安全修复规格见 `docs/integration/`。
 
 ---
@@ -37,6 +48,14 @@ Set-Location $REPO
 
 ```powershell
 & $PY -m pytest agent_gate/tests -q -p no:cacheprovider
+```
+
+Linux：
+
+```bash
+"$PY" -m pytest agent_gate/tests -q -p no:cacheprovider
+# 或由统一入口设置隔离库、临时目录与 JUnit 日志
+./scripts/run_tests_linux.sh agent-gate
 ```
 
 **不能**把 `agent_gate/tests` 和仓库 `tests/` 混在一次 pytest 里跑。原因:
@@ -52,18 +71,46 @@ Set-Location $REPO
 | 命令 | 跑什么 |
 |---|---|
 | `pytest` / `pytest tests` | 仓库原有测试 |
-| `pytest agent_gate/tests` | kit 的 11 个测试文件(含 4 个安全/生命周期专项) |
+| `pytest agent_gate/tests` | kit 的测试文件(含安全/生命周期专项与显式门控的 Qoder 真机验收) |
 
-环境要求:`ffmpeg` / `ffprobe` 在 `PATH` 里。没装 `claude` 或 `mcode` 的测试会自动 skip。
+环境要求:`ffmpeg` / `ffprobe` 在 `PATH` 里。没装 `claude` 或 `mcode` 的测试会自动 skip;
+Qoder 真机测试还必须显式设置 `RUN_QODER_LIVE=1`,默认不调用真实模型。
 
-> `mcode` / `claude` **不在 PATH 也能用** —— `agent_gate/agent_bin.py` 会依次查
-> **环境变量 → PATH → 约定俗成的安装目录**(`~/.minimax-code` / `~/.claude/local`)。
+> `mcode` / `claude` / `qodercli` **不在 PATH 也能用** —— `agent_gate/agent_bin.py` 会依次查
+> **环境变量 → PATH → 约定俗成的安装目录**(`~/.minimax-code` / `~/.claude/local` /
+> `~/.local/bin` / `~/.qoder/bin/qodercli`)。
 > 这是 2026-10-20 的修复:以前只查 PATH,目录不在 PATH 时
 > ① kit 里的 mcode 用例被**静默 skip**(汇总数字看不出来),
 > ② `drive` 直接 `WinError 2` 退出码 4。
 >
 > ⚠️ 但**验收时仍要逐用例比对**,别只看汇总数字 ——
 > 汇总数字(`17 skip / 0 failure`)分不出「被 skip」和「真跑通过」。
+
+mcode 0.8 的锁定配置还会保留 `tool_search` / `mcp_invoke` 两个基础设施工具；它们只能发现或调用当前已加载的工具面。回归测试包含负向用例，确认不能借此发现 `bash/write` 或调用未注册工具。`mcode-cli` 同时兼容 0.8 的结构化输出 stderr 重试，并串行化同一进程内的 mcode 调用，避免共享 runtime 状态争用。
+
+## Qoder CLI
+
+Qoder CLI 的可执行入口是 `qodercli`。本机 PATH 里的 `qoder` 可能是 Qoder Desktop,
+本项目不会默认使用它;显式把 `AGENT_GATE_QODER_BIN` 指向桌面程序也会直接拒绝。
+
+```powershell
+qodercli --version
+$env:QODER_PERSONAL_ACCESS_TOKEN = "<PAT>"   # 或复用 qodercli 本机登录态
+$env:AGENT_GATE_QODER_BIN = "C:\Users\wayyet\.qoder\bin\qodercli\qodercli.exe"
+
+# 无状态 LLM 后端(网页创建台选 qoder-cli 时走这条)
+python -m agent_gate start --thread-id qoder-llm-001 --outputs-root outputs `
+  --backend qoder-cli --video inputs\30s.mp4
+
+# 操作员模式(先准备 project-dir;init 会生成 .mcp.json / AGENTS.md)
+python -m agent_gate drive --thread-id qoder-drive-001 --outputs-root outputs `
+  --agent qoder --project-dir E:\Documents\kuaishou\video-ops --video inputs\30s.mp4
+```
+
+- `qoder-cli`:禁用内置工具、MCP 和会话持久化;Schema 在应用层校验并重试。
+- `qoder`:只加载显式 `.mcp.json`,禁用内置工具,并拒绝 `human_resume`。
+- 真机验收:`RUN_QODER_LIVE=1 python -m pytest agent_gate/tests/test_qoder_live.py`;
+  图片附件验收额外设置 `RUN_QODER_LIVE_MEDIA=1`。
 
 ---
 
@@ -77,14 +124,14 @@ Set-Location $REPO
 | `mcp_server.py` | 暴露给 Agent 的 MCP 服务(`video-agent`) |
 | `runner.py` | worker 进程拉起 / 图执行 / 状态文件 |
 | `drive.py` | 无人值守循环,停在人工关卡时退出码 **10** |
-| `cli.py` / `cli_client.py` | 操作员侧命令行;`cli_client.py` 是 `claude-cli` / `mcode-cli` 一问一答适配器 |
+| `cli.py` / `cli_client.py` | 操作员侧命令行;`cli_client.py` 是 `claude-cli` / `mcode-cli` / `qoder-cli` 一问一答适配器 |
 | `scaffold.py` | 生成仓库外的「操作员目录」 |
 | `media.py` | ffmpeg 抽帧 |
 | `validate.py` / `protocol.py` | 结果校验 / 任务与结果的数据结构 |
 | `guard_hook.py` | Agent 工具权限面收敛钩子 |
 | `factory.py` / `launcher.py` | graph factory 解析 / 子进程启动 |
 | `safety.py` | **唯一**的标识符与路径校验入口(线程/任务白名单、路径归属、素材白名单) |
-| `agent_bin.py` | **唯一**的外部可执行文件解析入口(mcode / claude / ffmpeg):环境变量 → PATH → 约定俗成的安装目录 |
+| `agent_bin.py` | **唯一**的外部可执行文件解析入口(mcode / claude / qodercli / ffmpeg):环境变量 → PATH → 约定俗成的安装目录 |
 
 ---
 

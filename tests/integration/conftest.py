@@ -19,13 +19,28 @@ PostgreSQL 集成测试**不能**直接打生产库 ``video_workflow``。
 from __future__ import annotations
 
 import os
+import shutil
 import socket
+import subprocess
 from pathlib import Path
 import uuid
 from typing import Callable
 from urllib.parse import urlparse, urlunparse
 
 import pytest
+
+
+@pytest.fixture
+def tiny_video(tmp_path: Path) -> Path:
+    if shutil.which("ffmpeg") is None:
+        pytest.skip("本机没有 ffmpeg,无法生成测试视频")
+    video = tmp_path / "tiny.mp4"
+    subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi", "-i",
+         "testsrc=duration=1:size=320x240:rate=10", "-pix_fmt", "yuv420p", str(video)],
+        check=True, capture_output=True, timeout=60,
+    )
+    return video
 
 
 def default_postgres_uri() -> str:

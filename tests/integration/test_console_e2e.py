@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -45,18 +46,8 @@ _FIRST_EVENT_TIMEOUT_SEC = 180.0
 _POLL_INTERVAL_SEC = 2.0
 
 
-def _make_tiny_mp4(path: Path) -> None:
-    """ffmpeg 合成 1 秒彩色测试视频(无外部素材依赖)。"""
-    proc = subprocess.run(
-        ["ffmpeg", "-y", "-f", "lavfi", "-i", "testsrc=duration=1:size=320x240:rate=10",
-         "-pix_fmt", "yuv420p", str(path)],
-        capture_output=True, timeout=60,
-    )
-    assert proc.returncode == 0, f"ffmpeg 生成测试视频失败: {proc.stderr[-500:]}"
-
-
 def _kill_process_tree(proc) -> None:
-    """树杀子进程(Windows 用 taskkill /T;POSIX terminate),防测试泄漏。"""
+    """树杀子进程(Windows 用 taskkill /T;POSIX 用进程组),防测试泄漏。"""
     if proc is None or proc.poll() is not None:
         return
     try:
@@ -66,7 +57,10 @@ def _kill_process_tree(proc) -> None:
                 capture_output=True, timeout=30,
             )
         else:
-            proc.terminate()
+            if os.getpgid(proc.pid) == proc.pid:
+                os.killpg(proc.pid, signal.SIGTERM)
+            else:
+                proc.terminate()
     except Exception:  # noqa: BLE001 — 清理失败不影响断言结论
         pass
 
@@ -76,7 +70,7 @@ def _kill_process_tree(proc) -> None:
     reason="本机没有 ffmpeg/ffprobe,无法生成与校验真实视频",
 )
 def test_console_create_run_spawns_workflow_and_writes_first_events(
-    tmp_path, monkeypatch, isolated_postgres_db,
+    tmp_path, monkeypatch, isolated_postgres_db, tiny_video,
 ):
     """真实上传 + 真实子进程启动 + 首批事件写入隔离库 workflow_run_events。"""
     uri = isolated_postgres_db()
@@ -91,8 +85,7 @@ def test_console_create_run_spawns_workflow_and_writes_first_events(
     api_console._CSRF_TOKENS.clear()
     console_service._ACTIVE_PROCS.clear()
 
-    video = tmp_path / "tiny.mp4"
-    _make_tiny_mp4(video)
+    video = tiny_video
 
     proc = None
     try:

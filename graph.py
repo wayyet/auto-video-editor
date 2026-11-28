@@ -25,9 +25,9 @@
     │              → node_15_localize_covers_en ──────────────┐
     └─→ [英文线] fork_draft_for_english_branch                  │
                    → node_16a_translate_and_check  (无源字幕时正常 skip)
-                   → node_08b_add_subtitles_en     (英文字幕写入英文分支草稿)
-                   → node_10b_inject_text_fx_en    (英文花字/字幕动画)
-                   → node_17_inject_english_tts ───────────┤
+                     ├→ node_08b_add_subtitles_en → node_10b_inject_text_fx_en ─┐
+                     └→ node_17a_synthesize_english_tts(只合成,不碰草稿) ────────┤
+                                                                    [10b,17a] → node_17_inject_english_tts ─┤
                                                                 ▼
     ⇒ node_09_inject_fx              (汇合屏障:node_15 与 node_17 都完成才触发)
     → node_11_inject_sticker         (尾链 09/11/09b/12/13 同时作用于中英两份草稿;SDK 编译汇合点)
@@ -60,10 +60,18 @@
 2026-10 调序(保留,见《auto-video-editor节点调序与全量工作流设计执行计划》):
 - 英文线补 ``node_08b_add_subtitles_en`` / ``node_10b_inject_text_fx_en``;
 - ``node_09/11/12/13`` 全部推迟到 ``node_17`` 之后(列表型 fan-in 保证先后);
-- K3=B(历史:关卡③已于 2026-11-15 删除,``node_10b`` 现普通直连 17);K2=B:尾链四节点内部同时处理中英草稿;
-- ``node_08 → fork`` 显式依赖:16a 读 node_08 的 asr_segments_zh
-  (2026-11-08 B1 ASR 移除后恒为空 → 16a 正常 skip);
-- ②与③ 永不同时挂起(②在尾链,③在英文线)。
+- K3=B(历史:关卡③已于 2026-11-15 删除,``node_10b`` 曾普通直连 17;现与 17a 列表汇合);K2=B:尾链四节点内部同时处理中英草稿;
+- ``node_08 → fork`` 显式依赖:16a 的翻译源 = node_08 写出的中文字幕段
+  ``subtitle_segments_zh``(``asr_segments_zh`` 仅作旧 checkpoint 兼容兜底,
+  2026-11-08 B1 ASR 移除后新流程不再产出);
+- 人工关卡剩 ①②;③已于 2026-11-15 整体删除。
+
+2026-11 节点调序(见《节点流程顺序评估与调序设计执行计划》):
+- ``node_17a_synthesize_english_tts``:英文配音合成前移,由 16a 触发,与 08b / 15
+  同超步并行;``node_17`` 只写草稿,``[10b, 17a] → 17`` 列表屏障;
+- ``prewarm_subtitle_scout``:字幕侦察前移,由 split_shots 触发,与 understand_clips
+  并行;``[filter_clips, prewarm_subtitle_scout] → group_clips`` 列表屏障。QA 重试
+  经条件边直达 group_clips,不经此屏障,预备节点在回路上游只跑一次。
 
 2026-10 接入原"不可达节点"(保留,见《不可达节点接入LangGraph设计与执行计划》):
 - ``storyline_search_web_topic``:2026-11-14 依赖约简阶段5 起改为
@@ -145,10 +153,12 @@ from nodes.node_14_make_covers import node_14_make_covers
 from nodes.node_15_localize_covers_en import node_15_localize_covers_en
 from nodes.node_16a_translate_and_check import node_16a_translate_and_check
 from nodes.node_17_inject_english_tts import node_17_inject_english_tts
+from nodes.node_17a_synthesize_english_tts import node_17a_synthesize_english_tts
 from nodes.node_18_export_video import export_final_video
 from nodes.node_delivery_qa_repair import delivery_qa_failed, delivery_qa_repair
 from nodes.node_fork_english_branch import fork_draft_for_english_branch
 from nodes.node_join_before_delivery import join_before_delivery
+from nodes.prewarm_subtitle_scout import prewarm_subtitle_scout_node
 from state import WorkflowState
 
 # ---------------------------------------------------------------------------
@@ -536,6 +546,7 @@ def _build_state_graph():
     g.add_node("node_16a_translate_and_check", node_16a_translate_and_check)
     g.add_node("node_08b_add_subtitles_en", add_subtitles_en)
     g.add_node("node_17_inject_english_tts", node_17_inject_english_tts)
+    g.add_node("node_17a_synthesize_english_tts", node_17a_synthesize_english_tts)
     g.add_node("join_before_delivery", join_before_delivery)
     # 2026-11-07 阶段 6:可选最终 MP4 导出(交付 QA 与导出分离;开关关闭时
     # 节点显式记 skipped,不静默)。
@@ -565,6 +576,7 @@ def _build_state_graph():
     )
     g.add_node("storyline_understand_clips", storyline_understand_clips_node)
     g.add_node("storyline_filter_clips", storyline_filter_clips_node)
+    g.add_node("prewarm_subtitle_scout", prewarm_subtitle_scout_node)
     g.add_node("storyline_group_clips", storyline_group_clips_node)
     g.add_node("storyline_generate_script", storyline_generate_script_node)
     g.add_node(
@@ -662,7 +674,7 @@ def _build_state_graph():
         "node_15_localize_covers_en",
     )
 
-    # 英文线:B1 ASR 移除后 16a 无源字幕即正常 skip;08 → fork 的图边保留(拓扑不变)
+    # 英文线:16a 的翻译源 = node_08 写出的 subtitle_segments_zh,08 → fork 是真实数据依赖
     g.add_edge("node_08_add_subtitles", "fork_draft_for_english_branch")
     # 英文检索产物 → 字幕翻译参考(第九期 §6.4):两源屏障(理由同 node_15)
     g.add_edge(
@@ -670,10 +682,13 @@ def _build_state_graph():
         "node_16a_translate_and_check",
     )
     g.add_edge("node_16a_translate_and_check", "node_08b_add_subtitles_en")
-    # K3=B 历史:花字(10b)曾先于人工校对(③)——2026-11-15 关卡③整体删除后
-    # 10b 普通直连 17(历史注释见 route_after_translate 删除处)。
+    # 英文配音拆分后,10b 与 17a 在列表屏障汇合,node_17 只负责写草稿。
     g.add_edge("node_08b_add_subtitles_en", "node_10b_inject_text_fx_en")
-    g.add_edge("node_10b_inject_text_fx_en", "node_17_inject_english_tts")
+    g.add_edge("node_16a_translate_and_check", "node_17a_synthesize_english_tts")
+    g.add_edge(
+        ["node_10b_inject_text_fx_en", "node_17a_synthesize_english_tts"],
+        "node_17_inject_english_tts",
+    )
 
     # 汇合 + 尾链起点:列表语法 → 中文线(15)与英文线(17)都到才触发 node_09,只触发一次
     g.add_edge(
@@ -713,18 +728,21 @@ def _build_state_graph():
     # ---- auto 链 17 节点图边(plan_v4 §2.2 / §5 阶段 0)----
     # 起点:START 已直连 storyline_load_media(2026-11-04 阶段3)。
 
-    # LM 后主干 → split_shots(2026-11-10 前置化阶段3:web_topic 并行 fan-out 条件边
-    # 整体拆除,与 B1 移除后 split_shots 主边同一先例 —— load_media 后不再有任何旁支;
-    # 检索条件路由移到 group_clips 之后,见下面 group_clips 三路注释)。
+    # LM 后主干 → split_shots;字幕侦察预热由 split_shots 旁路触发,与视频理解并行。
+    # 检索仍在 group_clips 之后并行 fan-out。
     g.add_edge("storyline_load_media", "storyline_split_shots")
 
     # 2026-11-08 B1 ASR 移除:原条件路由(_storyline_route_after_split_shots,含
     # local_asr 旁支)删除,改为确定性主边 —— 无论素材有无音轨都进入视觉理解主链。
     g.add_edge("storyline_split_shots", "storyline_understand_clips")
+    g.add_edge("storyline_split_shots", "prewarm_subtitle_scout")
 
     # understand_clips → filter_clips → group_clips(主线)
     g.add_edge("storyline_understand_clips", "storyline_filter_clips")
-    g.add_edge("storyline_filter_clips", "storyline_group_clips")
+    g.add_edge(
+        ["storyline_filter_clips", "prewarm_subtitle_scout"],
+        "storyline_group_clips",
+    )
 
     # group_clips 出路(2026-11-14 依赖约简阶段5 起:A/B 两路并行 fan-out):
     #   A) storyline_script_template_recommendation(主链前置节点)

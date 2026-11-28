@@ -40,6 +40,8 @@ def _fake_exe(directory: Path, stem: str) -> Path:
     directory.mkdir(parents=True, exist_ok=True)
     exe = directory / (f"{stem}.CMD" if os.name == "nt" else stem)
     exe.write_text("@echo off\r\n" if os.name == "nt" else "#!/bin/sh\n", encoding="ascii")
+    if os.name != "nt":
+        exe.chmod(0o755)
     return exe
 
 
@@ -64,14 +66,12 @@ def test_resolve_agent_bin_keeps_explicit_path(tmp_path: Path) -> None:
     assert resolve_agent_bin(str(p)) == str(p)
 
 
-def test_resolve_agent_bin_finds_pathext_variant(tmp_path: Path, monkeypatch) -> None:
-    """PATH 里只有 ``.CMD`` 时,必须解析到那个 ``.CMD``。"""
+def test_resolve_agent_bin_finds_native_variant(tmp_path: Path, monkeypatch) -> None:
+    """PATH 里只有平台原生可执行文件时,必须解析到那个文件。"""
     d = tmp_path / "bin"
-    d.mkdir()
-    cmd = d / "mytool.CMD"
-    cmd.write_text("@echo off\r\n", encoding="ascii")
+    exe = _fake_exe(d, "mytool")
     monkeypatch.setenv("PATH", str(d) + os.pathsep + os.environ.get("PATH", ""))
-    assert resolve_agent_bin("mytool").lower() == str(cmd).lower()
+    assert resolve_agent_bin("mytool").lower() == str(exe).lower()
 
 
 def test_resolve_agent_bin_returns_input_when_not_found() -> None:
@@ -85,25 +85,20 @@ def test_resolve_agent_bin_empty() -> None:
 
 
 def test_mcode_launcher_resolves_bare_name(tmp_path: Path, monkeypatch) -> None:
-    """McodeLauncher 拿到裸名时,executable 必须是能直接 CreateProcess 的路径。"""
+    """McodeLauncher 拿到裸名时,executable 必须是能直接启动的路径。"""
     d = tmp_path / "bin"
-    d.mkdir()
-    cmd = d / "mcode.CMD"
-    cmd.write_text("@echo off\r\n", encoding="ascii")
+    exe = _fake_exe(d, "mcode")
     monkeypatch.setenv("PATH", str(d) + os.pathsep + os.environ.get("PATH", ""))
     monkeypatch.delenv("AGENT_GATE_MCODE_BIN", raising=False)
 
     launcher = McodeLauncher(project_dir=str(tmp_path))
-    # Windows 的 shutil.which 返回 PATHEXT 大写形式(.EXE/.CMD),比对要忽略大小写
-    assert launcher.executable.lower() == str(cmd).lower()
-    assert launcher.command()[0].lower() == str(cmd).lower()
+    assert launcher.executable.lower() == str(exe).lower()
+    assert launcher.command()[0].lower() == str(exe).lower()
 
 
 def test_claude_launcher_resolves_bare_name(tmp_path: Path, monkeypatch) -> None:
     d = tmp_path / "bin"
-    d.mkdir()
-    exe = d / "claude.exe"
-    exe.write_bytes(b"x")
+    exe = _fake_exe(d, "claude")
     monkeypatch.setenv("PATH", str(d) + os.pathsep + os.environ.get("PATH", ""))
     monkeypatch.delenv("AGENT_GATE_CLAUDE_BIN", raising=False)
 

@@ -28,8 +28,9 @@ P3b(2026-11-08):成功路径把英文配音写进**英文分支草稿** —— m
 
 from __future__ import annotations
 
+import hashlib
 import os
-
+from pathlib import Path
 from typing import Any
 
 from assembly_capabilities.run_context import RunContext
@@ -76,6 +77,55 @@ def _join_segments_text(segments_en: list[dict[str, Any]]) -> str:
         if text:
             parts.append(text)
     return " ".join(parts)
+
+
+def _tts_voice() -> str:
+    return os.environ.get(_TTS_DEFAULT_VOICE_ENV, "").strip() or _TTS_DEFAULT_VOICE_FALLBACK
+
+
+def tts_fingerprint(text: str) -> str:
+    raw = f"{_tts_voice()}|{_TTS_DEFAULT_SPEED!r}|{text}"
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def synthesize_english_tts(text: str) -> dict[str, Any]:
+    ctx = RunContext()
+    result = speech_synthesize(
+        {
+            "text": text,
+            "voice": _tts_voice(),
+            "speed": _TTS_DEFAULT_SPEED,
+            "preferred_provider": _TTS_PREFERRED_PROVIDER,
+            "retries": _TTS_RETRIES,
+        },
+        ctx,
+    )
+    if result.text.startswith("[ERROR]"):
+        return {"status": "failed", "tts_issue": result.text}
+
+    audio_path = result.data.get("audio_path")
+    from storyline_capabilities.tts_runner import read_wav_duration_ms
+
+    duration_ms = int(result.data.get("duration_ms") or 0)
+    if audio_path:
+        header_ms = read_wav_duration_ms(str(audio_path))
+        if header_ms > 0:
+            duration_ms = header_ms
+    return {
+        "status": "ok",
+        "audio_path": audio_path,
+        "duration_ms": duration_ms,
+        "fingerprint": tts_fingerprint(text),
+    }
+
+
+def _synth_reusable(synth: object, text: str) -> bool:
+    if not isinstance(synth, dict) or synth.get("status") != "ok":
+        return False
+    if synth.get("fingerprint") != tts_fingerprint(text):
+        return False
+    audio = synth.get("audio_path")
+    return bool(audio) and Path(str(audio)).is_file()
 
 
 def _write_en_voiceover_track(
@@ -206,25 +256,11 @@ def node_17_inject_english_tts(state: WorkflowState) -> dict:
             "status_log": ["node_17_inject_english_tts_done"],
         }
 
-    ctx = RunContext()
-    default_voice = (
-        os.environ.get(_TTS_DEFAULT_VOICE_ENV, "").strip()
-        or _TTS_DEFAULT_VOICE_FALLBACK
-    )
-    result = speech_synthesize(
-        {
-            "text": text,
-            "voice": default_voice,
-            "speed": _TTS_DEFAULT_SPEED,
-            "preferred_provider": _TTS_PREFERRED_PROVIDER,
-            "retries": _TTS_RETRIES,
-        },
-        ctx,
-    )
-
-    if result.text.startswith("[ERROR]"):
-        # 失败 → 不阻塞主链,error_log 追加一条 + en_audio_path = None
-        issue = result.text
+    synth = state.get("en_tts_synth")
+    if not _synth_reusable(synth, text):
+        synth = synthesize_english_tts(text)
+    if synth.get("status") != "ok":
+        issue = synth.get("tts_issue") or "[ERROR] tts failed"
         return {
             "en_audio_path": None,
             "tts_issue": issue,
@@ -232,18 +268,8 @@ def node_17_inject_english_tts(state: WorkflowState) -> dict:
             "status_log": ["node_17_inject_english_tts_done"],
         }
 
-    # 成功 → 写 en_audio_path(批4 起 en_dub_audio_path 兼容双写已移除)
-    audio_path = result.data.get("audio_path")
-
-    # 阶段 2(2026-11-09 效果缺失修复):时长以 WAV 头为准(与 P3 中文适配器
-    # 同口径)—— 计时权威是落盘文件本身;服务端返回值仅作解析失败时兜底。
-    from storyline_capabilities.tts_runner import read_wav_duration_ms
-
-    duration_ms = int(result.data.get("duration_ms") or 0)
-    if audio_path:
-        header_ms = read_wav_duration_ms(str(audio_path))
-        if header_ms > 0:
-            duration_ms = header_ms
+    audio_path = synth.get("audio_path")
+    duration_ms = int(synth.get("duration_ms") or 0)
 
     # P3b:把配音写进英文分支草稿(降级不阻塞,说明分流 status_log/error_log)
     status_log = ["node_17_inject_english_tts_done"]

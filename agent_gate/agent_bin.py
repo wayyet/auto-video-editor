@@ -24,13 +24,16 @@ from pathlib import Path
 from typing import Optional, Sequence
 
 #: Windows 上 PATHEXT 覆盖的可执行后缀(``.ps1`` 不算:CreateProcess 跑不了)。
-#: 无后缀那项给 POSIX 用。
-EXE_SUFFIXES: tuple[str, ...] = (".exe", ".cmd", ".bat", ".com", "")
+#: POSIX 只接受无后缀可执行文件,避免把 ``tool.exe`` 误当 Linux 程序。
+EXE_SUFFIXES: tuple[str, ...] = (
+    (".exe", ".cmd", ".bat", ".com", "") if os.name == "nt" else ("",)
+)
 
 #: 各 CLI 自己的安装约定,相对用户目录。不依赖 PATH。
 WELL_KNOWN_DIRS: dict[str, tuple[str, ...]] = {
     "mcode": (".minimax-code", ".minimax-code/bin"),
     "claude": (".claude/local", ".claude/bin", ".claude"),
+    "qodercli": (".local/bin", ".qoder/bin/qodercli", "AppData/Roaming/npm"),
 }
 
 #: ffmpeg 没有统一的安装位置,列几种常见摆法(支持 ``*`` 通配)。
@@ -45,6 +48,7 @@ GLOBAL_DIRS: dict[str, tuple[str, ...]] = {
 ENV_VARS: dict[str, str] = {
     "mcode": "AGENT_GATE_MCODE_BIN",
     "claude": "AGENT_GATE_CLAUDE_BIN",
+    "qodercli": "AGENT_GATE_QODER_BIN",
     "ffmpeg": "AGENT_GATE_FFMPEG_BIN",
     "ffprobe": "AGENT_GATE_FFPROBE_BIN",
 }
@@ -101,7 +105,7 @@ def _find_in_dir(name: str, directory: Path) -> Optional[str]:
     for suffix in EXE_SUFFIXES:
         cand = directory / f"{name}{suffix}"
         try:
-            if cand.is_file():
+            if cand.is_file() and (os.name == "nt" or os.access(cand, os.X_OK)):
                 return str(cand)
         except OSError:
             continue
@@ -158,6 +162,29 @@ def resolve_agent_bin(name: str) -> str:
     if os.path.sep in name or (os.path.altsep and os.path.altsep in name):
         return name
     return resolve_executable(name) or name
+
+
+#: Qoder Desktop 与 Qoder CLI 的 npm bin 都叫 ``qoder``;本项目只接受 CLI 入口。
+_QODER_DESKTOP_NAMES = frozenset({"qoder", "qoder.exe", "qoder.cmd", "qoder.bat", "qoder.com"})
+
+
+def resolve_qoder_cli_bin(name: Optional[str] = None) -> str:
+    """解析 Qoder CLI,默认只找 ``qodercli``,避免误拉起 Qoder Desktop。
+
+    优先级:显式参数 → ``AGENT_GATE_QODER_BIN`` → ``QODERCLI_BIN`` →
+    PATH / 约定安装目录。显式配置即使写错也原样返回,由子进程启动处响亮报错。
+    """
+    raw = str(name or os.environ.get("AGENT_GATE_QODER_BIN")
+              or os.environ.get("QODERCLI_BIN") or "qodercli").strip()
+    if not raw:
+        raw = "qodercli"
+    if Path(raw).name.lower() in _QODER_DESKTOP_NAMES:
+        raise ValueError("qoder 是 Qoder Desktop 入口;请改用 qodercli 或显式配置 AGENT_GATE_QODER_BIN")
+    if os.path.sep in raw or (os.path.altsep and os.path.altsep in raw):
+        return raw
+    # 显式参数/环境变量已经在上面的优先级里处理;这里不再让 resolve_executable
+    # 重复读取 AGENT_GATE_QODER_BIN,否则显式 executable 会被环境变量覆盖。
+    return resolve_executable(raw, env_var="") or raw
 
 
 def tool_dirs(names: Sequence[str]) -> list[str]:

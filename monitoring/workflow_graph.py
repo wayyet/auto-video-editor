@@ -88,7 +88,9 @@ WORKFLOW_ID = "auto_video_editor_main"
 #: 真值 storyline_plan,该出口在设计上是死分支;拓扑变更)→ bump 13。
 #: 2026-11-22 SDK 链转正:node_09b_inject_opening_hook 从 node_09→node_11 之间
 #: 后移到 node_11→node_12 之间(钩子原生写入落在 SDK 编译后,拓扑变更)→ bump 14。
-SCHEMA_VERSION = 14
+#: 2026-11 节点调序第一期:新增 node_17a_synthesize_english_tts /
+#: prewarm_subtitle_scout,10b→17 与 filter_clips→group_clips 改为列表屏障 → bump 15。
+SCHEMA_VERSION = 15
 
 #: 关卡编号全集(阶段3 删除关卡⓪后剩 ①②③;2026-11-15 关卡③删除 → ①②;
 #: 2026-11-20 起关卡① 仅 QC 降级时挂起复核,编号与恢复契约不变)
@@ -210,9 +212,14 @@ _NODE_META: dict[str, dict[str, Any]] = {
         "description": "翻译英文字幕并写入英文分支草稿与 SRT(2026-11-15 起不再做布局检测)",
     },
     "node_17_inject_english_tts": {
-        "name": "注入英文 TTS",
+        "name": "写入英文配音",
         "group": "subtitles_covers",
-        "description": "调 FireRedTTS2 生成英文配音并写入英文分支草稿;与 node_15 列表 fan-in 汇合后才触发尾链",
+        "description": "把英文配音写入英文分支草稿(优先复用 node_17a 的合成结果,缺失或不一致时自行合成);与 node_15 列表 fan-in 汇合后才触发尾链",
+    },
+    "node_17a_synthesize_english_tts": {
+        "name": "预合成英文 TTS",
+        "group": "subtitles_covers",
+        "description": "预备节点:与 node_08b / node_15 同超步提前合成英文配音,只产音频不碰草稿;失败或不一致时 node_17 自行合成",
     },
     "fork_draft_for_english_branch": {
         "name": "复制英文分支草稿",
@@ -296,6 +303,11 @@ _NODE_META: dict[str, dict[str, Any]] = {
         "name": "过滤片段",
         "group": "storyline_understand",
         "description": "按质量/相关性过滤片段",
+    },
+    "prewarm_subtitle_scout": {
+        "name": "字幕侦察预热",
+        "group": "storyline_understand",
+        "description": "预备节点:与理解片段并行对源视频做字幕排版侦察,结果写入 subtitle_scout_report 供 node_08 使用;失败或关闭时 node_08 现场侦察",
     },
     "storyline_group_clips": {
         "name": "片段分组",
@@ -385,6 +397,8 @@ _EDGE_LABELS: dict[tuple[str, str], str] = {
     ("node_07_speed_fit", "escalate_guardrail_failure"): "重试超限",
     ("node_15_localize_covers_en", "node_09_inject_fx"): "列表 fan-in(与 17 汇合)",
     ("node_17_inject_english_tts", "node_09_inject_fx"): "列表 fan-in(与 15 汇合)",
+    ("node_10b_inject_text_fx_en", "node_17_inject_english_tts"): "列表 fan-in(与 17a 汇合)",
+    ("node_17a_synthesize_english_tts", "node_17_inject_english_tts"): "列表 fan-in(与 10b 汇合)",
     # ---- auto 链条件边 ----
     # (2026-11-10:load_media → search_media「已配检索源」旁路已随检索素材节点移除删除;
     #  load_media → search_web_topic 并行旁支已随前置化阶段3 拆除,条件路由移到 group_clips 之后)
@@ -392,6 +406,9 @@ _EDGE_LABELS: dict[tuple[str, str], str] = {
     ("storyline_group_clips", "storyline_search_web_topic"): "每轮(与模板推荐并行)",
     ("storyline_search_web_topic", "storyline_generate_script"): "检索→文案",
     ("storyline_split_shots", "storyline_understand_clips"): "主干",
+    ("storyline_split_shots", "prewarm_subtitle_scout"): "字幕侦察预热旁支",
+    ("storyline_filter_clips", "storyline_group_clips"): "列表 fan-in(与字幕侦察预热汇合)",
+    ("prewarm_subtitle_scout", "storyline_group_clips"): "列表 fan-in(与过滤片段汇合)",
     ("storyline_plan_timeline_pro", "storyline_plan_timeline_ai_transition"): "AI 转场屏障",
     ("storyline_generate_ai_transition", "storyline_plan_timeline_ai_transition"): "AI 转场屏障",
     ("storyline_plan_timeline_pro", "storyline_qa_gate"): "最终时间线单源(AI 关)",

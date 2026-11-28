@@ -130,6 +130,26 @@ class TestHappyPath:
         argv = captured["argv"]
         assert argv[argv.index("--llm-backend") + 1] == "claude-cli"
 
+    def test_qoder_backend_override_recorded(self, console_env, monkeypatch):
+        captured = {}
+
+        def capturing_popen(argv, **kwargs):
+            captured["argv"] = list(argv)
+            return _FakeProc(4321)
+
+        monkeypatch.setattr("web.console_service._default_popen", lambda: capturing_popen)
+        resp = client.post(
+            "/api/console/runs",
+            data={"prompt": "p", "llm_backend": "qoder-cli"},
+            files=_files(("a.mp4", b"x")),
+        )
+        assert resp.status_code == 202, resp.text
+        tid = resp.json()["thread_id"]
+        record = json.loads((console_env / tid / "console_run.json").read_text("utf-8"))
+        assert record["llm_backend"] == "qoder-cli"
+        argv = captured["argv"]
+        assert argv[argv.index("--llm-backend") + 1] == "qoder-cli"
+
     def test_prompt_never_in_argv(self, console_env):
         """提示词只进 initial_state.json,绝不进命令行(计划 §7.3)。"""
         resp = client.post(
@@ -243,9 +263,9 @@ class TestParamValidation400:
         )
         assert state2["storyline_targets"]["speed_multiplier"] == 1.0
 
-    @pytest.mark.parametrize("backend", ["stub", "gate", "gpt-4", "claude cli"])
+    @pytest.mark.parametrize("backend", ["stub", "gate", "qoder", "gpt-4", "claude cli"])
     def test_bad_llm_backend(self, console_env, backend):
-        """stub/gate 等不在表单白名单;浏览器只允许 claude-cli / mcode-cli。"""
+        """stub/gate/qoder 等不在表单白名单;浏览器只允许 claude-cli / mcode-cli / qoder-cli。"""
         resp = client.post(
             "/api/console/runs", data={"prompt": "p", "llm_backend": backend},
             files=_files(("a.mp4", b"x")),

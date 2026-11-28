@@ -21,6 +21,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -42,7 +43,7 @@ from web.console_state import build_initial_state, new_thread_id, write_initial_
 
 #: 允许经创建台启动的 LLM 后端(与 run_workflow.py --llm-backend choices 对齐;
 #: gate 后端需要 mailbox,归 agent_gate CLI/MCP 管,不进创建台)
-CONSOLE_LAUNCH_BACKENDS: tuple[str, ...] = ("stub", "claude-cli", "mcode-cli")
+CONSOLE_LAUNCH_BACKENDS: tuple[str, ...] = ("stub", "claude-cli", "mcode-cli", "qoder-cli")
 
 
 def _now_iso() -> str:
@@ -244,7 +245,7 @@ def resolve_console_backend() -> str:
 
 
 #: 创建台表单可显式指定的后端白名单;stub 永不可由浏览器指定(防静默 Stub)
-CONSOLE_FORM_BACKENDS: tuple[str, ...] = ("claude-cli", "mcode-cli")
+CONSOLE_FORM_BACKENDS: tuple[str, ...] = ("claude-cli", "mcode-cli", "qoder-cli")
 
 
 def resolve_launch_backend(requested: str | None) -> str:
@@ -291,11 +292,23 @@ def resolve_record_backend(recorded: str | None) -> str:
 
 
 def _default_venv_python() -> str:
-    """优先用仓库主 .venv 解释器(计划 §7.1);缺失时退回当前解释器。"""
-    candidate = Path(__file__).resolve().parents[1] / ".venv" / "Scripts" / "python.exe"
-    if candidate.exists():
+    """优先用仓库主 venv 解释器;缺失时退回当前解释器。"""
+    override = os.environ.get("WORKFLOW_PYTHON")
+    if override:
+        return override
+    rel = Path(".venv") / (
+        Path("Scripts") / "python.exe" if os.name == "nt" else Path("bin") / "python"
+    )
+    candidate = Path(__file__).resolve().parents[1] / rel
+    if candidate.is_file() and (os.name == "nt" or os.access(candidate, os.X_OK)):
         return str(candidate)
     return sys.executable
+
+
+def _process_group_kwargs() -> dict[str, Any]:
+    if os.name == "nt":
+        return {"creationflags": getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)}
+    return {"start_new_session": True}
 
 
 def _default_popen() -> Callable[..., Any]:
@@ -574,7 +587,7 @@ def start_run(
     Args:
         task_dir: :func:`prepare_run` 生成的任务目录(console_run.json 必须存在
             且 ``status == "prepared"``)。
-        llm_backend: 浏览器显式选择的后端(仅 claude-cli/mcode-cli,API 层已
+        llm_backend: 浏览器显式选择的后端(仅 claude-cli/mcode-cli/qoder-cli,API 层已
             校验;空/None = 跟随服务端 CONSOLE_LLM_BACKEND 门禁)。
         popen: 进程创建函数(缺省 ``subprocess.Popen``;单测注入假实现)。
         pg_check: PG 预检函数(缺省 :func:`_check_postgres`;单测注入)。
@@ -625,7 +638,6 @@ def start_run(
             "--llm-backend", backend,
         ]
         log_path = Path(task_dir) / "console_run.log"
-        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)  # Windows 独立进程组
         try:
             with open(log_path, "ab") as log_file:
                 proc = spawn(
@@ -635,7 +647,7 @@ def start_run(
                     env=_build_launch_env(Path(task_dir)),
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
-                    creationflags=creationflags,
+                    **_process_group_kwargs(),
                 )
         except Exception as e:
             record["status"] = "failed"
@@ -706,11 +718,23 @@ def _terminate_process_tree(proc: Any) -> None:
                 capture_output=True, timeout=30, check=False,
             )
         else:
-            proc.terminate()
+            try:
+                if os.getpgid(proc.pid) == proc.pid:
+                    os.killpg(proc.pid, signal.SIGTERM)
+                else:
+                    proc.terminate()
+            except ProcessLookupError:
+                return
         try:
             proc.wait(timeout=15)
         except Exception:  # noqa: BLE001
-            pass
+            try:
+                if os.name != "nt" and os.getpgid(proc.pid) == proc.pid:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                else:
+                    proc.kill()
+            except (OSError, AttributeError):
+                pass
     except Exception:  # noqa: BLE001 — 终止失败不掩盖调用方主流程
         pass
 
@@ -1667,7 +1691,6 @@ def resume_run(
                 argv += ["--checkpoint", str(checkpoint).strip()]
 
         log_path = task_dir / "console_run.log"
-        creationflags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
             with open(log_path, "ab") as log_file:
                 proc = spawn(
@@ -1677,7 +1700,7 @@ def resume_run(
                     env=_build_launch_env(task_dir, attempt_id=attempt_id),
                     stdout=log_file,
                     stderr=subprocess.STDOUT,
-                    creationflags=creationflags,
+                    **_process_group_kwargs(),
                 )
         except Exception as e:
             _mark_record(

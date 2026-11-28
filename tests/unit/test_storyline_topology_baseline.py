@@ -54,6 +54,7 @@ _PTP = "storyline_plan_timeline_pro"
 _PTAT = "storyline_plan_timeline_ai_transition"
 _QA = "storyline_qa_gate"
 _JOIN = "storyline_join"
+_SCOUT = "prewarm_subtitle_scout"
 
 STORYLINE_NODES: set[str] = {
     _LM, _WT, _WT_EN, _SS, _GAT, _UC, _FC, _GC, _GS, _STR,
@@ -70,7 +71,6 @@ _STORYLINE_NORMAL_EDGES_BASE: set[tuple[str, str]] = {
     (_LM, _SS),
     (_SS, _UC),
     (_UC, _FC),
-    (_FC, _GC),
     (_GC, _STR),
     (_GC, _WT),   # 2026-11-14 依赖约简阶段5:检索并行 fan-out
     (_GC, _WT_EN),  # 2026-11-20 第九期:英文线并行 fan-out(不进 GS 屏障,
@@ -87,7 +87,10 @@ _STORYLINE_NORMAL_EDGES_BASE: set[tuple[str, str]] = {
 _STORYLINE_BARRIERS_BASE: set[tuple[frozenset[str], str]] = {
     (frozenset({_RTR, _TXT}), _PTP),      # 2026-11-14 依赖约简阶段1:六源缩两源
     (frozenset({_STR, _WT}), _GS),        # 2026-11-14 依赖约简阶段5:检索并行汇入
+    (frozenset({_FC, _SCOUT}), _GC),      # 2026-11 节点调序:过滤与字幕侦察汇入分组
 }
+
+_ALLOWED_BOUNDARY_EDGES: set[tuple[str, str]] = {(_SS, _SCOUT)}
 
 #: 条件路由出口(2026-11-14 阶段5 起 STR 不再有条件路由,剩 QA/JOIN 两种,
 #: 其余 storyline 节点不得有条件路由;
@@ -142,17 +145,16 @@ def _assert_storyline_section(g, *, ai_on: bool) -> None:
     start_edges = {(s, t) for s, t in edges if s == "__start__" and t.startswith("storyline_")}
     assert start_edges == {("__start__", _LM)}, f"START 直挂漂移:实际 {sorted(start_edges)}"
 
-    # 边界:storyline 节点与外层节点之间不得出现普通边
-    # (唯一交接口 = START→LM 与 JOIN 的条件出口,均已在上/下断言锁定)
+    # 边界:storyline 节点与外层节点之间只允许字幕侦察预热入边。
     mixed = {
         (s, t)
         for s, t in edges
         if (s.startswith("storyline_") ^ t.startswith("storyline_")) and s != "__start__"
-    }
+    } - _ALLOWED_BOUNDARY_EDGES
     assert not mixed, f"storyline 段与外层出现普通边直连:{sorted(mixed)}"
+    assert _ALLOWED_BOUNDARY_EDGES <= edges, "字幕侦察预热入边缺失"
 
-    # 屏障:AI 开 = PTP 两源 + PTAT 双源;AI 关 = 仅 PTP 两源
-    # (2026-11-14 依赖约简阶段1:BGM/转场/GAT 三道屏障缩为单源普通边)
+    # 屏障:基础两道 + 分组预热屏障;AI 开再增加 PTAT 双源屏障。
     storyline_barriers = {bt for bt in _barriers(g) if bt[0] and bt[1].startswith("storyline_")}
     expected_barriers = set(_STORYLINE_BARRIERS_BASE)
     if ai_on:
@@ -195,7 +197,7 @@ def test_storyline_node_inventory_frozen() -> None:
 
 
 def test_ai_on_topology_baseline_frozen() -> None:
-    """AI 开档全量快照(默认档):普通边 / 屏障 5 道 / 条件路由三源。"""
+    """AI 开档全量快照(默认档):普通边 / 屏障 4 道 / 条件路由两源。"""
     _assert_storyline_section(_build(), ai_on=True)
 
 

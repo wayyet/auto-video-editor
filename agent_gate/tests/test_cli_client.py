@@ -7,6 +7,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -108,6 +109,45 @@ def test_mcode_invoke_error_carries_stdout_tail(tmp_path, monkeypatch):
         c._invoke("s", "u", [], {"type": "object"}, tmp_path)
     msg = str(ei.value)
     assert "stdout_tail=" in msg and "schemaVersion" in msg
+
+
+def test_mcode_structured_output_stderr_is_retryable(tmp_path, monkeypatch):
+    c = McodeCLIClient(executable="definitely-not-a-real-binary-xyz", max_attempts=2)
+    monkeypatch.setattr(
+        c, "_run",
+        lambda *_args: (4, "", "mcode exec failed: Structured output did not match --output-schema"),
+    )
+    with pytest.raises(CLIBackendInvalid) as ei:
+        c.chat(system_prompt="s", user_prompt=PROMPT, json_schema=CAP)
+    assert [a["status"] for a in ei.value.attempts] == [
+        "invalid_structured_output", "invalid_structured_output",
+    ]
+
+
+def test_mcode_processes_are_serialized(tmp_path, monkeypatch):
+    c = McodeCLIClient(executable="definitely-not-a-real-binary-xyz")
+    state = {"active": 0, "max": 0}
+    guard = threading.Lock()
+
+    def fake_run_process(*_args, **_kwargs):
+        with guard:
+            state["active"] += 1
+            state["max"] = max(state["max"], state["active"])
+        time.sleep(0.05)
+        with guard:
+            state["active"] -= 1
+        return 0, "{}", ""
+
+    monkeypatch.setattr("agent_gate.cli_client.run_process", fake_run_process)
+    threads = [
+        threading.Thread(target=c._run, args=(["mcode"], "x", tmp_path))
+        for _ in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert state["max"] == 1
 
 
 def test_mcode_status_line_after_log_noise_still_succeeds(tmp_path, monkeypatch):

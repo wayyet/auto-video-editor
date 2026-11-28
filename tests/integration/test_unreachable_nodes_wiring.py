@@ -102,7 +102,7 @@ CONDITIONAL_NODES: set[str] = set()  # (storyline_search_web_topic 已随 2026-1
 _PREFIX = [
     ["storyline_load_media"],
     ["storyline_split_shots"],
-    ["storyline_understand_clips"],
+    ["prewarm_subtitle_scout", "storyline_understand_clips"],
     ["storyline_filter_clips"],
 ]
 _CYCLE = [
@@ -129,7 +129,11 @@ _SUFFIX = [
     ["node_08_add_subtitles"],
     ["fork_draft_for_english_branch", "node_10_inject_text_fx"],
     ["node_14_make_covers", "node_16a_translate_and_check"],
-    ["node_08b_add_subtitles_en", "node_15_localize_covers_en"],
+    [
+        "node_08b_add_subtitles_en",
+        "node_15_localize_covers_en",
+        "node_17a_synthesize_english_tts",
+    ],
     ["node_10b_inject_text_fx_en"],
     ["node_17_inject_english_tts"],
     ["node_09_inject_fx"],
@@ -192,6 +196,10 @@ NEIGHBORS: dict[str, tuple[set[str], set[str]]] = {
     _GAT: ({_RTR}, {_PTAT}),
     # plan_timeline_pro + generate_ai_transition 之后、qa_gate 之前
     _PTAT: ({_PTP, _GAT}, {_QA}),
+    "prewarm_subtitle_scout": (
+        {"storyline_split_shots"},
+        {"storyline_group_clips"},
+    ),
     # 2026-11-15 第六期 P1-1(assembly 前移,设计文档 §2.1):六节点入口改挂
     # storyline_join 成功条件路由,出口 assembly_write_report 交棒 generate_draft
     # (旧接线 generate_draft→assembly_* / write_report→node_06 已删除)。
@@ -206,6 +214,10 @@ NEIGHBORS: dict[str, tuple[set[str], set[str]]] = {
     ),
     "assembly_repair_loop": ({"assembly_validate_render_qc"}, {"assembly_validate_render_qc"}),
     "assembly_write_report": ({"assembly_validate_render_qc"}, {"generate_draft"}),
+    "node_17a_synthesize_english_tts": (
+        {"node_16a_translate_and_check"},
+        {"node_17_inject_english_tts"},
+    ),
 }
 
 
@@ -398,6 +410,10 @@ def test_ai_flag_off_graph_has_no_ai_nodes_wired_and_barriers_as_before(
     assert _barriers(g) == {
         (frozenset({_RTR, _RT}), _PTP),
         (frozenset({"storyline_script_template_recommendation", "storyline_search_web_topic"}), _GS),  # 2026-11-14 阶段5 并行化
+        (
+            frozenset({"storyline_filter_clips", "prewarm_subtitle_scout"}),
+            "storyline_group_clips",
+        ),
         (frozenset({"node_15_localize_covers_en", "node_17_inject_english_tts"}), "node_09_inject_fx"),
         # 2026-11-20 第九期:英文检索产物消费者(AND-join 必须用列表屏障;
         # 多条独立普通边会让目标节点每条边各执行一次,已实测证伪)
@@ -408,6 +424,15 @@ def test_ai_flag_off_graph_has_no_ai_nodes_wired_and_barriers_as_before(
         (
             frozenset({"fork_draft_for_english_branch", "storyline_search_web_topic_en"}),
             "node_16a_translate_and_check",
+        ),
+        (
+            frozenset(
+                {
+                    "node_10b_inject_text_fx_en",
+                    "node_17a_synthesize_english_tts",
+                }
+            ),
+            "node_17_inject_english_tts",
         ),
     }
 
@@ -492,6 +517,8 @@ def run_auto(
     web: bool = True,
     web_en: bool = True,
     ai: bool = True,
+    en_tts_split: bool = True,
+    subtitle_scout_prewarm: bool = True,
     has_audio: bool = True,
     query: str = "",
     target_ms: int = 35000,
@@ -527,6 +554,11 @@ def run_auto(
     monkeypatch.setattr(config, "STORYLINE_ENABLE_WEB_TOPIC_EN", web_en)
     monkeypatch.setattr(config, "STORYLINE_ENABLE_AI_TRANSITION", ai)
     monkeypatch.setattr("storyline_capabilities.ai_transition_client.ENABLE_AI_TRANSITION", ai)
+    monkeypatch.setattr(config, "EN_TTS_SPLIT_ENABLED", en_tts_split)
+    monkeypatch.setattr(config, "SUBTITLE_SCOUT_PREWARM_ENABLED", subtitle_scout_prewarm)
+    monkeypatch.setattr(
+        "nodes.node_08_add_subtitles._run_subtitle_scout", lambda _path: None
+    )
     monkeypatch.setattr(config, "ASSEMBLY_QC_GATE_ENABLED", False)  # 直连 node_06,不跑 assembly 6 节点
     if qa_target_ms is not None:
         # qa 的目标解析函数在 qa_gate 模块命名空间绑定(from ... import),patch 使用方
@@ -846,11 +878,15 @@ def test_all_flags_off_matches_pre_wiring_golden_trace(
         tmp_path,
         web=False,
         ai=False,
+        en_tts_split=False,
+        subtitle_scout_prewarm=False,
         query="夏季防晒",
         web_titles=["不应出现"],
     )
     assert run.grouped() == GOLDEN_STEPS
     assert not (WIRED_NODES & set(run.names()))
+    assert "node_17a_synthesize_english_tts_skipped" in run.status_log
+    assert "prewarm_subtitle_scout_skipped" in run.status_log
     assert run.next_nodes == ("node_12_human_add_bgm",)
     assert run.timeline is not None
     assert "ai_transitions" not in run.timeline or run.timeline["ai_transitions"] == []
@@ -958,6 +994,23 @@ def test_qa_retry_loop_still_retriggers_plan_timeline_pro(
     # 缓存命中,互联网请求只发 1 次(设计方案 §4.6)
     assert run.count("storyline_search_web_topic") == 4
     assert len(run.web_queries) == 1
+    assert run.next_nodes == ("node_12_human_add_bgm",), "图提前 END 了(D10 症状)"
+
+
+def test_prewarm_nodes_run_once_even_with_qa_retries(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    run = run_auto(
+        monkeypatch,
+        tmp_path,
+        query="夏季防晒",
+        web_titles=["防晒霜怎么选"],
+        qa_target_ms=1000,
+    )
+
+    assert run.count("storyline_group_clips") == 4
+    assert run.count("node_17a_synthesize_english_tts") == 1
+    assert run.count("prewarm_subtitle_scout") == 1
     assert run.next_nodes == ("node_12_human_add_bgm",), "图提前 END 了(D10 症状)"
 
 

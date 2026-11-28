@@ -5,7 +5,7 @@
 默认客户端长期停留在 Week4 Mock(输出 ``[EN] 中文``)。本模块把"注册 VLM client
 + 注册翻译 client"收敛到一处:
 
-- 真实后端(claude-cli / mcode-cli / gate)→ 同一个 client 实例既注入 VLM
+- 真实后端(claude-cli / mcode-cli / qoder-cli / gate)→ 同一个 client 实例既注入 VLM
   默认,又包装成 :class:`~jy_common.translate_client.LLMTranslateClient` 注入
   翻译默认 —— 翻译与脚本生成共用同一模型/配置(修订计划 §5.2 第 1 条);
 - stub 后端 → 翻译侧保持 :class:`~jy_common.translate_client.MockTranslateClient`
@@ -19,7 +19,7 @@ from __future__ import annotations
 from typing import Any
 
 #: 显式按真实翻译装配的后端选择集(与 run/resume CLI --llm-backend 白名单一致)
-_REAL_BACKENDS: tuple[str, ...] = ("claude-cli", "mcode-cli", "gate")
+_REAL_BACKENDS: tuple[str, ...] = ("claude-cli", "mcode-cli", "qoder-cli", "gate")
 
 
 def build_translator(backend: str | None, client: Any) -> Any:

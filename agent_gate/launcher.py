@@ -1,10 +1,10 @@
-"""无人值守地拉起 Agent 程序(claude / mcode),让它去处理一批 LLM 任务。
+"""无人值守地拉起 Agent 程序(claude / mcode / qoder),让它去处理一批 LLM 任务。
 
 和 cli_client 的区别:
     cli_client  把 Agent 当「大模型」用:一问一答,没有工具。
     launcher    把 Agent 当「操作员」用:它自己调 MCP 工具领任务、交答案。
 
-两个程序都从 cwd(project_dir)读 `.mcp.json`,所以 project_dir 里要有 .mcp.json
+三个程序都从 cwd(project_dir)读 `.mcp.json`,所以 project_dir 里要有 .mcp.json
 和 CLAUDE.md / AGENTS.md。提示词一律走 stdin:
     - `claude --allowedTools` 是可变参数,后面跟的提示词会被当成工具名;
     - Windows 命令行有长度上限。
@@ -17,8 +17,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from agent_gate.agent_bin import resolve_agent_bin
-from agent_gate.cli_client import CLIBackendFailed, CLIBackendTimeout, build_agent_env, run_process
+from agent_gate.agent_bin import resolve_agent_bin, resolve_qoder_cli_bin
+from agent_gate.cli_client import (
+    CLIBackendFailed,
+    CLIBackendTimeout,
+    QODER_ENV_KEEP,
+    build_agent_env,
+    run_process,
+)
 
 MCP_SERVER_NAME = "video-agent"   # 必须与 .mcp.json 里的服务名一致
 
@@ -28,6 +34,7 @@ __all__ = [
     "ClaudeLauncher",
     "MCP_SERVER_NAME",
     "McodeLauncher",
+    "QoderLauncher",
     "LaunchResult",
     "build_launcher",
     "resolve_agent_bin",
@@ -154,17 +161,67 @@ class McodeLauncher(AgentLauncher):
         return cmd + self.extra_args
 
 
+class QoderLauncher(AgentLauncher):
+    """`qodercli -p`:只加载显式 ``.mcp.json``,只允许 video-agent MCP 工具。
+
+    ``--tools ""`` 去掉全部内置工具;``--strict-mcp-config`` 忽略用户/项目
+    settings 里的其它 MCP。``--allowed-tools mcp__video-agent__*`` 预授权工作
+    工具,``human_resume`` 再显式拒绝,防止操作员目录使用 ``--with-human-tool``
+    后绕过人工关卡。
+    """
+
+    name = "qoder"
+    env_bin = "AGENT_GATE_QODER_BIN"
+    default_bin = "qodercli"
+
+    def __init__(self, *, executable: Optional[str] = None, **kw: Any) -> None:
+        resolved = resolve_qoder_cli_bin(
+            executable or os.environ.get(self.env_bin) or os.environ.get("QODERCLI_BIN") or self.default_bin
+        )
+        super().__init__(executable=resolved, **kw)
+
+    def command(self) -> list[str]:
+        cmd = [
+            self.executable, "-p", "--output-format", "json",
+            "--permission-mode", "dont_ask",
+            "--tools", "",
+            "--mcp-config", str(Path(self.project_dir) / ".mcp.json"),
+            "--strict-mcp-config",
+            "--allowed-mcp-server-names", MCP_SERVER_NAME,
+            "--allowed-tools", f"mcp__{MCP_SERVER_NAME}__*",
+            "--disallowed-tools", f"mcp__{MCP_SERVER_NAME}__human_resume",
+            "--no-session-persistence",
+        ]
+        if self.model:
+            cmd += ["--model", self.model]
+        return cmd + self.extra_args
+
+    def env(self) -> dict[str, str]:
+        return build_agent_env(self.clean_env, self.extra_env, preserve_env=QODER_ENV_KEEP)
+
+
 def build_launcher(agent: str, **kw: Any) -> AgentLauncher:
     a = (agent or "").strip().lower()
     if a == "claude":
         return ClaudeLauncher(**kw)
     if a == "mcode":
         return McodeLauncher(**kw)
-    raise ValueError(f"未知 Agent:{agent!r}(本方案只验证了 claude / mcode)")
+    if a == "qoder":
+        return QoderLauncher(**kw)
+    raise ValueError(f"未知 Agent:{agent!r}(本方案只验证了 claude / mcode / qoder)")
 
 
 def summarize_output(agent: str, stdout: str) -> dict[str, Any]:
     """从 Agent 的 JSON 输出里取几个字段,写日志用。解析失败返回空字典。"""
+    if agent == "qoder":
+        try:
+            obj = json.loads(stdout.lstrip("\ufeff").strip())
+        except (json.JSONDecodeError, IndexError):
+            return {}
+        if not isinstance(obj, dict):
+            return {}
+        keys = ("is_error", "subtype", "duration_ms", "num_turns", "usage")
+        return {k: obj[k] for k in keys if k in obj}
     try:
         obj = json.loads(stdout.strip().splitlines()[-1]) if stdout.strip() else {}
     except (json.JSONDecodeError, IndexError):

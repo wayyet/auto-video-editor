@@ -180,7 +180,7 @@ test("buildCreateFormData 字段与冻结契约一致", () => {
 
 test("Agent 后端选择:CONSOLE_BACKENDS 冻结契约 + validateParams/buildCreateFormData", () => {
   // 白名单与后端 CONSOLE_FORM_BACKENDS 一致(stub 永不可由浏览器指定)
-  assert.deepEqual([...CONSOLE_BACKENDS], ["claude-cli", "mcode-cli"]);
+  assert.deepEqual([...CONSOLE_BACKENDS], ["claude-cli", "mcode-cli", "qoder-cli"]);
 
   const base = { prompt: "p", target_duration_ms: 35000, ratio: "9:16", lang: "zh" };
   // 缺省/空串 = 跟随服务端默认,合法
@@ -189,8 +189,10 @@ test("Agent 后端选择:CONSOLE_BACKENDS 冻结契约 + validateParams/buildCre
   // 白名单内合法
   assert.equal(validateParams({ ...base, llm_backend: "claude-cli" }, SMALL_LIMITS).backend, "");
   assert.equal(validateParams({ ...base, llm_backend: "mcode-cli" }, SMALL_LIMITS).backend, "");
+  assert.equal(validateParams({ ...base, llm_backend: "qoder-cli" }, SMALL_LIMITS).backend, "");
   // 白名单外(含 stub)报错
   assert.match(validateParams({ ...base, llm_backend: "stub" }, SMALL_LIMITS).backend, /Agent/);
+  assert.match(validateParams({ ...base, llm_backend: "qoder" }, SMALL_LIMITS).backend, /Agent/);
   assert.match(validateParams({ ...base, llm_backend: "gpt-4" }, SMALL_LIMITS).backend, /Agent/);
 
   // FormData:非空才追加(旧契约向后兼容:不带字段 = 服务端默认)
@@ -198,6 +200,8 @@ test("Agent 后端选择:CONSOLE_BACKENDS 冻结契约 + validateParams/buildCre
   addFiles(state, [makeFileEntry(new File([new Uint8Array([1])], "a.mp4", { lastModified: 1 }))]);
   const fdWith = buildCreateFormData(state, { ...base, llm_backend: "claude-cli" });
   assert.equal(fdWith.get("llm_backend"), "claude-cli");
+  const fdQoder = buildCreateFormData(state, { ...base, llm_backend: "qoder-cli" });
+  assert.equal(fdQoder.get("llm_backend"), "qoder-cli");
   const fdWithout = buildCreateFormData(state, base);
   assert.equal(fdWithout.get("llm_backend"), null);
 });

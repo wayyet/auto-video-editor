@@ -356,8 +356,9 @@ def test_checkpoint3_node_removed_and_10b_17_direct(monkeypatch):
     # 2026-11-20 关卡①条件挂起:node_06 展示元数据改写(QC 降级复核),拓扑
     # 零变更,按 bump4 先例仅元数据文案也 bump(布局缓存失效)→ 11;
     # 2026-11-20 第九期:新增 storyline_search_web_topic_en 节点(拓扑变更)→ 12;
-    # 2026-11-21 边核验 R2 第二步:join 条件路由删除 END 出口(拓扑变更)→ 13
-    assert SCHEMA_VERSION >= 12  # 12 起英文线接入;之后的拓扑变更只会继续 bump
+    # 2026-11-21 边核验 R2 第二步:join 条件路由删除 END 出口(拓扑变更)→ 13;
+    # 2026-11 节点调序第一期:新增 17a/scout 预热并调整两道屏障 → 15。
+    assert SCHEMA_VERSION == 15
     assert CHECKPOINT_MARKS == ("①", "②")
 
 

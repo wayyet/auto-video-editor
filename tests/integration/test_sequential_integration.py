@@ -24,6 +24,7 @@ from langgraph.errors import GraphInterrupt
 from langgraph.types import Command
 
 from graph import build_graph
+from draft_ops.draft_integrity import REQUIRED_FEATURE_KEYS
 from state import WorkflowState
 
 
@@ -37,9 +38,10 @@ def _qc_channel_off(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(_config, "ASSEMBLY_QC_GATE_ENABLED", False)
 
 
-def _seed_draft(draft_dir: Path, duration_us: int = 60_000_000) -> Path:
+def _seed_draft(draft_dir: Path, video_path: Path, duration_us: int = 60_000_000) -> Path:
     """预置一份带 segments 的 draft_content.json(模拟节点 5 写完的状态)。"""
     draft_dir.mkdir(parents=True, exist_ok=True)
+    video_path.write_bytes(b"fake")
     draft_file = draft_dir / "draft_content.json"
     seg_dur = duration_us // 6
     segments = []
@@ -49,13 +51,14 @@ def _seed_draft(draft_dir: Path, duration_us: int = 60_000_000) -> Path:
         segments.append({
             "id": f"seg-{i + 1}",
             "material_id": "v1",
+            "source_timerange": {"start": cursor, "duration": seg_dur},
             "target_timerange": {"start": cursor, "duration": seg_dur},
         })
         cursor += seg_dur
     draft = {
         "canvas_config": {"width": 1080, "height": 1920},
         "duration": duration_us,
-        "materials": {"videos": [{"id": "v1", "path": "C:/tmp/fake.mp4",
+        "materials": {"videos": [{"id": "v1", "path": str(video_path),
                                   "material_name": "clip_0001"}]},
         "tracks": [{"type": "video", "fps": 30, "segments": segments}],
     }
@@ -95,13 +98,14 @@ def seeded_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Workf
     避免污染工作目录的默认 drafts/default。
     """
     draft_dir = tmp_path / "drafts" / "demo"
-    draft_file = _seed_draft(draft_dir, duration_us=60_000_000)
+    video_path = tmp_path / "fake.mp4"
+    draft_file = _seed_draft(draft_dir, video_path, duration_us=60_000_000)
 
     monkeypatch.setenv("AUTO_VIDEO_EDITOR_DRAFT_DIR", str(draft_dir))
 
     state: WorkflowState = {
         "session_id": "seq-integration",
-        "video_input_path": str(tmp_path / "fake.mp4"),
+        "video_input_path": str(video_path),
         "draft_path": str(draft_file),
         "draft_encryption_status": "plaintext",
         "draft_version_strategy": "strategy_a_version_lock",
@@ -177,9 +181,60 @@ def test_sequential_full_run_no_reruns(seeded_state, tmp_path: Path) -> None:
     assert "node_13_adjust_volume_done" in final["status_log"]
 
 
-def test_sequential_produces_complete_draft(seeded_state, tmp_path: Path) -> None:
+def test_sequential_produces_complete_draft(seeded_state, tmp_path: Path, monkeypatch) -> None:
     """草稿产物应含字幕/转场/视频特效/贴纸,且 duration ≤ 35s。"""
     state, draft_file = seeded_state
+    state["required_features"] = {key: False for key in REQUIRED_FEATURE_KEYS}
+    video_path = Path(state["video_input_path"])
+    clips = []
+    voiceover = {}
+    group_scripts = []
+    for i in range(6):
+        group_id = f"group_{i + 1:04d}"
+        voiceover_id = f"voiceover_{i + 1:04d}"
+        voiceover[group_id] = voiceover_id
+        group_scripts.append({"group_id": group_id, "narration": f"第{i + 1}句旁白。"})
+        clips.append({
+            "clip_id": f"clip_{i + 1:04d}",
+            "source_media_id": "media_0001",
+            "source_in_ms": i * 10_000,
+            "source_out_ms": (i + 1) * 10_000,
+            "timeline_in_ms": i * 35_000 // 6,
+            "timeline_out_ms": (i + 1) * 35_000 // 6,
+            "voiceover_id": voiceover_id,
+        })
+    state["storyline_plan"] = {
+        "schema_version": "1.0", "job_id": "seq-integration", "created_at_ms": 0,
+        "source_media": [{
+            "media_id": "media_0001", "file_uri": video_path.as_uri(),
+            "duration_ms": 60_000, "media_type": "video",
+        }],
+        "clips": clips,
+        "audio": {"bgm_ref": None, "voiceover": json.dumps(voiceover)},
+        "subtitles": {"zh": None, "en": None},
+        "options": {"enable_ai_transition": False, "enable_voiceover": True,
+                    "max_duration_ms": 35_000},
+    }
+    plan = state["storyline_plan"]
+    script_file = tmp_path / "script.json"
+    script_file.write_text(
+        json.dumps({"group_scripts": group_scripts}, ensure_ascii=False), encoding="utf-8"
+    )
+    state["storyline_script_artifact"] = str(script_file)
+    import nodes.storyline.join_storyline as join_mod
+
+    monkeypatch.setattr(join_mod, "_read_timeline_dict", lambda state: plan)
+    monkeypatch.setattr(
+        "graph.storyline_generate_script_node",
+        lambda state: {
+            "storyline_script_artifact": str(script_file),
+            "status_log": ["storyline_generate_script_done"],
+        },
+    )
+    monkeypatch.setattr(
+        "nodes.node_11_inject_sticker.resolve_sticker_resource_id",
+        lambda text: "1234567890123456789",
+    )
     thread_id = "seq-complete"
 
     g = build_graph(checkpointer=InMemorySaver(), thread_id=thread_id, start_heartbeat_thread=False)
@@ -199,11 +254,10 @@ def test_sequential_produces_complete_draft(seeded_state, tmp_path: Path) -> Non
     draft = json.loads(draft_file.read_text(encoding="utf-8"))
     materials = draft["materials"]
 
-    # 字幕/转场/贴纸 — 应非空;视频特效 2026-11-11 起模板清空(全片模糊类
-    # 特效致成片模糊)→ node_09 降级不注入,保持为空
+    # 字幕/转场/贴纸 — 应非空;视频特效保留尾链氛围光效与开场 hook 特效。
     assert materials.get("texts"), "字幕应被注入"
     assert materials.get("transitions"), "转场应被注入"
-    assert not materials.get("video_effects"), "视频特效已停用(全片模糊类特效),应为空"
+    assert any(e.get("id") == "hook-effect-1" for e in materials.get("video_effects") or [])
     assert materials.get("stickers"), "贴纸应被注入"
 
     # 步骤 7 应已将总时长压到 ≤ 35s

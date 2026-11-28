@@ -132,6 +132,13 @@ class TestResolvedCachePaths:
         monkeypatch.setattr(config, "CACHE_GLOB_SPECS", [])
         assert tmp_path / "envcache" in config.resolved_cache_paths()
 
+    def test_posix_env_var_expansion(self, tmp_path, monkeypatch):
+        (tmp_path / "envcache").mkdir()
+        monkeypatch.setenv("TEST_AV_CACHE_ROOT", str(tmp_path))
+        monkeypatch.setattr(config, "CACHE_PATHS_TO_CLEAN", [r"${TEST_AV_CACHE_ROOT}/envcache"])
+        monkeypatch.setattr(config, "CACHE_GLOB_SPECS", [])
+        assert tmp_path / "envcache" in config.resolved_cache_paths()
+
     def test_kuaishou_root_is_parent_of_repo(self):
         """锚点关系不变式:kuaishou 同级根 = 仓库根的父目录。"""
         assert config.KUAISHOU_ROOT == config.REPO_ROOT.parent
