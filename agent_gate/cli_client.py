@@ -23,8 +23,9 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from pathlib import Path
-from typing import Any, Mapping, Optional, Sequence
+from typing import Any, Callable, Mapping, Optional, Sequence
 
 from agent_gate.agent_bin import resolve_agent_bin, resolve_qoder_cli_bin
 from agent_gate.media import extract_frames, is_image
@@ -102,9 +103,34 @@ def _kill_tree(p: "subprocess.Popen[bytes]") -> None:
             pass
 
 
+def _signal_tree(p: "subprocess.Popen[bytes]", *, force: bool = False) -> None:
+    """先温和终止进程树，失败/超时后再强制清理。"""
+    try:
+        if os.name == "nt":
+            if force:
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(p.pid)],
+                               capture_output=True, timeout=15)
+            else:
+                p.terminate()
+            return
+        os.killpg(os.getpgid(p.pid), signal.SIGKILL if force else signal.SIGTERM)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            p.kill()
+        except OSError:
+            pass
+
+
 def run_process(cmd: list[str], stdin_text: str, *, cwd: str, env: dict[str, str],
-                timeout_s: float, label: str = "cli") -> tuple[int, str, str]:
-    """起子进程、写 stdin、等结果。超时就杀掉整棵进程树并抛 CLIBackendTimeout。"""
+                timeout_s: float, label: str = "cli",
+                stop_event: Optional[threading.Event] = None,
+                on_start: Optional[Callable[["subprocess.Popen[bytes]"], None]] = None,
+                ) -> tuple[int, str, str]:
+    """起子进程、写 stdin、等结果；支持协作取消与启动回调。
+
+    读取 stdout/stderr 使用独立线程，避免 Agent 大量输出时管道写满死锁。
+    ``stop_event`` 被设置时先温和终止，3 秒后升级为整树强制终止。
+    """
     kw: dict[str, Any] = {}
     if os.name == "nt":
         kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
@@ -115,13 +141,66 @@ def run_process(cmd: list[str], stdin_text: str, *, cwd: str, env: dict[str, str
                              stderr=subprocess.PIPE, cwd=cwd, env=env, **kw)
     except FileNotFoundError as e:
         raise CLIBackendFailed(f"找不到可执行文件 {cmd[0]!r}:{e}") from e
+    if on_start is not None:
+        on_start(p)
+    out_chunks: list[bytes] = []
+    err_chunks: list[bytes] = []
+
+    def _read(pipe: Any, chunks: list[bytes]) -> None:
+        try:
+            while True:
+                block = pipe.read(65536)
+                if not block:
+                    break
+                chunks.append(block)
+        except (OSError, ValueError):
+            pass
+
+    readers = [
+        threading.Thread(target=_read, args=(p.stdout, out_chunks), daemon=True),
+        threading.Thread(target=_read, args=(p.stderr, err_chunks), daemon=True),
+    ]
+    for thread in readers:
+        thread.start()
     try:
-        out, err = p.communicate(stdin_text.encode("utf-8"), timeout=timeout_s)
-    except subprocess.TimeoutExpired as e:
-        _kill_tree(p)
-        p.communicate()
-        raise CLIBackendTimeout(f"{label} 超过 {timeout_s:.0f}s 未结束") from e
-    return p.returncode, out.decode("utf-8", "replace"), err.decode("utf-8", "replace")
+        if p.stdin is not None:
+            p.stdin.write(stdin_text.encode("utf-8"))
+            p.stdin.close()
+    except (BrokenPipeError, OSError):
+        pass
+
+    deadline = time.monotonic() + max(0.1, float(timeout_s))
+    cancelled = False
+    timed_out = False
+    while p.poll() is None:
+        if stop_event is not None and stop_event.is_set():
+            cancelled = True
+            _signal_tree(p, force=False)
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                _signal_tree(p, force=True)
+            break
+        if time.monotonic() >= deadline:
+            timed_out = True
+            _signal_tree(p, force=False)
+            try:
+                p.wait(timeout=3)
+            except Exception:
+                _signal_tree(p, force=True)
+            break
+        if stop_event is not None:
+            stop_event.wait(0.1)
+        else:
+            time.sleep(0.1)
+    for thread in readers:
+        thread.join(timeout=5)
+    if timed_out:
+        raise CLIBackendTimeout(f"{label} 超过 {timeout_s:.0f}s 未结束")
+    # 取消不是后端失败：drive 会把自己的 outcome 映射为 cancelled。
+    if cancelled and p.returncode not in (0, None):
+        return p.returncode, b"".join(out_chunks).decode("utf-8", "replace"), b"".join(err_chunks).decode("utf-8", "replace")
+    return p.returncode, b"".join(out_chunks).decode("utf-8", "replace"), b"".join(err_chunks).decode("utf-8", "replace")
 
 
 def _mime(path: str) -> str:

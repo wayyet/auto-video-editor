@@ -38,7 +38,11 @@ export const CONSOLE_API_PATHS = Object.freeze({
   listRuns: "/api/console/runs",
   runDetail: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}`,
   resumeRun: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/resume`,
+  attachRun: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/attach`,
   cancelRun: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/cancel`,
+  logs: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/logs`,
+  delivery: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/delivery`,
+  qaRecheck: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/qa-recheck`,
   // 2026-11-07:历史任务行内删除(终态/未启动;任务目录+PG事件,不可恢复)
   deleteRun: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/delete`,
   // 2026-11-06:清除可再生缓存(维护入口)
@@ -56,11 +60,20 @@ export const CONSOLE_API_PATHS = Object.freeze({
 });
 
 // ---------------------------------------------------------------------------
-// Agent 智能体白名单(与后端 web/console_service.py CONSOLE_FORM_BACKENDS
-// 冻结契约一致;stub 永不可由浏览器指定)
+// 链路 B 操作员白名单（不是链路 A 的 *-cli 后端）。
 // ---------------------------------------------------------------------------
 
-export const CONSOLE_BACKENDS = Object.freeze(["claude-cli", "mcode-cli", "qoder-cli"]);
+export const CONSOLE_AGENTS = Object.freeze(["claude", "mcode", "qoder"]);
+export const CONSOLE_AGENT_LABELS = Object.freeze({
+  claude: "Claude Agent",
+  mcode: "MCode Agent",
+  qoder: "Qoder Agent",
+});
+export const LEGACY_BACKEND_TO_AGENT = Object.freeze({
+  "claude-cli": "claude",
+  "mcode-cli": "mcode",
+  "qoder-cli": "qoder",
+});
 
 // ---------------------------------------------------------------------------
 // 客户端限制默认值(config 端点不可用时的兜底;与服务端 config.py 默认一致)
@@ -161,14 +174,14 @@ export function removeFile(state, index) {
 // ---------------------------------------------------------------------------
 
 /**
- * 校验提交参数;返回错误对象 { prompt, duration, ratio, lang, speed, backend },全空表示通过。
- * params: { prompt, target_duration_ms, ratio, lang, speed_multiplier?, llm_backend? }
- * llm_backend 为空 = 跟随服务端默认(合法);非空必须 ∈ CONSOLE_BACKENDS。
+ * 校验提交参数;返回错误对象 { prompt, duration, ratio, lang, speed, agent },全空表示通过。
+ * params: { prompt, target_duration_ms, ratio, lang, speed_multiplier?, agent? }
+ * agent 为空 = 跟随服务端默认(合法);非空必须 ∈ CONSOLE_AGENTS。
  * speed_multiplier 缺省按 1(自动)处理;非法(非有限数/越界)报 speed 错误。
  */
 export function validateParams(params, limits) {
   const lim = { ...DEFAULT_LIMITS, ...(limits || {}) };
-  const errors = { prompt: "", duration: "", ratio: "", lang: "", speed: "", backend: "" };
+  const errors = { prompt: "", duration: "", ratio: "", lang: "", speed: "", agent: "" };
   const prompt = String((params && params.prompt) || "").trim();
   if (!prompt) errors.prompt = "请输入剪辑提示词";
   else if (prompt.length > lim.prompt_max_chars) {
@@ -188,8 +201,8 @@ export function validateParams(params, limits) {
   if (!Number.isFinite(speed) || speed < lim.speed_multiplier_default || speed > lim.speed_multiplier_max) {
     errors.speed = `快进速度须为 ${lim.speed_multiplier_default} ≤ 值 ≤ ${lim.speed_multiplier_max}`;
   }
-  const backend = String((params && params.llm_backend) || "").trim();
-  if (backend && !CONSOLE_BACKENDS.includes(backend)) errors.backend = "Agent 智能体非法";
+  const agent = String((params && params.agent) || "").trim();
+  if (agent && !CONSOLE_AGENTS.includes(agent)) errors.agent = "执行 Agent 非法";
   return errors;
 }
 
@@ -284,9 +297,9 @@ export function buildCreateFormData(state, params) {
   fd.append("lang", String((params && params.lang) || ""));
   // 快进速度(倍)(2026-11-14):恒下发,缺省 1 = 自动;服务端二次校验范围
   fd.append("speed_multiplier", String(Number(params && params.speed_multiplier) || 1));
-  // Agent 智能体选择(2026-11-07):非空才下发,保持旧契约向后兼容(缺省 = 服务端默认)
-  const backend = String((params && params.llm_backend) || "").trim();
-  if (backend) fd.append("llm_backend", backend);
+  // 链路 B 操作员；缺省由服务端配置解析。
+  const agent = String((params && params.agent) || "").trim();
+  if (agent) fd.append("agent", agent);
   // 必需功能(阶段 6):全量下发勾选态,服务端写进 required_features
   const required = (params && params.required_features) || {};
   for (const [formKey, featureKey] of REQUIRED_FEATURE_FIELDS) {
@@ -350,7 +363,13 @@ export const HISTORY_STATE_LABEL = Object.freeze({
   waiting_human: "等待人工关卡",
   completed: "已完成",
   failed: "失败",
+  cancelling: "正在取消",
   cancelled: "已取消",
+  need_input: "缺少输入/配置",
+  budget_exhausted: "预算已耗尽",
+  stalled: "Agent 无进展",
+  crashed: "Worker 已崩溃",
+  orphaned: "控制器已退出(Worker 存活)",
   unknown: "未知(进程已退出且无事件)",
 });
 
@@ -365,12 +384,17 @@ export function canResume(state) {
  * 监控页行内「恢复」按钮仍只认 waiting_human,行为零变化。
  */
 export function canResumeOrRetry(state) {
-  return state === "waiting_human" || state === "failed";
+  return state === "waiting_human" || state === "failed" || state === "crashed";
 }
 
 /** 取消只对"服务端还能管到的活跃运行"开放(unknown/终态一律不可)。 */
 export function canCancel(state) {
   return state === "running" || state === "starting";
+}
+
+/** drive 已退出但 worker 仍存活，或监督预算/无进展结束后可重新接管。 */
+export function canAttach(state) {
+  return state === "orphaned" || state === "budget_exhausted" || state === "stalled";
 }
 
 /**
@@ -443,7 +467,13 @@ export const ATTEMPT_RESULT_LABEL = Object.freeze({
  */
 export function formatAttemptEntry(entry) {
   if (!entry || typeof entry !== "object") return "";
-  const parts = [entry.mode === "retry" ? "重试失败节点" : "恢复运行"];
+  const modeLabel = {
+    retry: "重试失败节点",
+    resume: "恢复运行",
+    attach: "重新接管控制器",
+    start: "启动运行",
+  }[entry.mode] || "执行尝试";
+  const parts = [modeLabel];
   if (entry.at) parts.push(String(entry.at).replace("T", " ").slice(0, 19));
   if (entry.result) {
     parts.push(ATTEMPT_RESULT_LABEL[entry.result] || String(entry.result));
@@ -461,5 +491,10 @@ export function formatAttemptEntry(entry) {
  */
 export function historyActions(row) {
   const state = row && row.state;
-  return { resume: canResume(state), cancel: canCancel(state), delete: canDelete(state) };
+  return {
+    resume: canResume(state),
+    cancel: canCancel(state),
+    attach: canAttach(state),
+    delete: canDelete(state),
+  };
 }

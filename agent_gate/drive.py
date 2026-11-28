@@ -6,20 +6,25 @@
     - 任务协议是无状态的(task_id 由请求内容哈希而来),所以「结束了就再拉起一个」天然安全。
 
 退出码(CLI 用):0 完成;1 流水线失败;2 缺少输入;3 超出预算;4 Agent 没进展;
-               5 worker 崩溃且不能自动恢复;10 停在人工关卡,等真人。
+               5 worker 崩溃且不能自动恢复;10 停在人工关卡,等真人;130 已取消。
 """
 from __future__ import annotations
 
+import os
+import signal
+import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent_gate import runner, service
 from agent_gate.launcher import AgentLauncher, summarize_output
-from agent_gate.mailbox import Mailbox
+from agent_gate.mailbox import Mailbox, atomic_write_json, read_json
+from agent_gate.protocol import utc_now
 
 EXIT_CODES = {"done": 0, "failed": 1, "need_input": 2, "budget": 3, "stalled": 4,
-              "crashed": 5, "ask_human": 10}
+              "crashed": 5, "ask_human": 10, "cancelled": 130}
 
 BATCH_PROMPT = (
     "你是 video-agent 流水线的「大模型」。thread_id={thread_id}。\n"
@@ -32,6 +37,46 @@ BATCH_PROMPT = (
 )
 
 
+def _identity(proc: Any) -> dict[str, Any] | None:
+    if proc is None:
+        return None
+    try:
+        from runtime.process_identity import get_process_identity
+
+        return get_process_identity(int(proc.pid))
+    except Exception:
+        return None
+
+
+def _terminate_process(proc: Any, *, grace_s: float = 5.0) -> None:
+    """先温和终止独立进程组，宽限期后强制整树清理。"""
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            proc.terminate()
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGTERM)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    try:
+        proc.wait(timeout=max(0.1, grace_s))
+        return
+    except Exception:
+        pass
+    try:
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                           capture_output=True, timeout=15, check=False)
+        else:
+            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
+    except (OSError, subprocess.SubprocessError):
+        try:
+            proc.kill()
+        except OSError:
+            pass
+
+
 def drive(
     *,
     thread_id: str,
@@ -39,81 +84,252 @@ def drive(
     graph_factory: str,
     launcher: AgentLauncher,
     initial_state_file: Optional[Path] = None,
+    resume_file: Optional[Path] = None,
+    continue_after_failure: bool = False,
     batch: int = 5,
     max_sessions: int = 40,
     max_wall_s: float = 7200.0,
     poll_s: float = 2.0,
     stall_limit: int = 2,
     auto_restart: bool = True,
+    stop_event: Optional[threading.Event] = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
+    """监督 worker 与 Agent 会话，并持久化 Web 控制面需要的控制/结果文件。"""
+    if sum((initial_state_file is not None, resume_file is not None, continue_after_failure)) > 1:
+        return {"outcome": "need_input", "exit_code": 2,
+                "message": "initial_state_file / resume_file / continue_after_failure 互斥"}
     mb = Mailbox(runner.gate_root(outputs_root, thread_id))
+    stop = stop_event or threading.Event()
+    previous_handlers: dict[int, Any] = {}
+    if threading.current_thread() is threading.main_thread():
+        def _request_stop(_signum: int, _frame: Any) -> None:
+            stop.set()
+
+        for sig in (signal.SIGTERM, signal.SIGINT):
+            try:
+                previous_handlers[sig] = signal.getsignal(sig)
+                signal.signal(sig, _request_stop)
+            except (ValueError, OSError):
+                pass
     t0 = clock()
     sessions = 0
     stalled = 0
     restarts = 0
+    worker_proc: Any = None
+    agent_proc: Any = None
+    attached_worker_identity: dict[str, Any] | None = None
+
+    def _identity_for_pid(pid: int) -> dict[str, Any] | None:
+        try:
+            from runtime.process_identity import get_process_identity
+
+            return get_process_identity(pid)
+        except Exception:
+            return None
+
+    self_identity = _identity_for_pid(os.getpid())
+
+    def write_control(state: str) -> None:
+        nonlocal attached_worker_identity
+        status = mb.read_status() or {}
+        worker_identity = _identity(worker_proc)
+        if worker_proc is None and status.get("pid") and (
+            attached_worker_identity is None
+            or attached_worker_identity.get("pid") != int(status["pid"])
+        ):
+            attached_worker_identity = _identity_for_pid(int(status["pid"]))
+        agent_identity = _identity(agent_proc)
+        atomic_write_json(
+            mb.root / "drive_control.json",
+            {
+                "thread_id": thread_id,
+                "state": state,
+                "updated_at": utc_now(),
+                "drive": {
+                    "pid": os.getpid(),
+                    "token": (self_identity or {}).get("token"),
+                },
+                "worker": {
+                    "pid": (worker_proc.pid if worker_proc is not None else status.get("pid")),
+                    "token": (worker_identity or attached_worker_identity or {}).get("token"),
+                    "state": status.get("state"),
+                    "heartbeat_at": status.get("heartbeat_at"),
+                },
+                "agent": {
+                    "pid": (agent_proc.pid if agent_proc is not None else None),
+                    "token": (agent_identity or {}).get("token"),
+                },
+                "sessions": sessions,
+            },
+        )
+
+    def watch_cancel() -> None:
+        while not stop.wait(0.25):
+            try:
+                if (mb.root / "cancel_request.json").exists():
+                    stop.set()
+                    return
+            except OSError:
+                return
+
+    threading.Thread(target=watch_cancel, daemon=True, name=f"drive-cancel-{thread_id}").start()
+
+    def terminate_worker() -> None:
+        if worker_proc is not None:
+            _terminate_process(worker_proc)
+            return
+        if not attached_worker_identity:
+            return
+        from runtime.process_identity import get_process_group_id, process_matches
+
+        pid = int(attached_worker_identity.get("pid") or 0)
+        token = attached_worker_identity.get("token")
+        markers = () if os.name == "nt" else ("agent_gate", "worker")
+        if not pid or not process_matches(pid, token, markers):
+            return
+        try:
+            if os.name == "nt":
+                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                               capture_output=True, timeout=30, check=False)
+                return
+            pgid = get_process_group_id(pid) or pid
+            os.killpg(pgid, signal.SIGTERM)
+            deadline = time.monotonic() + 5.0
+            while time.monotonic() < deadline and process_matches(pid, token, markers):
+                time.sleep(0.1)
+            if process_matches(pid, token, markers):
+                os.killpg(pgid, signal.SIGKILL)
+        except (OSError, subprocess.SubprocessError):
+            pass
 
     def finish(outcome: str, **extra: Any) -> dict[str, Any]:
-        st = service.status_summary(mb, thread_id=thread_id)
+        if outcome not in ("done", "ask_human"):
+            terminate_worker()
+        if agent_proc is not None and agent_proc.poll() is None:
+            _terminate_process(agent_proc)
+        try:
+            st = service.status_summary(mb, thread_id=thread_id)
+        except Exception:
+            st = {}
+        result = {"outcome": outcome, "exit_code": EXIT_CODES[outcome], "sessions": sessions,
+                  "status": st, "finished_at": utc_now(), **extra}
+        atomic_write_json(mb.root / "drive_result.json", result)
         mb.log_event("drive_finished", outcome=outcome, sessions=sessions)
-        return {"outcome": outcome, "exit_code": EXIT_CODES[outcome], "sessions": sessions,
-                "status": st, **extra}
+        write_control("finished")
+        stop.set()
+        return result
 
-    while True:
-        st = service.status_summary(mb, thread_id=thread_id)
-        action = st["next_action"]
+    def spawn(mode: str, **kwargs: Any) -> dict[str, Any]:
+        nonlocal worker_proc
+        res = runner.spawn_worker(
+            thread_id=thread_id,
+            outputs_root=outputs_root,
+            graph_factory=graph_factory,
+            mode=mode,
+            return_process=True,
+            **kwargs,
+        )
+        if res.get("ok"):
+            worker_proc = res.get("process")
+            write_control("running")
+        elif res.get("code") == "already_running":
+            write_control("running")
+        return res
 
-        if action == "done":
-            return finish("done")
-        if action == "ask_human":
-            return finish("ask_human")
-        if action == "report_failure":
-            return finish("failed")
-
-        if action == "start_run":
-            if initial_state_file is None:
-                return finish("need_input", message="还没有这个 thread 的运行记录:请给初始 state 文件或 --video")
-            res = runner.spawn_worker(thread_id=thread_id, outputs_root=outputs_root,
-                                      graph_factory=graph_factory,
-                                      initial_state_file=initial_state_file, mode="start")
-            if not res["ok"] and res.get("code") != "already_running":
+    write_control("starting")
+    try:
+        if resume_file is not None:
+            values = read_json(Path(resume_file))
+            if not isinstance(values, dict) or not values:
+                return finish("need_input", message="resume_file 必须是非空 JSON 对象")
+            res = spawn("resume", resume_values=values)
+            if not res.get("ok"):
                 return finish("failed", message=str(res))
-            continue
+        elif continue_after_failure:
+            res = spawn("continue_after_crash")
+            if not res.get("ok"):
+                return finish("crashed", message=f"续跑被拒:{res}")
 
-        if action == "restart_worker":
-            if not auto_restart or restarts >= 1:
-                return finish("crashed", message="worker 心跳过期,且已自动恢复过 1 次或被禁用")
-            restarts += 1
-            mb.log_event("drive_restart_worker")
-            # F3:显式声明这是「崩溃后从检查点继续」,不带初始 state
-            res = runner.spawn_worker(thread_id=thread_id, outputs_root=outputs_root,
-                                      graph_factory=graph_factory, mode="continue_after_crash")
-            if not res["ok"]:
-                return finish("crashed", message=f"自动重启被拒:{res}")
-            continue
+        while True:
+            if stop.is_set():
+                return finish("cancelled")
+            st = service.status_summary(mb, thread_id=thread_id)
+            action = st["next_action"]
 
-        if clock() - t0 > max_wall_s:
-            return finish("budget", message=f"超过 max_wall_s={max_wall_s:.0f}")
+            if action == "done":
+                return finish("done")
+            if action == "ask_human":
+                return finish("ask_human")
+            if action == "report_failure":
+                return finish("failed")
 
-        if action == "answer_tasks":
-            if sessions >= max_sessions:
-                return finish("budget", message=f"超过 max_sessions={max_sessions}")
-            sessions += 1
-            before = st["answered_tasks"]
-            res = launcher.run(BATCH_PROMPT.format(thread_id=thread_id, batch=batch))
-            sdir = mb.root / "agent_sessions"
-            sdir.mkdir(parents=True, exist_ok=True)
-            (sdir / f"{sessions:03d}.out.txt").write_text(res.stdout[-6000:], encoding="utf-8")
-            (sdir / f"{sessions:03d}.err.txt").write_text(res.stderr[-3000:], encoding="utf-8")
-            after = service.status_summary(mb, thread_id=thread_id)["answered_tasks"]
-            mb.log_event("agent_session", n=sessions, returncode=res.returncode, timed_out=res.timed_out,
-                         answered_before=before, answered_after=after,
-                         **summarize_output(launcher.name, res.stdout))
-            stalled = 0 if after > before else stalled + 1
-            if stalled >= stall_limit:
-                return finish("stalled", message=f"连续 {stalled} 个 Agent 会话没有提交任何答案,"
-                                                 f"见 {sdir}")
-            continue
+            if action == "start_run":
+                if initial_state_file is None:
+                    return finish("need_input", message="还没有这个 thread 的运行记录:请给初始 state 文件或 --video")
+                res = spawn("start", initial_state_file=initial_state_file)
+                if not res.get("ok") and res.get("code") != "already_running":
+                    return finish("failed", message=str(res))
+                continue
 
-        sleep(poll_s)   # action == "wait":worker 在算,没有待办任务
+            if action == "restart_worker":
+                if not auto_restart or restarts >= 1:
+                    return finish("crashed", message="worker 心跳过期,且已自动恢复过 1 次或被禁用")
+                restarts += 1
+                mb.log_event("drive_restart_worker")
+                res = spawn("continue_after_crash")
+                if not res.get("ok"):
+                    return finish("crashed", message=f"自动重启被拒:{res}")
+                continue
+
+            if clock() - t0 > max_wall_s:
+                return finish("budget", message=f"超过 max_wall_s={max_wall_s:.0f}")
+
+            if action == "answer_tasks":
+                if sessions >= max_sessions:
+                    return finish("budget", message=f"超过 max_sessions={max_sessions}")
+                sessions += 1
+                before = st["answered_tasks"]
+                prompt = BATCH_PROMPT.format(thread_id=thread_id, batch=batch)
+
+                def agent_started(proc: Any) -> None:
+                    nonlocal agent_proc
+                    agent_proc = proc
+                    write_control("answering")
+
+                if isinstance(launcher, AgentLauncher):
+                    res = launcher.run(prompt, stop_event=stop, on_start=agent_started)
+                else:  # 测试/自定义 launcher 保留旧 run(prompt) 契约
+                    res = launcher.run(prompt)
+                agent_proc = None
+                write_control("running")
+                if getattr(res, "cancelled", False) or stop.is_set():
+                    return finish("cancelled")
+                sdir = mb.root / "agent_sessions"
+                sdir.mkdir(parents=True, exist_ok=True)
+                (sdir / f"{sessions:03d}.out.txt").write_text(res.stdout[-6000:], encoding="utf-8")
+                (sdir / f"{sessions:03d}.err.txt").write_text(res.stderr[-3000:], encoding="utf-8")
+                after = service.status_summary(mb, thread_id=thread_id)["answered_tasks"]
+                mb.log_event("agent_session", n=sessions, returncode=res.returncode, timed_out=res.timed_out,
+                             answered_before=before, answered_after=after,
+                             **summarize_output(launcher.name, res.stdout))
+                stalled = 0 if after > before else stalled + 1
+                if stalled >= stall_limit:
+                    return finish("stalled", message=f"连续 {stalled} 个 Agent 会话没有提交任何答案,"
+                                                     f"见 {sdir}")
+                continue
+
+            write_control("waiting")
+            sleep(poll_s)   # action == "wait":worker 在算,没有待办任务
+    except BaseException as e:
+        return finish("failed", message=f"{type(e).__name__}: {e}"[:2000])
+    finally:
+        terminate_worker()
+        if agent_proc is not None and agent_proc.poll() is None:
+            _terminate_process(agent_proc)
+        for sig, handler in previous_handlers.items():
+            try:
+                signal.signal(sig, handler)
+            except (ValueError, OSError):
+                pass

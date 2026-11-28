@@ -30,6 +30,43 @@ export function progressSummaryOf(event) {
   return summary && summary.event ? summary : null;
 }
 
+/** 交付快照 QA 报告 → 与 node.progress 相同的摘要形状。 */
+export function summaryFromQaReport(report) {
+  if (!report || typeof report !== "object") return null;
+  const categories = report.categories || {};
+  const digest = {};
+  for (const [key, value] of Object.entries(categories)) {
+    if (!value || typeof value !== "object") continue;
+    digest[key] = {
+      status: value.status,
+      required: value.required,
+      counts: value.counts,
+      note: value.note,
+    };
+  }
+  return {
+    event: report.passed ? "delivery.qa_passed" : "delivery.qa_issues",
+    passed: !!report.passed,
+    skipped: !!report.skipped,
+    gate_failed: !!report.gate_failed,
+    issue_count: Array.isArray(report.error_texts) ? report.error_texts.length : 0,
+    issues: Array.isArray(report.node_issues) ? report.node_issues.slice(0, 20) : [],
+    categories: digest,
+    sha256: report.sha256 || {},
+  };
+}
+
+/** 导出状态 → delivery card 可归约的摘要。 */
+export function summaryFromExport(status, report) {
+  const value = String(status || "");
+  if (value === "succeeded") return { event: "export.succeeded", output_path: report?.output_path || "" };
+  if (value === "failed" || value === "error") {
+    return { event: "export.failed", reason: String(report?.issues?.[0] || report?.reason || "导出失败") };
+  }
+  if (value === "skipped") return { event: "export.skipped", reason: "未启用" };
+  return null;
+}
+
 /** sha256 回读摘要 → note 后缀(`[SHA zh:xxxx… / en:xxxx…]`);无值返回空串。 */
 export function shaNote(sha) {
   if (!sha || typeof sha !== "object") return "";

@@ -10,6 +10,8 @@ import {
   progressSummaryOf,
   reduceDeliveryCard,
   shaNote,
+  summaryFromQaReport,
+  summaryFromExport,
 } from "../static/delivery_summary.mjs";
 
 function cardState() {
@@ -117,6 +119,24 @@ test("reduceDeliveryCard:未知事件返回 null;纯函数不改入参", () => {
   const next = reduceDeliveryCard(s, { event: "draft.generated", draft_dir: "x" });
   assert.equal(JSON.stringify(s), snapshot, "入参不得被修改");
   assert.notEqual(next, s, "必须返回新对象");
+});
+
+test("交付快照摘要:QA 报告与导出状态可归约", () => {
+  const qa = summaryFromQaReport({
+    passed: false,
+    gate_failed: true,
+    error_texts: ["missing"],
+    node_issues: ["missing"],
+    categories: { transitions: { status: "failed", required: true, counts: { total: 1 } } },
+    sha256: { zh: { "draft_content.json": "abc123" } },
+  });
+  assert.equal(qa.event, "delivery.qa_issues");
+  const card = reduceDeliveryCard(cardState(), qa);
+  assert.equal(card.delivery_qa.state, "fail");
+  assert.equal(card.effects.state, "fail");
+  assert.equal(summaryFromExport("skipped", {}).event, "export.skipped");
+  assert.equal(summaryFromExport("failed", { issues: ["ffmpeg"] }).reason, "ffmpeg");
+  assert.equal(summaryFromExport("unknown", {}), null);
 });
 
 test("deliveryEffectsRow 与 shaNote 子构造器", () => {

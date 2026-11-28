@@ -65,6 +65,11 @@ def waiting_env(tmp_path, monkeypatch):
     )
     record_path = cs.console_run_json_path(result["task_dir"])
     record = json.loads(record_path.read_text(encoding="utf-8"))
+    for key in ("controller", "worker_backend", "agent", "gate_root", "gate_settings",
+                "project_dir", "outputs_root", "initial_state_file", "initial_state_sha256",
+                "drive_control_path", "drive_result_path"):
+        record.pop(key, None)
+    record["llm_backend"] = "stub"
     record["status"] = "starting"
     record["pid"] = 4321
     cs._write_run_json(result["task_dir"], record)

@@ -4,8 +4,8 @@
 - 本模块是仓库里**唯一**允许"创建工作流运行"的 Web 入口;
 - ``web/api_workflow.py`` 的 ``/api/workflow/*`` 保持 GET-only 只读,
   两者的边界由阶段 0 契约文档冻结,不得互相混入对方职责;
-- 流程(计划 §7.2):校验 → 落盘 → initial state → PG 预检 → LLM 后端门禁
-  → Popen 启动既有 ``scripts/run_workflow.py`` → 202 返回,不等待执行结束。
+- 流程:校验 → 落盘 → initial state → PG 预检 → Agent Gate 控制面
+  → Popen 启动 ``python -m agent_gate drive`` → 202 返回,不等待执行结束。
 
 错误码契约(阶段 0 文档 §2.3):400 参数 / 403 Origin 或 CSRF / 409 并发或重复 /
 413 超限 / 415 格式或内容 / 503 PG 或模型未就绪 / 500。
@@ -19,8 +19,8 @@
 阶段 5 补充(核心四项增强):
 - ``GET  /api/console/runs``                 历史列表(状态调和,事件库为事实来源);
 - ``GET  /api/console/runs/{thread_id}``     单条详情;
-- ``POST /api/console/runs/{thread_id}/resume`` 人工关卡恢复(复用 resume_workflow.py);
-- ``POST /api/console/runs/{thread_id}/cancel`` 取消运行(仅限本实例在册进程)。
+- ``POST /api/console/runs/{thread_id}/resume`` 按控制器恢复(B 重启 drive / legacy A);
+- ``POST /api/console/runs/{thread_id}/cancel`` B 协作取消 / legacy A 终止注册进程。
 
 2026-11-06 补充(人工关卡与剪映草稿导入 阶段 2):
 - ``GET  /api/console/runs/{thread_id}/gates``       挂起关卡真实 payload(只读);
@@ -53,7 +53,7 @@ import config  # 运行时读 config.CONSOLE_*(可 monkeypatch),不在 import �
 from web.api_workflow import _verify_same_origin
 from web import cache_cleaner, console_service
 from web.console_service import (
-    CONSOLE_FORM_BACKENDS,
+    CONSOLE_GATE_AGENTS,
     ConsoleLaunchError,
     prepare_run,
     start_run,
@@ -187,9 +187,26 @@ def console_config(request: Request) -> dict:
     """前端表单限制与默认值(只读;不含 LLM 后端、路径等敏感项)。"""
     _verify_same_origin(request)
     from draft_ops.draft_integrity import default_required_features
+    from agent_gate.web_controller import GateControlError, public_config
+
+    try:
+        gate_config = public_config()
+    except GateControlError as e:
+        gate_config = {
+            "controller": "agent_gate",
+            "worker_backend": "gate",
+            "agents": [
+                {"value": "claude", "label": "Claude Agent"},
+                {"value": "mcode", "label": "MCode Agent"},
+                {"value": "qoder", "label": "Qoder Agent"},
+            ],
+            "default_agent": None,
+            "config_error": str(e),
+        }
 
     return {
         "ok": True,
+        "gate": gate_config,
         "max_videos": config.CONSOLE_MAX_VIDEOS,
         "max_video_bytes": config.CONSOLE_MAX_VIDEO_BYTES,
         "prompt_max_chars": config.CONSOLE_PROMPT_MAX_CHARS,
@@ -229,6 +246,7 @@ def create_run(
     ratio: str = Form("9:16"),
     lang: str = Form("zh"),
     speed_multiplier: Optional[float] = Form(None),
+    agent: str = Form(""),
     llm_backend: str = Form(""),
     require_subtitles_zh: Optional[bool] = Form(None),
     require_subtitles_en: Optional[bool] = Form(None),
@@ -295,11 +313,12 @@ def create_run(
             f"{config.CONSOLE_SPEED_MULTIPLIER_DEFAULT} ≤ v ≤ "
             f"{config.CONSOLE_SPEED_MULTIPLIER_MAX})"
         )
-    backend = str(llm_backend or "").strip().lower()
-    if backend and backend not in CONSOLE_FORM_BACKENDS:
+    if str(llm_backend or "").strip():
+        raise _bad_request("创建台已切换为链路 B，不接受 llm_backend（链路 A）参数")
+    agent_clean = str(agent or "").strip().lower()
+    if agent_clean and agent_clean not in CONSOLE_GATE_AGENTS:
         raise _bad_request(
-            f"llm_backend 非法: {backend!r}(允许: {', '.join(CONSOLE_FORM_BACKENDS)};"
-            "stub 不可由浏览器指定)"
+            f"agent 非法: {agent_clean!r}(允许: {', '.join(CONSOLE_GATE_AGENTS)})"
         )
 
     # --- 阶段 6:必需功能显式声明(全 None 时留空,由 QA 侧按运行时能力推导) ---
@@ -351,7 +370,7 @@ def create_run(
 
     # --- 启动子进程(阶段 2;失败保留任务目录供排障,不伪成功) ---
     try:
-        record = start_run(result["task_dir"], llm_backend=backend or None)
+        record = start_run(result["task_dir"], agent=agent_clean or None)
     except ConsoleLaunchError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
 
@@ -362,6 +381,8 @@ def create_run(
             "ok": True,
             "thread_id": thread_id,
             "state": record.get("status", "starting"),
+            "controller": record.get("controller", "agent_gate"),
+            "agent": record.get("agent"),
             **_response_urls(thread_id),
         },
     )
@@ -399,6 +420,65 @@ def run_detail(request: Request, thread_id: str) -> dict:
     except ConsoleUploadError as e:
         raise _upload_error(e) from e
     return {"ok": True, **data}
+
+
+@router.get("/runs/{thread_id}/logs")
+def run_logs(
+    request: Request,
+    thread_id: str,
+    source: str = "drive",
+    tail: int = 200,
+) -> dict:
+    """安全 tail 当前运行的固定日志文件。"""
+    _verify_same_origin(request)
+    console_service.reap_now()
+    try:
+        validate_thread_id(thread_id)
+        if not (Path(config.CONSOLE_OUTPUTS_ROOT) / thread_id / "console_run.json").is_file():
+            raise HTTPException(status_code=404, detail=f"任务不存在:{thread_id}")
+        from web.console_observability import read_run_log
+
+        return read_run_log(thread_id, source=source, tail=tail)
+    except (ValueError, ConsoleUploadError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.get("/runs/{thread_id}/delivery")
+def run_delivery(request: Request, thread_id: str) -> dict:
+    """只读交付 QA/导出快照；不提供下载、导出或导出重试。"""
+    _verify_same_origin(request)
+    console_service.reap_now()
+    try:
+        validate_thread_id(thread_id)
+        if not (Path(config.CONSOLE_OUTPUTS_ROOT) / thread_id / "console_run.json").is_file():
+            raise HTTPException(status_code=404, detail=f"任务不存在:{thread_id}")
+        from web.console_observability import delivery_snapshot
+
+        return delivery_snapshot(thread_id)
+    except (ValueError, ConsoleUploadError) as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+
+
+@router.post("/runs/{thread_id}/qa-recheck")
+def run_qa_recheck(request: Request, thread_id: str) -> JSONResponse:
+    """手动 QA 复检；失败自动修复再复检，不导出。"""
+    _verify_same_origin(request)
+    _enforce_csrf(request)
+    try:
+        record = console_service.qa_recheck_run(thread_id)
+    except ConsoleLaunchError as e:
+        raise _launch_error(e) from e
+    qa = record.get("qa_recheck") or {}
+    return JSONResponse(
+        status_code=202,
+        content={
+            "ok": True,
+            "thread_id": thread_id,
+            "state": "qa_rechecking",
+            "attempt_id": qa.get("attempt_id"),
+            "events_url": f"/api/workflow/runs/{thread_id}/events",
+        },
+    )
 
 
 def _fetch_gate_data_sync(thread_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
@@ -613,6 +693,29 @@ def resume_run(request: Request, thread_id: str, body: ResumeBody) -> JSONRespon
     )
 
 
+@router.post("/runs/{thread_id}/attach")
+def attach_run(request: Request, thread_id: str) -> JSONResponse:
+    """重新接管 drive 已死但 worker 仍存活的链路 B 运行。"""
+    _verify_same_origin(request)
+    _enforce_csrf(request)
+    try:
+        record = console_service.attach_run(thread_id)
+    except ConsoleLaunchError as e:
+        raise _launch_error(e) from e
+    attempts = record.get("attempts") or []
+    attempt_id = attempts[-1].get("attempt_id") if attempts else None
+    return JSONResponse(
+        status_code=202,
+        content={
+            "ok": True,
+            "thread_id": thread_id,
+            "state": record.get("status", "starting"),
+            "attempt_id": attempt_id,
+            "events_url": f"/api/workflow/runs/{thread_id}/events",
+        },
+    )
+
+
 @router.post("/runs/{thread_id}/cancel")
 def cancel_run(request: Request, thread_id: str) -> JSONResponse:
     """取消运行(阶段 5):仅限本服务实例在册的活跃进程(防 PID 复用误杀)。"""
@@ -624,12 +727,13 @@ def cancel_run(request: Request, thread_id: str) -> JSONResponse:
         raise _launch_error(e) from e
     except ConsoleUploadError as e:
         raise _upload_error(e) from e
+    state = record.get("status", "cancelled")
     return JSONResponse(
-        status_code=200,
+        status_code=202 if state == "cancelling" else 200,
         content={
             "ok": True,
             "thread_id": thread_id,
-            "state": record.get("status", "cancelled"),
+            "state": state,
         },
     )
 

@@ -23,6 +23,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 import config  # noqa: E402
 import web.api_console as api_console  # noqa: E402
 import web.console_service as console_service  # noqa: E402
+from agent_gate import web_controller  # noqa: E402
 from monitor_fastapi import app  # noqa: E402
 from web.console_uploads import ConsoleUploadError  # noqa: E402
 
@@ -37,6 +38,10 @@ class _FakeProc:
     def poll(self):
         return self._rc
 
+    def wait(self, timeout=None):
+        self._rc = 0
+        return 0
+
 
 def _ok_probe(path):
     return {"width": 1280, "height": 720, "duration": 30.0}
@@ -46,12 +51,14 @@ def _ok_probe(path):
 def console_env(tmp_path, monkeypatch):
     """隔离 outputs 根目录 + 探测函数 + 启动接缝(PG/Popen 全部假实现)。"""
     monkeypatch.setattr(config, "CONSOLE_OUTPUTS_ROOT", tmp_path)
-    monkeypatch.setattr(config, "CONSOLE_LLM_BACKEND", "stub")
-    monkeypatch.setattr(config, "CONSOLE_ALLOW_STUB", True)
+    monkeypatch.setattr(config, "CONSOLE_AGENT_GATE_AGENT", "qoder")
+    monkeypatch.setattr(config, "CONSOLE_LLM_BACKEND", "qoder-cli")
     monkeypatch.setattr("web.console_uploads.probe_video_file", _ok_probe)
     monkeypatch.setattr("web.console_service._check_postgres", lambda: None)
+    monkeypatch.setattr(web_controller, "_validate_launcher", lambda *a, **k: None)
+    monkeypatch.setattr(web_controller, "_identity_token", lambda pid: None)
     monkeypatch.setattr(
-        "web.console_service._default_popen", lambda: (lambda a, **k: _FakeProc(4321))
+        "agent_gate.web_controller.subprocess.Popen", lambda a, **k: _FakeProc(4321)
     )
     yield tmp_path
     console_service._ACTIVE_PROCS.clear()
@@ -83,6 +90,8 @@ class TestHappyPath:
         body = resp.json()
         assert body["ok"] is True
         assert body["state"] == "starting"  # 阶段 2:子进程已创建,不等待执行
+        assert body["controller"] == "agent_gate"
+        assert body["agent"] == "qoder"
         tid = body["thread_id"]
         assert tid.startswith("console-") and len(tid) == len("console-") + 12
         assert body["monitor_url"] == f"/?thread_id={tid}"
@@ -91,11 +100,13 @@ class TestHappyPath:
         task_dir = console_env / tid
         assert (task_dir / "inputs" / "0001.mp4").read_bytes() == b"video-bytes"
         assert (task_dir / "initial_state.json").exists()
-        assert (task_dir / "console_run.log").exists()
+        assert (task_dir / "drive.log").exists()
         record = json.loads((task_dir / "console_run.json").read_text("utf-8"))
         assert record["status"] == "starting"
         assert record["pid"] == 4321
-        assert record["llm_backend"] == "stub"
+        assert record["controller"] == "agent_gate"
+        assert record["agent"] == "qoder"
+        assert "llm_backend" not in record
 
     def test_multi_video_202(self, console_env):
         resp = client.post(
@@ -109,46 +120,36 @@ class TestHappyPath:
         assert (console_env / tid / "inputs" / "0001.mp4").exists()
         assert (console_env / tid / "inputs" / "0002.mov").exists()
 
-    def test_llm_backend_override_recorded(self, console_env, monkeypatch):
-        """2026-11-07:表单 llm_backend 显式选择覆盖 env 默认,argv 与 record 同步。"""
+    def test_agent_override_recorded(self, console_env, monkeypatch):
+        """表单 agent 显式选择覆盖服务端默认，argv 与 record 同步。"""
         captured = {}
 
         def capturing_popen(argv, **kwargs):
             captured["argv"] = list(argv)
             return _FakeProc(4321)
 
-        monkeypatch.setattr("web.console_service._default_popen", lambda: capturing_popen)
+        monkeypatch.setattr("agent_gate.web_controller.subprocess.Popen", capturing_popen)
         resp = client.post(
             "/api/console/runs",
-            data={"prompt": "p", "llm_backend": "claude-cli"},
+            data={"prompt": "p", "agent": "claude"},
             files=_files(("a.mp4", b"x")),
         )
         assert resp.status_code == 202, resp.text
         tid = resp.json()["thread_id"]
         record = json.loads((console_env / tid / "console_run.json").read_text("utf-8"))
-        assert record["llm_backend"] == "claude-cli"
+        assert record["agent"] == "claude"
         argv = captured["argv"]
-        assert argv[argv.index("--llm-backend") + 1] == "claude-cli"
+        assert argv[argv.index("--agent") + 1] == "claude"
+        assert "--llm-backend" not in argv
 
-    def test_qoder_backend_override_recorded(self, console_env, monkeypatch):
-        captured = {}
-
-        def capturing_popen(argv, **kwargs):
-            captured["argv"] = list(argv)
-            return _FakeProc(4321)
-
-        monkeypatch.setattr("web.console_service._default_popen", lambda: capturing_popen)
+    def test_legacy_llm_backend_is_rejected(self, console_env):
         resp = client.post(
             "/api/console/runs",
             data={"prompt": "p", "llm_backend": "qoder-cli"},
             files=_files(("a.mp4", b"x")),
         )
-        assert resp.status_code == 202, resp.text
-        tid = resp.json()["thread_id"]
-        record = json.loads((console_env / tid / "console_run.json").read_text("utf-8"))
-        assert record["llm_backend"] == "qoder-cli"
-        argv = captured["argv"]
-        assert argv[argv.index("--llm-backend") + 1] == "qoder-cli"
+        assert resp.status_code == 400
+        assert "链路 B" in resp.json()["detail"]
 
     def test_prompt_never_in_argv(self, console_env):
         """提示词只进 initial_state.json,绝不进命令行(计划 §7.3)。"""
@@ -567,13 +568,29 @@ class TestConsoleConfig:
     def test_config_no_sensitive_keys(self, console_env):
         body = client.get("/api/console/config").json()
         joined = json.dumps(body)
-        assert "llm" not in joined.lower()
-        assert "backend" not in joined.lower()
+        assert body["gate"]["controller"] == "agent_gate"
+        assert body["gate"]["worker_backend"] == "gate"
+        assert "llm_backend" not in joined.lower()
+        assert "project_dir" not in joined.lower()
         assert "postgres" not in joined.lower()
 
     def test_config_cross_origin_403(self):
         resp = client.get("/api/console/config", headers={"Origin": "http://evil.example.com"})
         assert resp.status_code == 403
+
+
+class TestObservabilityRoutes:
+    def test_unknown_run_logs_and_delivery_are_404(self, console_env):
+        tid = "console-abcdef123456"
+        assert client.get(f"/api/console/runs/{tid}/logs").status_code == 404
+        assert client.get(f"/api/console/runs/{tid}/delivery").status_code == 404
+
+    def test_config_exposes_gate_agent_choices(self, console_env):
+        body = client.get("/api/console/config").json()
+        assert body["gate"]["controller"] == "agent_gate"
+        assert body["gate"]["worker_backend"] == "gate"
+        assert body["gate"]["default_agent"] == "qoder"
+        assert {item["value"] for item in body["gate"]["agents"]} == {"claude", "mcode", "qoder"}
 
 
 class TestConcurrency409:

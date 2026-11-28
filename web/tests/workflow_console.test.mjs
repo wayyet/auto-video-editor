@@ -11,8 +11,8 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
-  CONSOLE_API_PATHS, CONSOLE_BACKENDS, DEFAULT_LIMITS, HISTORY_STATE_LABEL, acceptCreated, addFiles,
-  applyEvent, beginUpload, buildCreateFormData, canCancel, canDelete, canResume, canResumeOrRetry, canSubmit,
+  CONSOLE_API_PATHS, CONSOLE_AGENTS, DEFAULT_LIMITS, HISTORY_STATE_LABEL, acceptCreated, addFiles,
+  applyEvent, beginUpload, buildCreateFormData, canAttach, canCancel, canDelete, canResume, canResumeOrRetry, canSubmit,
   createConsoleState, createMonitorState, failSubmission, filterHistoryRows, formatAttemptEntry,
   formatBytes, formatDuration, friendlyError, historyActions, makeFileEntry,
   parseResumeValue, removeFile, updateProgress, validateNewFiles, validateParams,
@@ -178,32 +178,28 @@ test("buildCreateFormData 字段与冻结契约一致", () => {
   assert.deepEqual([...videos.map((f) => f.name)].sort(), ["a.mp4", "b.mov"]);
 });
 
-test("Agent 后端选择:CONSOLE_BACKENDS 冻结契约 + validateParams/buildCreateFormData", () => {
-  // 白名单与后端 CONSOLE_FORM_BACKENDS 一致(stub 永不可由浏览器指定)
-  assert.deepEqual([...CONSOLE_BACKENDS], ["claude-cli", "mcode-cli", "qoder-cli"]);
+test("链路 B Agent 选择:CONSOLE_AGENTS + validateParams/buildCreateFormData", () => {
+  assert.deepEqual([...CONSOLE_AGENTS], ["claude", "mcode", "qoder"]);
 
   const base = { prompt: "p", target_duration_ms: 35000, ratio: "9:16", lang: "zh" };
-  // 缺省/空串 = 跟随服务端默认,合法
-  assert.equal(validateParams(base, SMALL_LIMITS).backend, "");
-  assert.equal(validateParams({ ...base, llm_backend: "" }, SMALL_LIMITS).backend, "");
-  // 白名单内合法
-  assert.equal(validateParams({ ...base, llm_backend: "claude-cli" }, SMALL_LIMITS).backend, "");
-  assert.equal(validateParams({ ...base, llm_backend: "mcode-cli" }, SMALL_LIMITS).backend, "");
-  assert.equal(validateParams({ ...base, llm_backend: "qoder-cli" }, SMALL_LIMITS).backend, "");
-  // 白名单外(含 stub)报错
-  assert.match(validateParams({ ...base, llm_backend: "stub" }, SMALL_LIMITS).backend, /Agent/);
-  assert.match(validateParams({ ...base, llm_backend: "qoder" }, SMALL_LIMITS).backend, /Agent/);
-  assert.match(validateParams({ ...base, llm_backend: "gpt-4" }, SMALL_LIMITS).backend, /Agent/);
+  assert.equal(validateParams(base, SMALL_LIMITS).agent, "");
+  assert.equal(validateParams({ ...base, agent: "" }, SMALL_LIMITS).agent, "");
+  for (const agent of CONSOLE_AGENTS) {
+    assert.equal(validateParams({ ...base, agent }, SMALL_LIMITS).agent, "");
+  }
+  for (const agent of ["stub", "qoder-cli", "mcode-cli", "gpt-4"]) {
+    assert.match(validateParams({ ...base, agent }, SMALL_LIMITS).agent, /Agent/);
+  }
 
-  // FormData:非空才追加(旧契约向后兼容:不带字段 = 服务端默认)
   const state = createConsoleState();
   addFiles(state, [makeFileEntry(new File([new Uint8Array([1])], "a.mp4", { lastModified: 1 }))]);
-  const fdWith = buildCreateFormData(state, { ...base, llm_backend: "claude-cli" });
-  assert.equal(fdWith.get("llm_backend"), "claude-cli");
-  const fdQoder = buildCreateFormData(state, { ...base, llm_backend: "qoder-cli" });
-  assert.equal(fdQoder.get("llm_backend"), "qoder-cli");
+  const fdWith = buildCreateFormData(state, { ...base, agent: "claude" });
+  assert.equal(fdWith.get("agent"), "claude");
+  assert.equal(fdWith.get("llm_backend"), null);
+  const fdQoder = buildCreateFormData(state, { ...base, agent: "qoder" });
+  assert.equal(fdQoder.get("agent"), "qoder");
   const fdWithout = buildCreateFormData(state, base);
-  assert.equal(fdWithout.get("llm_backend"), null);
+  assert.equal(fdWithout.get("agent"), null);
 });
 
 test("friendlyError:已知码给稳定提示,未知码兜底,detail 截断", () => {
@@ -277,6 +273,10 @@ test("CONSOLE_API_PATHS 阶段 5 路径与后端路由契约一致", () => {
     CONSOLE_API_PATHS.cancelRun(tid),
     "/api/console/runs/console-abcdef123456/cancel",
   );
+  assert.equal(CONSOLE_API_PATHS.attachRun(tid), "/api/console/runs/console-abcdef123456/attach");
+  assert.equal(CONSOLE_API_PATHS.logs(tid), "/api/console/runs/console-abcdef123456/logs");
+  assert.equal(CONSOLE_API_PATHS.delivery(tid), "/api/console/runs/console-abcdef123456/delivery");
+  assert.equal(CONSOLE_API_PATHS.qaRecheck(tid), "/api/console/runs/console-abcdef123456/qa-recheck");
   assert.equal(
     CONSOLE_API_PATHS.deleteRun(tid),
     "/api/console/runs/console-abcdef123456/delete",
@@ -311,6 +311,7 @@ test("canResumeOrRetry 创建台「继续运行」门禁(waiting_human + failed;
   // 2026-11-17:关卡等待弹恢复面板、失败重试失败节点,两种状态可用
   assert.equal(canResumeOrRetry("waiting_human"), true);
   assert.equal(canResumeOrRetry("failed"), true);
+  assert.equal(canResumeOrRetry("crashed"), true);
   for (const s of ["prepared", "starting", "running", "completed", "cancelled", "unknown"]) {
     assert.equal(canResumeOrRetry(s), false, s);
   }
@@ -327,12 +328,15 @@ test("canDelete 状态门禁(仅终态 + prepared;与服务端 DELETABLE_STATES 
   }
 });
 
-test("historyActions 按状态给操作提示", () => {
-  assert.deepEqual(historyActions({ state: "waiting_human" }), { resume: true, cancel: false, delete: false });
-  assert.deepEqual(historyActions({ state: "running" }), { resume: false, cancel: true, delete: false });
-  assert.deepEqual(historyActions({ state: "completed" }), { resume: false, cancel: false, delete: true });
-  assert.deepEqual(historyActions({ state: "prepared" }), { resume: false, cancel: false, delete: true });
-  assert.deepEqual(historyActions(null), { resume: false, cancel: false, delete: false });
+test("canAttach / historyActions 按状态给操作提示", () => {
+  for (const state of ["orphaned", "budget_exhausted", "stalled"]) assert.equal(canAttach(state), true);
+  for (const state of ["running", "failed", "crashed", "completed"]) assert.equal(canAttach(state), false);
+  assert.deepEqual(historyActions({ state: "waiting_human" }), { resume: true, cancel: false, attach: false, delete: false });
+  assert.deepEqual(historyActions({ state: "running" }), { resume: false, cancel: true, attach: false, delete: false });
+  assert.deepEqual(historyActions({ state: "orphaned" }), { resume: false, cancel: false, attach: true, delete: false });
+  assert.deepEqual(historyActions({ state: "completed" }), { resume: false, cancel: false, attach: false, delete: true });
+  assert.deepEqual(historyActions({ state: "prepared" }), { resume: false, cancel: false, attach: false, delete: true });
+  assert.deepEqual(historyActions(null), { resume: false, cancel: false, attach: false, delete: false });
 });
 
 test("filterHistoryRows:空查询原样返回;按 thread_id/状态/中文词/时间过滤", () => {
@@ -354,7 +358,8 @@ test("filterHistoryRows:空查询原样返回;按 thread_id/状态/中文词/时
 
 test("HISTORY_STATE_LABEL 覆盖全部调和态且 waiting_human 不译作失败", () => {
   for (const s of ["prepared", "starting", "running", "waiting_human",
-    "completed", "failed", "cancelled", "unknown"]) {
+    "completed", "failed", "cancelling", "cancelled", "need_input",
+    "budget_exhausted", "stalled", "crashed", "orphaned", "unknown"]) {
     assert.ok(HISTORY_STATE_LABEL[s], s);
   }
   assert.equal(HISTORY_STATE_LABEL.waiting_human, "等待人工关卡");

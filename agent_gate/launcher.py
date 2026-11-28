@@ -48,6 +48,7 @@ class LaunchResult:
     stdout: str
     stderr: str
     timed_out: bool = False
+    cancelled: bool = False
 
 
 class AgentLauncher:
@@ -82,15 +83,31 @@ class AgentLauncher:
     def env(self) -> dict[str, str]:
         return build_agent_env(self.clean_env, self.extra_env)
 
-    def run(self, prompt: str) -> LaunchResult:
+    def run(
+        self,
+        prompt: str,
+        *,
+        stop_event: Any = None,
+        on_start: Any = None,
+    ) -> LaunchResult:
+        cancelled = False
         try:
-            rc, out, err = run_process(self.command(), prompt, cwd=self.project_dir, env=self.env(),
-                                       timeout_s=self.session_timeout_s, label=self.name)
+            rc, out, err = run_process(
+                self.command(),
+                prompt,
+                cwd=self.project_dir,
+                env=self.env(),
+                timeout_s=self.session_timeout_s,
+                label=self.name,
+                stop_event=stop_event,
+                on_start=on_start,
+            )
         except CLIBackendTimeout as e:
             return LaunchResult(-1, "", str(e), timed_out=True)
         except CLIBackendFailed as e:
             return LaunchResult(-1, "", str(e))
-        return LaunchResult(rc, out, err)
+        cancelled = bool(stop_event is not None and stop_event.is_set())
+        return LaunchResult(rc, out, err, cancelled=cancelled)
 
 
 class ClaudeLauncher(AgentLauncher):

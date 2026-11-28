@@ -69,6 +69,9 @@
     #chip.s-waiting_human{ color:var(--chip-wait-text); border-color:var(--st-wait); }
     #chip.s-completed{ color:var(--chip-done-text); border-color:var(--st-done); }
     #chip.s-failed{ color:var(--chip-fail-text); border-color:var(--st-fail); }
+    #chip.s-starting, #chip.s-cancelling, #chip.s-orphaned{ color:var(--chip-wait-text); border-color:var(--st-wait); }
+    #chip.s-cancelled, #chip.s-need_input, #chip.s-budget_exhausted,
+    #chip.s-stalled, #chip.s-crashed, #chip.s-unknown{ color:var(--chip-fail-text); border-color:var(--st-fail); }
     #layout{ display:flex; height:calc(100vh - 53px); }
     #form{ flex:1.15; overflow:auto; border-right:1px solid var(--border); padding:0 14px 20px; }
     #panel{ flex:1; overflow:auto; padding:0 14px 20px; }
@@ -194,7 +197,7 @@
         <button class="btn primary" id="btnCreate">创建并运行工作流</button>
         <button class="btn" id="btnResumeRun" style="display:none" title="继续当前工作流:等待人工关卡时打开恢复面板;节点失败时从 checkpoint 重试失败节点">继续运行</button>
       </div>
-      <div id="formMeta">创建后自动在本页订阅执行事件;提示词不会进入监控事件日志。</div>
+      <div id="formMeta">链路 B · Agent Gate：创建后自动订阅执行事件;提示词不会进入监控事件日志。</div>
       <div id="progressWrap">
         <div id="progressOuter"><div id="progressBar"></div></div>
         <div id="progressText">0%</div>
@@ -202,23 +205,23 @@
 
       <h2>说明</h2>
       <div class="hint">
-        创建台只负责创建运行;订阅、断开与刷新均为只读 GET,不会重复启动工作流。
-        历史任务与清除缓存已移至监控首页;执行的完整节点轨迹请在监控首页查看,
+        创建台新运行固定走链路 B（Agent Gate Drive + gate worker + MCP Agent）。
+        订阅、断开与刷新均为只读 GET,不会重复启动工作流;历史任务与清除缓存已移至监控首页。
         等待人工关卡属正常状态,点「继续运行」打开恢复面板确认放行;节点失败可
-        点「重试失败节点」从 checkpoint 续跑(真实重跑)。恢复操作亦见监控页指引。
+        点「重试失败节点」从 checkpoint 续跑。历史入口 A 任务仍按旧控制器查看与恢复。
       </div>
 
       <h2>04 · 执行 Agent</h2>
       <div class="params">
-        <label>Agent 智能体
-          <select id="backendSelect">
-            <option value="mcode-cli">mcode-cli</option>
-            <option value="claude-cli">claude-cli</option>
-            <option value="qoder-cli">qoder-cli</option>
+        <label>执行 Agent（链路 B 操作员）
+          <select id="agentSelect">
+            <option value="mcode">MCode Agent</option>
+            <option value="qoder">Qoder Agent</option>
+            <option value="claude">Claude Agent</option>
           </select>
         </label>
       </div>
-      <div class="hint">选择驱动本次工作流执行的 Agent 智能体;默认跟随服务端配置(mcode-cli),选择记忆在本机,创建时随请求下发。</div>
+      <div class="hint">默认跟随服务端配置;这里只选择 Agent Gate 操作员,不会切换回链路 A。选择记忆在本机,创建时随请求下发。</div>
     </div>
 
     <div id="panel">
@@ -226,14 +229,31 @@
       <div id="threadLine">Thread ID:—</div>
       <div id="runMeta">执行状态:尚未启动</div>
       <div id="agentLine" class="hint" style="display:none"></div>
+      <div id="controlMeta" class="hint" style="display:none"></div>
       <div id="counts"></div>
-      <button class="btn" id="btnCancel" style="display:none; margin-top:6px" title="终止本服务实例管理的运行子进程">取消运行</button>
+      <button class="btn" id="btnCancel" style="display:none; margin-top:6px" title="请求 drive 停止 Agent/worker 并清理子进程">取消运行</button>
+      <button class="btn" id="btnAttach" style="display:none; margin-top:6px" title="drive 已退出但 worker 仍存活时重新接管监督">重新接管控制器</button>
+      <details id="logBox" style="display:none; margin-top:8px">
+        <summary>控制日志</summary>
+        <div style="display:flex; gap:6px; align-items:center; margin:6px 0">
+          <select id="logSource">
+            <option value="drive">Drive</option>
+            <option value="worker">Worker</option>
+            <option value="agent">Agent 最近会话</option>
+            <option value="events">Gate 事件</option>
+          </select>
+          <button class="btn" id="btnRefreshLogs">刷新日志</button>
+          <span id="logMeta" class="hint"></span>
+        </div>
+        <pre id="logContent" style="max-height:260px; overflow:auto; white-space:pre-wrap; word-break:break-all">—</pre>
+      </details>
 
       <h2>已导入视频</h2>
       <ul id="videoSummary" style="list-style:none; margin:4px 0; padding:0"><li class="hint">—</li></ul>
 
       <h2>交付状态</h2>
       <div id="deliveryCard">
+        <button class="btn" id="btnQaRecheck" style="display:none; margin-bottom:6px" title="复检当前草稿；失败时自动修复并再次复检，不导出">QA 复检（失败自动修复）</button>
         <table id="deliveryTable" style="width:100%; border-collapse:collapse">
           <tbody id="deliveryBody"></tbody>
         </table>
@@ -270,21 +290,26 @@
       validateNewFiles, addFiles, removeFile, validateParams, hasErrors, canSubmit,
       createConsoleState, beginUpload, updateProgress, acceptCreated, failSubmission,
       buildCreateFormData, friendlyError, formatBytes, formatDuration, DEFAULT_LIMITS,
-      canCancel, canResumeOrRetry, parseResumeValue, eventFromSse, formatAttemptEntry,
+      canCancel, canResumeOrRetry, canAttach, parseResumeValue, eventFromSse, formatAttemptEntry,
+      LEGACY_BACKEND_TO_AGENT,
     } from "/static/workflow_console.mjs";
     import {
-      progressSummaryOf, reduceDeliveryCard,
+      progressSummaryOf, reduceDeliveryCard, summaryFromQaReport, summaryFromExport,
     } from "/static/delivery_summary.mjs";
 
     const EVENT_TYPES = [
       "snapshot", "store_error",
-      "run.started", "run.resumed", "run.interrupted", "run.completed", "run.failed",
+      "run.started", "run.resumed", "run.interrupted", "run.completed", "run.failed", "run.cancelled",
+      "controller.started", "controller.finished",
       "node.started", "node.succeeded", "node.failed", "node.waiting_input",
       "node.resumed", "node.retrying", "node.progress", "branch.selected",
     ];
     const STATE_LABEL = {
-      no_events: "无事件", idle: "空闲", running: "运行中",
+      no_events: "无事件", idle: "空闲", starting: "启动中", running: "运行中",
       waiting_human: "等待人工关卡", completed: "已完成", failed: "失败",
+      cancelling: "正在取消", cancelled: "已取消", need_input: "缺少输入/配置",
+      budget_exhausted: "预算已耗尽", stalled: "Agent 无进展", crashed: "Worker 已崩溃",
+      orphaned: "控制器已退出(Worker 存活)", unknown: "未知",
     };
     const MAX_ROWS = 500;
 
@@ -295,12 +320,16 @@
     const fileTable = $("fileTable"), fileBody = $("fileBody"), fileErrors = $("fileErrors");
     const durationInput = $("durationInput"), ratioSelect = $("ratioSelect"), langSelect = $("langSelect");
     const speedInput = $("speedInput");
-    const backendSelect = $("backendSelect");
+    const agentSelect = $("agentSelect");
     const btnCreate = $("btnCreate"), formMeta = $("formMeta");
     const btnResumeRun = $("btnResumeRun");
     const progressWrap = $("progressWrap"), progressBar = $("progressBar"), progressText = $("progressText");
     const threadLine = $("threadLine"), videoSummary = $("videoSummary"), agentLine = $("agentLine");
-    const btnCancel = $("btnCancel");
+    const controlMeta = $("controlMeta");
+    const btnCancel = $("btnCancel"), btnAttach = $("btnAttach");
+    const btnQaRecheck = $("btnQaRecheck");
+    const logBox = $("logBox"), logSource = $("logSource"), logContent = $("logContent"), logMeta = $("logMeta");
+    const btnRefreshLogs = $("btnRefreshLogs");
     const resumeBox = $("resumeBox"), resumeText = $("resumeText");
     const resumeCheckpoint = $("resumeCheckpoint"), resumeValue = $("resumeValue");
     const btnResume = $("btnResume"), resumeErr = $("resumeErr");
@@ -318,6 +347,9 @@
     let source = null;
     let csrfToken = null;
     let resumeGuidanceShown = false;
+    let currentRecord = null;
+    let gateStatus = null;
+    let gateConfig = null;
 
     // 查看模式(?thread_id=<id>):监控首页「查看」跳转而来,附着已有运行只读展示。
     // 参数名与监控页 /?thread_id= 契约一致(monitor.html 同名解析)。
@@ -325,17 +357,16 @@
     const VIEW_MODE = !!VIEW_THREAD_ID;
 
     // ------------------------------------------------------------------
-    // Agent 智能体选择(localStorage 记忆上次选择;模式同旧 openstoryline
-    // 聊天页 data-os-persist,持久化键先例:wf_monitor_theme / wf_monitor_thread)
+    // 链路 B 操作员选择(localStorage 记忆上次选择;默认值由服务端 config 覆盖)
     // ------------------------------------------------------------------
-    const BACKEND_STORAGE_KEY = "wf_console_backend";
-    const BACKEND_CHOICES = Array.from(backendSelect.options).map((o) => o.value);
+    const AGENT_STORAGE_KEY = "wf_console_agent";
+    const AGENT_CHOICES = Array.from(agentSelect.options).map((o) => o.value);
     try {
-      const savedBackend = localStorage.getItem(BACKEND_STORAGE_KEY);
-      if (BACKEND_CHOICES.includes(savedBackend)) backendSelect.value = savedBackend;
+      const savedAgent = localStorage.getItem(AGENT_STORAGE_KEY);
+      if (AGENT_CHOICES.includes(savedAgent)) agentSelect.value = savedAgent;
     } catch (e) {}
-    backendSelect.addEventListener("change", () => {
-      try { localStorage.setItem(BACKEND_STORAGE_KEY, backendSelect.value); } catch (e) {}
+    agentSelect.addEventListener("change", () => {
+      try { localStorage.setItem(AGENT_STORAGE_KEY, agentSelect.value); } catch (e) {}
     });
 
     // ------------------------------------------------------------------
@@ -363,6 +394,23 @@
           };
           if (cfg.required_features_defaults) applyRequiredFeatures(cfg.required_features_defaults);
           if (typeof cfg.stickers_ready === "boolean") applyStickersReady(cfg.stickers_ready);
+          gateConfig = cfg.gate || null;
+          if (gateConfig && Array.isArray(gateConfig.agents) && gateConfig.agents.length) {
+            agentSelect.innerHTML = "";
+            for (const item of gateConfig.agents) {
+              const opt = document.createElement("option");
+              opt.value = item.value;
+              opt.textContent = item.label || item.value;
+              agentSelect.appendChild(opt);
+            }
+          }
+          if (gateConfig && gateConfig.default_agent) {
+            agentSelect.value = gateConfig.default_agent;
+            try { localStorage.setItem(AGENT_STORAGE_KEY, gateConfig.default_agent); } catch (e) {}
+          }
+          if (gateConfig && gateConfig.config_error) {
+            renderFormMeta(`链路 B 配置未就绪:${gateConfig.config_error}`, true);
+          }
         }
       } catch (e) {
         renderFormMeta("无法读取服务端限制(/api/console/config),已使用内置默认值。", true);
@@ -384,7 +432,7 @@
       ratioSelect.disabled = true;
       langSelect.disabled = true;
       speedInput.readOnly = true;
-      backendSelect.disabled = true;
+      agentSelect.disabled = true;
       dropZone.style.display = "none";
       (async () => {
         let agent = null;
@@ -403,10 +451,14 @@
           }
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const detail = await r.json();
-          agent = (detail && detail.record && detail.record.llm_backend) || null;
+          currentRecord = (detail && detail.record) || null;
+          gateStatus = (detail && detail.gate) || null;
+          agent = (currentRecord && (currentRecord.agent || LEGACY_BACKEND_TO_AGENT[currentRecord.llm_backend])) || null;
           // 先等服务端限制/下拉选项就绪,再回填任务原始设置
           await configReady;
           applyViewFormState(detail);
+          renderControlMeta();
+          refreshDeliverySnapshot();
           // P0-06(2026-11-18):展示最近一次恢复尝试的审计终态(如有)——
           // attempt_id/退出码/结果与 resumes[] 审计、CLI 日志一一对应。
           const resumes = (detail && detail.record && detail.record.resumes) || [];
@@ -422,7 +474,12 @@
           runMeta.textContent = `任务状态校验失败:${err && err.message ? err.message : ""};请刷新重试。`;
           return;
         }
-        subscribeToThread(VIEW_THREAD_ID, `/api/workflow/runs/${encodeURIComponent(VIEW_THREAD_ID)}/events?last_event_id=0`, agent);
+        subscribeToThread(
+          VIEW_THREAD_ID,
+          `/api/workflow/runs/${encodeURIComponent(VIEW_THREAD_ID)}/events?last_event_id=0`,
+          agent,
+          currentRecord && currentRecord.controller,
+        );
       })();
     }
 
@@ -508,9 +565,9 @@
       applyRequiredFeatures(
         (detail && detail.initial_state && detail.initial_state.required_features) || null
       );
-      // 04·Agent(记录无此字段时保留下拉当前值)
-      const backend = record.llm_backend;
-      if (backend && BACKEND_CHOICES.includes(backend)) backendSelect.value = backend;
+      // 04·Agent（B 操作员；legacy A 只映射展示，不改变历史控制器）
+      const agent = record.agent || LEGACY_BACKEND_TO_AGENT[record.llm_backend];
+      if (agent) ensureSelectOption(agentSelect, agent);
       // 02·视频列表(伪条目:无 File 对象、时长未探测显示 —)
       consoleState.files = (record.files || []).map((f) => {
         const name = f.original_name || String(f.path || "").split(/[\\/]/).pop() || "—";
@@ -604,6 +661,49 @@
       chip.className = "s-" + (stateKey || "");
       chip.textContent = (STATE_LABEL[stateKey] || stateKey || "未连接") + (extra ? ` · ${extra}` : "");
     }
+    async function refreshRunDetail(includeDelivery = true) {
+      const tid = liveThreadId;
+      if (!tid) return;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.runDetail(tid), { headers: { Accept: "application/json" } });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (liveThreadId !== tid) return;
+        currentRecord = data.record || currentRecord;
+        gateStatus = data.gate || null;
+        if (data.state && data.state !== "no_events") monitor.run.state = data.state;
+        renderControlMeta();
+        renderRunView();
+        if (includeDelivery) refreshDeliverySnapshot();
+      } catch (e) { /* 状态刷新失败不覆盖已有 SSE 视图 */ }
+    }
+
+    function renderControlMeta() {
+      if (!currentRecord || currentRecord.controller !== "agent_gate" || !gateStatus) {
+        controlMeta.style.display = "none";
+        logBox.style.display = "none";
+        return;
+      }
+      const drive = gateStatus.drive || {};
+      const worker = gateStatus.worker_process || {};
+      const agent = gateStatus.agent_process || {};
+      const summary = gateStatus.worker || {};
+      const result = drive.result || {};
+      const parts = [
+        `Drive PID:${drive.pid || "—"}(${drive.alive ? "存活" : "已退出"})`,
+        `Worker PID:${worker.pid || "—"}`,
+        `Agent PID:${agent.pid || "—"}`,
+        `next_action:${summary.next_action || "—"}`,
+        `会话:${result.sessions ?? "—"}/${currentRecord.budgets?.max_sessions ?? "—"}`,
+        `总预算:${currentRecord.budgets?.max_wall_s ?? "—"}s`,
+        `单会话超时:${currentRecord.budgets?.session_timeout_s ?? "—"}s`,
+        `停止原因:${result.message || result.outcome || "—"}`,
+      ];
+      controlMeta.textContent = parts.join(" · ");
+      controlMeta.style.display = "";
+      logBox.style.display = "";
+    }
+
     function renderRunView() {
       const st = monitor.run.state;
       if (consoleState.phase === "uploading") {
@@ -619,19 +719,25 @@
       const c = computeCounts(monitor);
       countsEl.textContent = Object.keys(monitor.nodes).length
         ? `完成 ${c.done} · 执行中 ${c.running} · 等待 ${c.waiting} · 失败 ${c.failed}` : "";
-      // 取消只对服务端还能管到的活跃运行开放(终态/未知一律隐藏)
-      btnCancel.style.display = liveThreadId && canCancel(st) ? "" : "none";
-      // 2026-11-17 创建台「继续运行」:关卡等待 → 打开恢复面板;失败 → 重试失败节点。
-      // 与 btnCancel 同款显隐模式;查看模式(?thread_id=)不额外禁用。
-      const resumable = !!(liveThreadId && canResumeOrRetry(st));
+      // 服务端 capabilities 是权威；legacy A 回退到纯状态门禁。
+      const caps = gateStatus && gateStatus.capabilities;
+      const cancelable = !!(liveThreadId && (caps ? caps.cancel : canCancel(st)));
+      btnCancel.style.display = cancelable ? "" : "none";
+      const resumable = !!(liveThreadId && (caps ? (caps.resume || caps.retry) : canResumeOrRetry(st)));
       btnResumeRun.style.display = resumable ? "" : "none";
       if (resumable) {
-        const isRetry = st === "failed";
+        const isRetry = st === "failed" || st === "crashed";
         btnResumeRun.textContent = isRetry ? "重试失败节点" : "继续运行";
         btnResumeRun.title = isRetry
           ? "从最后 checkpoint 续跑,重跑失败的节点(真实重跑,消耗 LLM 调用与时间)"
           : "工作流已暂停在人工关卡;点击打开恢复面板,人工确认后继续运行";
       }
+      const attachable = !!(liveThreadId && (caps ? caps.attach : canAttach(st)));
+      btnAttach.style.display = attachable ? "" : "none";
+      const qaEnabled = !!(liveThreadId && caps && caps.qa_recheck);
+      btnQaRecheck.style.display = currentRecord && currentRecord.controller === "agent_gate" ? "" : "none";
+      btnQaRecheck.disabled = !qaEnabled;
+      renderControlMeta();
     }
     function renderAll() {
       renderFileList();
@@ -652,7 +758,7 @@
     });
     fileInput.addEventListener("change", () => { handleFiles(fileInput.files); fileInput.value = ""; });
     promptInput.addEventListener("input", () => { renderPromptCount(); renderSubmitControls(); });
-    for (const el of [durationInput, ratioSelect, langSelect, speedInput]) {
+    for (const el of [durationInput, ratioSelect, langSelect, speedInput, agentSelect]) {
       el.addEventListener("change", renderSubmitControls);
     }
 
@@ -759,7 +865,7 @@
         ratio: ratioSelect.value,
         lang: langSelect.value,
         speed_multiplier: Number(speedInput.value || 1),
-        llm_backend: backendSelect.value,
+        agent: agentSelect.value,
         required_features: readRequiredFeatures(),
       };
     }
@@ -801,7 +907,7 @@
       const params = readParams();
       if (!canSubmit(consoleState, params, limits)) {
         const errs = validateParams(params, limits);
-        const first = [errs.prompt, errs.duration, errs.ratio, errs.lang, errs.speed, errs.backend].find(Boolean)
+        const first = [errs.prompt, errs.duration, errs.ratio, errs.lang, errs.speed, errs.agent].find(Boolean)
           || (consoleState.files.length ? "" : "请至少导入一个视频");
         renderFormMeta(first || "无法提交", true);
         return;
@@ -833,11 +939,13 @@
         }
       }
     });
-    function subscribeToThread(tid, eventsUrl, agentBackend) {
+    function subscribeToThread(tid, eventsUrl, agent, controller) {
       liveThreadId = tid;
       threadLine.textContent = `Thread ID:${tid}`;
-      // 查看模式传入任务记录的真实后端;本地创建仍显示当前下拉选择
-      agentLine.textContent = `执行 Agent:${agentBackend || backendSelect.value}`;
+      const isGate = controller === "agent_gate" || (!controller && !currentRecord);
+      agentLine.textContent = isGate
+        ? `链路 B · Agent Gate · 执行 Agent:${agent || agentSelect.value}`
+        : `历史入口 A · 执行 Agent:${agent || "legacy"}`;
       agentLine.style.display = "";
       monitorLink.href = CONSOLE_API_PATHS.monitorPage(tid);
       monitorLink.style.display = "";
@@ -853,7 +961,15 @@
     function onCreated(resp) {
       acceptCreated(consoleState, resp);
       const tid = resp.thread_id || "";
-      subscribeToThread(tid, resp.events_url);
+      currentRecord = {
+        thread_id: tid,
+        controller: resp.controller || "agent_gate",
+        agent: resp.agent || agentSelect.value,
+        status: resp.state || "starting",
+      };
+      gateStatus = null;
+      subscribeToThread(tid, resp.events_url, currentRecord.agent, currentRecord.controller);
+      refreshRunDetail();
       renderFormMeta(`已创建 ${tid},正在订阅执行事件…可继续创建下一个任务。`);
       // 表单复位为空闲,允许创建下一个任务;右栏保持当前运行的实时视图
       consoleState = createConsoleState();
@@ -877,6 +993,10 @@
       evTable.style.display = "";
       evEmpty.style.display = "none";
       resetDeliveryCard();
+      gateStatus = null;
+      controlMeta.style.display = "none";
+      logBox.style.display = "none";
+      logContent.textContent = "—";
       renderRunView();
       source = new EventSource(eventsUrl);
       for (const t of EVENT_TYPES) source.addEventListener(t, handleEvent);
@@ -980,6 +1100,20 @@
       delivery = next;
       renderDeliveryCard();
     }
+    async function refreshDeliverySnapshot() {
+      const tid = liveThreadId;
+      if (!tid) return;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.delivery(tid), { headers: { Accept: "application/json" } });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (liveThreadId !== tid) return;
+        const qaSummary = summaryFromQaReport(data.qa || {});
+        if (qaSummary) handleDeliverySummary(qaSummary);
+        const exportSummary = summaryFromExport(data.export?.status, data.export?.report || {});
+        if (exportSummary) handleDeliverySummary(exportSummary);
+      } catch (e) { /* 快照不可用不影响 SSE 事件归约 */ }
+    }
     function handleEvent(esEvent) {
       let data = {};
       try { data = JSON.parse(esEvent.data); } catch (e) { return; }
@@ -987,8 +1121,9 @@
       // 把它还原成 {…信封字段, payload} —— 交付卡与 applyEvent 读 event.payload.xxx。
       const event = eventFromSse(esEvent.lastEventId, esEvent.type, data);
       if (esEvent.type === "snapshot") {
-        // 快照帧:仅指示连接健康;状态以事件归约为准(无事件绝不解释为成功)
+        if (data.state && STATE_LABEL[data.state]) monitor.run.state = data.state;
         runMeta.textContent = `执行状态:${STATE_LABEL[monitor.run.state] || "运行中"}(历史事件 ${data.event_count ?? "?"} 条)`;
+        renderRunView();
         return;
       }
       if (esEvent.type === "store_error") {
@@ -1004,6 +1139,11 @@
       if (progressSummary) {
         handleDeliverySummary(progressSummary);
       }
+      if (["join_before_delivery", "delivery_qa_repair"].includes(event.node_id)
+          && ["node.progress", "node.succeeded", "node.failed"].includes(event.event_type)) {
+        refreshDeliverySnapshot();
+        if (event.event_type !== "node.progress") refreshRunDetail();
+      }
       // 阶段 6:分析产物行(storyline 链汇合完成 = 上游分析/规划产物就绪)
       if (event.event_type === "node.succeeded" && event.node_id === "storyline_join"
           && delivery.artifacts && delivery.artifacts.state === "pending") {
@@ -1014,6 +1154,9 @@
       if (!applied) return;
       runMeta.classList.remove("err-text");
       renderRunView();
+      if (event.event_type === "controller.finished" || event.event_type === "run.cancelled") {
+        refreshRunDetail();
+      }
       const st = monitor.run.state;
       if (st === "waiting_human" && !resumeGuidanceShown) {
         resumeGuidanceShown = true;
@@ -1021,7 +1164,7 @@
       } else if (st === "running" && resumeGuidanceShown) {
         resumeGuidanceShown = false;
         resumeBox.classList.remove("active");
-      } else if (st === "completed" || st === "failed") {
+      } else if (["completed", "failed", "cancelled", "need_input", "budget_exhausted", "stalled", "crashed", "unknown"].includes(st)) {
         resumeBox.classList.remove("active");
       }
     }
@@ -1041,9 +1184,11 @@
         if (r.ok) {
           const data = await r.json();
           const node = data.last_event && data.last_event.node_id ? `(${data.last_event.node_id})` : "";
+          const restoreLabel = currentRecord && currentRecord.controller === "agent_gate"
+            ? "确认后由服务端恢复 gate worker，并重新启动 Agent Gate Drive 继续答题。"
+            : "确认后由服务端按历史入口 A 恢复。";
           resumeText.textContent =
-            `工作流已暂停在人工关卡${node},等待人工处理(正常状态,不是失败)。` +
-            `确认后由服务端以 scripts/resume_workflow.py 恢复(入口 A 同款语义)。`;
+            `工作流已暂停在人工关卡${node},等待人工处理(正常状态,不是失败)。` + restoreLabel;
         }
       } catch (e) { /* 指引获取失败不影响面板可用性 */ }
       // 阶段 2:拉取挂起关卡的真实 payload(checkpoint aget_state;失败降级为手动输入)
@@ -1188,7 +1333,7 @@
         showResumePanel();
         return;
       }
-      if (st !== "failed") return;
+      if (st !== "failed" && st !== "crashed") return;
       if (!window.confirm(
         `确认重试任务 ${tid} 的失败节点?\n将从最后 checkpoint 续跑并重跑失败节点(真实重跑,消耗 LLM 调用与时间)。`
       )) return;
@@ -1201,7 +1346,9 @@
         runMeta.textContent = `执行状态:重试已受理${resp && resp.attempt_id ? `(attempt=${resp.attempt_id})` : ""},等待执行事件…`;
         // run.failed 是终态,服务端已关流;EventSource 会自动重连按游标补发,
         // 仅在连接已彻底关闭时才重订阅(整体重置右栏,最后手段)
-        if (!source || source.readyState === 2) subscribeToThread(tid);
+        if (!source || source.readyState === 2) {
+          subscribeToThread(tid, null, currentRecord?.agent, currentRecord?.controller);
+        }
       } catch (err) {
         runMeta.textContent = `执行状态:重试提交失败 —— ${err && err.message ? err.message : ""}`;
       } finally {
@@ -1215,19 +1362,91 @@
     btnCancel.addEventListener("click", async () => {
       const tid = liveThreadId;
       if (!tid) return;
-      if (!window.confirm(`确认取消运行 ${tid}?子进程将被终止,任务记录标记为已取消。`)) return;
+      if (!window.confirm(`确认取消运行 ${tid}?drive 将停止 Agent/worker 并清理子进程。`)) return;
       btnCancel.disabled = true;
       try {
-        await postJson(CONSOLE_API_PATHS.cancelRun(tid));
-        setChip("failed", "已取消");
-        runMeta.textContent = "执行状态:已取消(子进程已终止)";
-        monitor.run.state = "failed"; // 停止等事件;终态以取消记录为准
+        const resp = await postJson(CONSOLE_API_PATHS.cancelRun(tid));
+        const nextState = resp && resp.state === "cancelling" ? "cancelling" : "cancelled";
+        setChip(nextState, nextState === "cancelling" ? "等待 drive 收尾" : "已取消");
+        runMeta.textContent = `执行状态:${STATE_LABEL[nextState] || nextState}`;
+        monitor.run.state = nextState;
+        refreshRunDetail();
       } catch (err) {
         runMeta.textContent = `执行状态:取消失败 —— ${err && err.message ? err.message : ""}`;
       } finally {
         btnCancel.disabled = false;
       }
     });
+
+    btnAttach.addEventListener("click", async () => {
+      const tid = liveThreadId;
+      if (!tid) return;
+      if (!window.confirm(`确认重新接管任务 ${tid} 的控制器?不会重新喂初始 state。`)) return;
+      btnAttach.disabled = true;
+      try {
+        const resp = await postJson(CONSOLE_API_PATHS.attachRun(tid), {});
+        runMeta.textContent = `执行状态:控制器接管已受理${resp.attempt_id ? `(attempt=${resp.attempt_id})` : ""}`;
+        if (!source || source.readyState === 2) {
+          subscribeToThread(tid, null, currentRecord?.agent, currentRecord?.controller);
+        }
+        refreshRunDetail();
+      } catch (err) {
+        runMeta.textContent = `执行状态:接管失败 —— ${err && err.message ? err.message : ""}`;
+      } finally {
+        btnAttach.disabled = false;
+      }
+    });
+
+    function pollQaAttempt(attemptId) {
+      if (!attemptId) return;
+      const started = Date.now();
+      const timer = window.setInterval(async () => {
+        await refreshRunDetail(false);
+        const qa = currentRecord && currentRecord.qa_recheck;
+        if (!currentRecord || currentRecord.thread_id !== tid
+            || (qa && qa.attempt_id === attemptId && qa.status !== "running")
+            || Date.now() - started > 30 * 60 * 1000) {
+          window.clearInterval(timer);
+          refreshDeliverySnapshot();
+        }
+      }, 1000);
+    }
+    btnQaRecheck.addEventListener("click", async () => {
+      const tid = liveThreadId;
+      if (!tid) return;
+      if (!window.confirm(`确认对任务 ${tid} 的当前草稿做 QA 复检?失败时会自动修复并再次复检，但不会导出。`)) return;
+      btnQaRecheck.disabled = true;
+      try {
+        const resp = await postJson(CONSOLE_API_PATHS.qaRecheck(tid), {});
+        runMeta.textContent = `执行状态:QA 复检已受理${resp.attempt_id ? `(attempt=${resp.attempt_id})` : ""}，不导出`;
+        refreshRunDetail();
+        pollQaAttempt(resp.attempt_id);
+      } catch (err) {
+        runMeta.textContent = `执行状态:QA 复检提交失败 —— ${err && err.message ? err.message : ""}`;
+      } finally {
+        btnQaRecheck.disabled = false;
+        refreshRunDetail();
+      }
+    });
+
+    async function refreshLogs() {
+      const tid = liveThreadId;
+      if (!tid) return;
+      logMeta.textContent = "读取中…";
+      try {
+        const url = `${CONSOLE_API_PATHS.logs(tid)}?source=${encodeURIComponent(logSource.value)}&tail=200`;
+        const r = await fetch(url, { headers: { Accept: "application/json" } });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
+        logContent.textContent = data.content || "（暂无日志）";
+        logMeta.textContent = data.available ? (data.truncated ? "已截断" : "最新 200 行") : "暂无文件";
+      } catch (err) {
+        logContent.textContent = "读取失败";
+        logMeta.textContent = err && err.message ? err.message : "读取失败";
+      }
+    }
+    btnRefreshLogs.addEventListener("click", refreshLogs);
+    logSource.addEventListener("change", refreshLogs);
 
   </script>
 </body>

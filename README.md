@@ -360,7 +360,7 @@ $env:QODER_PERSONAL_ACCESS_TOKEN = "<PAT>"
 # 可选:显式指定 CLI 路径
 $env:AGENT_GATE_QODER_BIN = "C:\Users\wayyet\.qoder\bin\qodercli\qodercli.exe"
 
-# 创建台 /console 的「Agent 智能体」下拉框选择 qoder-cli
+# 创建台 /console 的「执行 Agent」下拉框选择 Qoder Agent（链路 B 操作员 qoder）
 
 # Agent Gate 操作员模式
 python -m agent_gate drive `
@@ -396,31 +396,38 @@ PAT 只通过服务进程环境传递,不要写入 `.mcp.json`、运行记录或
 - 监控**只读**:查询运行快照、SSE 补发、图拓扑;刷新/重连绝不触发工作流。
   工作流触发只有入口 A/B 两条路径。
 
-### 2.8 创建台 /console(第二期,浏览器创建运行)
+### 2.8 创建台 /console(浏览器创建运行,默认链路 B)
 
-浏览器里的第三类入口(仍经同一 `scripts/run_workflow.py`,非新 runner):
+创建台新运行固定走链路 B,不再启动 `scripts/run_workflow.py`:
 
-1. 打开 <http://127.0.0.1:7860/console>(局域网设备用 `http://<本机IP>:7860/console`);
+1. 打开 <http://127.0.0.1:7860/console>(受信网络设备用 `http://<本机IP>:7860/console`);
 2. 输入剪辑提示词,拖入/选择 1-10 个 MP4/MOV(单文件 ≤2 GiB,可配);
-3. 设置目标时长(默认 35 秒)、画幅比例、输出语言;
-4. 点「创建并运行工作流」—— 服务端生成 `console-<12hex>` thread_id,
-   视频落盘 `outputs/<thread_id>/inputs/`,写 `initial_state.json`
-   (提示词只进 `storyline_targets.user_request/script_request`,绝不写 `query`),
-   以 `--llm-backend`(浏览器显式选择 `claude-cli` / `mcode-cli` / `qoder-cli`,
-   未选择时使用服务端 `CONSOLE_LLM_BACKEND`)启动子进程;
-5. 页面自动订阅既有 SSE 显示节点事件;「查看完整监控」跳转 `/?thread_id=`(自动订阅)。
+3. 设置目标时长(默认 35 秒)、画幅比例、输出语言、倍速和必需功能;
+4. 在表单末尾选择 `MCode Agent` / `Qoder Agent` / `Claude Agent`。默认值优先取
+   `CONSOLE_AGENT_GATE_AGENT`,为空时按 `CONSOLE_LLM_BACKEND` 映射;
+5. 点「创建并运行工作流」:服务端生成 `console-<12hex>` thread_id,视频落盘
+   `outputs/<thread_id>/inputs/`,写完整 `initial_state.json`,再启动
+   `python -m agent_gate drive --initial-state-file ...`。drive 监督 backend=gate 的
+   worker 执行同一张 LangGraph 图,Agent 通过 answer-only MCP 领取/提交任务;
+6. 页面自动订阅 SSE 的 `controller.*`、`node.*` 与交付事件,展示 drive/worker/Agent
+   PID、next_action、预算、取消/恢复/重试/接管、安全日志和交付快照。
 
 约束与安全:
 
-- 写 API 仅 `POST /api/console/runs`(202 即返回,不等待执行);带 Origin 的浏览器
-  请求必须先 `GET /api/console/csrf` 取 token 并随 `X-CSRF-Token` 提交(无 Origin
-  的本机脚本豁免);`/api/workflow/*` 仍 GET-only。
-- LLM 后端门禁:`CONSOLE_LLM_BACKEND` 未配置 → 503 拒绝启动(不静默 Stub);
-  `stub` 需 `CONSOLE_ALLOW_STUB=true`。
-- 每任务独立草稿目录(`AUTO_VIDEO_EDITOR_DRAFT_DIR=outputs/<thread_id>/drafts`),
-  并发上限 `CONSOLE_MAX_CONCURRENT_RUNS`(默认 2)。
-- 恢复语义:console 创建的运行(入口 A 同款)由 `scripts/resume_workflow.py` 恢复;
-  监控页/console 的恢复按钮只提供指引,不由监控 API 执行。
+- `POST /api/console/runs` 接收 `agent`,拒绝非空 `llm_backend`;202 即返回,不等待执行。
+  带 Origin 的浏览器请求必须先 `GET /api/console/csrf` 取 token 并随
+  `X-CSRF-Token` 提交(无 Origin 的本机脚本豁免);`/api/workflow/*` 仍 GET-only。
+- Agent 配置门禁:`CONSOLE_AGENT_GATE_AGENT` 与 `CONSOLE_LLM_BACKEND` 都无法解析时
+  返回 503,不静默选择 Agent。MCode 必须配置 `mcode-lock` 锁定文件。
+- 每任务独立草稿目录和 operator 项目;并发上限 `CONSOLE_MAX_CONCURRENT_RUNS`
+  (默认 2),drive 会话/总时长/单会话超时由 `CONSOLE_AGENT_GATE_*` 控制。
+- 取消先写 `cancel_request.json`,drive 停止 Agent/worker 并清理进程树;超时才按
+  PID + 创建令牌 + 命令标记验证后的进程组强制清理。
+- 恢复/重试按 `console_run.json.controller` 分派:新 B 运行恢复 worker 后重新启动
+  drive;改造前的 legacy A 记录仍走 `scripts/resume_workflow.py`。服务重启只对账,
+  不自动续跑。
+- 网页可手动 QA 复检,失败时自动修复并再次复检,但不导出;不提供 MP4 下载、手动
+  导出或导出重试。
 - 清除缓存:「历史任务」区「清除缓存」按钮 → `POST /api/console/cache/clear`,
   清理可再生缓存(系统临时目录 / 源码 `__pycache__` / `logs/*.log` /
   `runtime/initial_state_*.json` / 剪映草稿回收站与备份;清单见 `config.py`

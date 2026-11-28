@@ -86,6 +86,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--video-paths", nargs="+", default=None,
                    help="多个视频路径(多视频导入);给了它就优先于 --video")
     p.add_argument("--initial-state-file", help="初始 state 的 JSON 文件")
+    p.add_argument("--resume-file", help="人工关卡恢复值 JSON（checkpoint -> value）")
+    p.add_argument("--continue-after-failure", action="store_true",
+                   help="从 checkpoint 续跑 failed/crashed；不能与 initial-state/resume-file 同用")
     p.add_argument("--batch", type=int, default=5, help="每个 Agent 会话一次最多取几个任务")
     p.add_argument("--max-sessions", type=int, default=40, help="最多拉起几个 Agent 会话")
     p.add_argument("--max-wall-s", type=float, default=7200.0, help="总时长上限(秒)")
@@ -104,6 +107,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--resume-file")
     p.add_argument("--backend", default="gate")
     p.add_argument("--require-preflight", action="store_true")
+
+    p = sub.add_parser("qa-recheck", help="创建台手动 QA 复检；失败自动修复再复检，不导出")
+    _common(p)
+    p.add_argument("--graph-factory", default=gf_default)
+    p.add_argument("--attempt-id", default=None)
 
     p = sub.add_parser("status", help="查看运行状态和下一步该做什么")
     _common(p)
@@ -219,6 +227,20 @@ def main(argv: Optional[list[str]] = None) -> int:
         except (UnsafeIdentifier, UnsafePath, OSError, ValueError) as e:
             return _emit(rejection(e), 1)
 
+    if args.cmd == "qa-recheck":
+        from agent_gate.maintenance import run_qa_recheck
+
+        try:
+            result = run_qa_recheck(
+                thread_id=args.thread_id,
+                outputs_root=args.outputs_root,
+                graph_factory=args.graph_factory,
+                attempt_id=args.attempt_id,
+            )
+        except (UnsafeIdentifier, UnsafePath, OSError, ValueError) as e:
+            return _emit(rejection(e), 1)
+        return _emit(result, 0 if result.get("status") == "passed" else 1)
+
     if args.cmd == "init":
         from agent_gate.scaffold import init_project, parse_env_pairs
 
@@ -257,8 +279,19 @@ def main(argv: Optional[list[str]] = None) -> int:
         from agent_gate.launcher import build_launcher
 
         init_file: Optional[Path] = Path(args.initial_state_file) if args.initial_state_file else None
+        resume_file: Optional[Path] = Path(args.resume_file) if args.resume_file else None
+        if sum((init_file is not None, resume_file is not None, bool(args.continue_after_failure))) > 1:
+            return _emit({"ok": False, "code": "bad_mode",
+                          "message": "--initial-state-file / --resume-file / --continue-after-failure 互斥"}, 2)
+        if resume_file is not None:
+            try:
+                values = json.loads(resume_file.read_text(encoding="utf-8-sig"))
+                if not isinstance(values, dict) or not values:
+                    raise ValueError("resume file 必须是非空 JSON 对象")
+            except (OSError, ValueError) as e:
+                return _emit({"ok": False, "code": "bad_resume_file", "message": str(e)}, 2)
         videos = getattr(args, "video_paths", None)
-        if init_file is None and (args.video or videos):
+        if init_file is None and resume_file is None and not args.continue_after_failure and (args.video or videos):
             try:
                 init_file = _write_initial_state(mb, args.thread_id, args.video or "", videos)
             except (UnsafeIdentifier, UnsafePath) as e:
@@ -279,7 +312,9 @@ def main(argv: Optional[list[str]] = None) -> int:
                                 "(只有文字规则约束,没有硬隔离)。生成加锁配置见 mcode-lock 命令。")
         res = drive(thread_id=args.thread_id, outputs_root=args.outputs_root,
                     graph_factory=args.graph_factory, launcher=build_launcher(args.agent, **kw),
-                    initial_state_file=init_file, batch=args.batch, max_sessions=args.max_sessions,
+                    initial_state_file=init_file, resume_file=resume_file,
+                    continue_after_failure=bool(args.continue_after_failure),
+                    batch=args.batch, max_sessions=args.max_sessions,
                     max_wall_s=args.max_wall_s)
         if warnings:
             res["warnings"] = warnings

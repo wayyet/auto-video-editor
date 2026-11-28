@@ -367,22 +367,14 @@ def describe_interrupts(snapshot: Any) -> list[dict[str, Any]]:
     return out
 
 
-def resume_pending_sync(
+def build_resume_command_sync(
     graph: Any,
     config: dict,
     values_by_checkpoint: Mapping[str, Any],
     *,
     fallback_key: str = "default",
 ) -> Any:
-    """``resume_all_pending`` 的同步版。
-
-    agent_gate 的 worker 是**同步进程**(``graph.invoke`` / ``graph.get_state``),
-    所以走同步接口。统一改造后同步 saver 是
-    ``langgraph.checkpoint.postgres.PostgresSaver``(实现了同步 get/put);
-    ``AsyncPostgresSaver`` 只支持异步方法,同步调用会抛 ``NotImplementedError``。
-
-    匹配规则与原函数一致:按 payload["checkpoint"] 匹配;只有 1 个挂起时可用 fallback_key。
-    """
+    """按同步 checkpoint 构造 ``Command(resume=...)``，供 invoke/stream 共用。"""
     from langgraph.types import Command
 
     snap = graph.get_state(config)
@@ -397,7 +389,23 @@ def resume_pending_sync(
             f"没有匹配的挂起。可用 checkpoint={[d['checkpoint'] for d in describe_interrupts(snap)]},"
             f"传入的 keys={list(values_by_checkpoint)}"
         )
-    return graph.invoke(Command(resume=resume_map), config)
+    return Command(resume=resume_map)
+
+
+def resume_pending_sync(
+    graph: Any,
+    config: dict,
+    values_by_checkpoint: Mapping[str, Any],
+    *,
+    fallback_key: str = "default",
+) -> Any:
+    """``resume_all_pending`` 的同步版（保留既有调用契约）。"""
+    return graph.invoke(
+        build_resume_command_sync(
+            graph, config, values_by_checkpoint, fallback_key=fallback_key
+        ),
+        config,
+    )
 
 
 # ------------------------------------------------------------------ worker
@@ -463,6 +471,9 @@ def _emit_run_event(
     event_type: str,
     run_id: str,
     payload: Optional[dict[str, Any]] = None,
+    *,
+    node_id: Optional[str] = None,
+    attempt: int = 1,
 ) -> None:
     """运行级事件写入共享 PG 事件表(阶段3 底线接入,设计 §6.2-B)。
 
@@ -496,7 +507,12 @@ def _emit_run_event(
 
             append_event(
                 make_event(
-                    event_type, thread_id=thread_id, run_id=run_id, payload=payload
+                    event_type,
+                    thread_id=thread_id,
+                    run_id=run_id,
+                    node_id=node_id,
+                    attempt=attempt,
+                    payload=payload,
                 )
             )
 
@@ -539,6 +555,33 @@ def drain_run_events(timeout_s: float = 5.0) -> None:
         time.sleep(0.05)
 
 
+def _delivery_completion_ok(values: dict[str, Any]) -> bool:
+    """图走到 END 后的业务终态校验；导出未启用不算失败。"""
+    report = values.get("join_qa_report")
+    if isinstance(report, dict) and report.get("gate_failed"):
+        return False
+    return values.get("final_export_status") not in ("failed", "error")
+
+
+class _QueuedEventStore:
+    """把同步流事件接入既有 FIFO 写队列，避免同步 PG 往返拖慢 worker。"""
+
+    def append_event(self, event: dict[str, Any]) -> None:
+        _emit_run_event(
+            thread_id=str(event.get("thread_id") or ""),
+            event_type=str(event.get("event_type") or ""),
+            run_id=str(event.get("run_id") or ""),
+            payload=event.get("payload") if isinstance(event.get("payload"), dict) else None,
+            node_id=event.get("node_id"),
+            attempt=int(event.get("attempt") or 1),
+        )
+
+    def latest_snapshot(self, thread_id: str) -> dict[str, Any]:
+        from monitoring.workflow_event_store import latest_snapshot
+
+        return latest_snapshot(thread_id)
+
+
 def run_worker(
     *,
     thread_id: str,
@@ -561,6 +604,7 @@ def run_worker(
                            "started_at": utc_now(), "interrupts": [], "error": None})
     w.set(STATE_STARTING)
     stop = threading.Event()
+    stream_started = False
 
     def beat_loop() -> None:
         while not stop.wait(HEARTBEAT_S):
@@ -597,27 +641,28 @@ def run_worker(
                         else "start" if initial_state is not None else "continue")
             mb.log_event("worker_started", mode=run_mode)
             w.set(STATE_RUNNING)
-            # 阶段3:运行级事件(设计 §6.2-B 底线)—— resume 用 run.resumed,
-            # 首跑 / 崩溃续跑用 run.started(reason 区分)。
             if resume_values is not None:
-                _emit_run_event(thread_id, "run.resumed", run_id, {"reason": "resume"})
-            else:
-                _emit_run_event(thread_id, "run.started", run_id,
-                                {"reason": run_mode})
-            if resume_values is not None:
-                out = resume_pending_sync(graph, cfg, resume_values)
+                stream_input = build_resume_command_sync(graph, cfg, resume_values)
             elif initial_state is not None:
-                out = graph.invoke(initial_state, cfg)
+                stream_input = initial_state
             else:  # 崩溃后从最近检查点继续
-                out = graph.invoke(None, cfg)
+                stream_input = None
+            from monitoring.workflow_runner import run_with_events_sync
+
+            stream_started = True
+            out = run_with_events_sync(
+                graph,
+                stream_input,
+                cfg,
+                run_id=run_id,
+                store=_QueuedEventStore(),
+                completion_check=_delivery_completion_ok,
+            )
             snap = graph.get_state(cfg)
             intr = describe_interrupts(snap)
         if intr:
             w.set(STATE_WAITING_HUMAN, interrupts=intr)
             mb.log_event("waiting_human", checkpoints=[i["checkpoint"] for i in intr])
-            # interrupt 挂起不是失败(设计 §11.3);运行级事件如实报等待
-            _emit_run_event(thread_id, "run.interrupted", run_id,
-                            {"detail": {"checkpoints": [i["checkpoint"] for i in intr]}})
         elif snap.next:
             w.set(STATE_FAILED, error={"type": "Incomplete",
                                        "message": f"图没有结束,但也没有挂起;next={list(snap.next)}"})
@@ -625,18 +670,21 @@ def run_worker(
                             {"reason": "incomplete",
                              "detail": {"next": [str(n) for n in snap.next]}})
             return 1
+        elif not _delivery_completion_ok(out):
+            w.set(STATE_FAILED, error={"type": "DeliveryFailed",
+                                       "message": "交付 QA 或最终导出未通过"})
+            return 1
         else:
             w.set(STATE_COMPLETED, final_keys=sorted((out or {}).keys()))
             mb.log_event("completed")
-            _emit_run_event(thread_id, "run.completed", run_id,
-                            {"detail": {"final_keys": sorted((out or {}).keys())}})
         return 0
     except BaseException as e:  # noqa: BLE001 — 任何失败都要落盘,方便 Agent 汇报
         w.set(STATE_FAILED, error={"type": type(e).__name__, "message": str(e)[:2000],
                                    "traceback": traceback.format_exc()[-4000:]})
         mb.log_event("worker_failed", error=f"{type(e).__name__}: {e}"[:500])
-        _emit_run_event(thread_id, "run.failed", run_id,
-                        {"error": {"type": type(e).__name__, "message": str(e)[:2000]}})
+        if not stream_started:
+            _emit_run_event(thread_id, "run.failed", run_id,
+                            {"error": {"type": type(e).__name__, "message": str(e)[:2000]}})
         return 1
     finally:
         stop.set()
@@ -745,6 +793,7 @@ def spawn_worker(
     python: str = sys.executable,
     require_preflight: bool = False,
     operator: Optional[str] = None,
+    return_process: bool = False,
 ) -> dict[str, Any]:
     try:
         safe_thread_id(thread_id)
@@ -813,5 +862,8 @@ def spawn_worker(
     with open(mb.root / "worker.log", "ab") as logf:
         p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=logf, stderr=logf,
                              cwd=str(cwd) if cwd else None, env=env, close_fds=True, **kw)
-    return {"ok": True, "pid": p.pid, "gate_root": str(mb.root), "mode": mode,
-            "log": str(mb.root / "worker.log")}
+    result = {"ok": True, "pid": p.pid, "gate_root": str(mb.root), "mode": mode,
+              "log": str(mb.root / "worker.log")}
+    if return_process:
+        result["process"] = p
+    return result

@@ -504,6 +504,11 @@ def _production_env(uri: str, backend: str, thread_id: str) -> dict[str, str]:
         "PYTHONUNBUFFERED": "1", "PYTHONDONTWRITEBYTECODE": "1",
         "STORYLINE_WEB_TOPIC_ENGINE": "bing_html",
     })
+    gate_agent = env.get("CONSOLE_AGENT_GATE_AGENT") or {
+        "claude-cli": "claude", "mcode-cli": "mcode", "qoder-cli": "qoder",
+    }.get(backend, "")
+    if gate_agent:
+        env["CONSOLE_AGENT_GATE_AGENT"] = gate_agent
     env.pop("AGENT_GATE_POSTGRES_URI", None)
     env.pop("STORYLINE_MODE", None)
     return env

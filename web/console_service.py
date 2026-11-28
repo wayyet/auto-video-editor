@@ -2,17 +2,16 @@
 
 - :func:`prepare_run`(阶段 1)= 上传落盘 → 构建 initial state → 写 ``console_run.json``;
   任何一步失败:删除本次新建的任务目录,不留"可运行"的半成品(计划 §6.2 规则 7)。
-- :func:`start_run`(阶段 2)= PG 预检 → LLM 后端门禁 → ``subprocess.Popen``
-  启动既有 ``scripts/run_workflow.py``(唯一执行适配器,不另建 LangGraph runner,
-  计划 §7.1/§7.2);API 不等待工作流结束。
-- 启动纪律(计划 §7.3):argv 数组 + ``shell=False`` + ``cwd`` 固定仓库根;
-  提示词只进 JSON State 不进命令行;独立进程组;独立草稿目录
-  (``AUTO_VIDEO_EDITOR_DRAFT_DIR``,计划 §7.4);PID/日志落盘。
-- 阶段 5 增强(计划 §11 阶段 5 核心四项):
+- :func:`start_run`= PG 预检 → Agent Gate 控制面 → ``subprocess.Popen`` 启动
+  ``python -m agent_gate drive``;新运行不再启动 ``scripts/run_workflow.py``。
+- 启动纪律:argv 数组 + ``shell=False`` + ``cwd`` 固定仓库根;提示词只进 JSON State
+  不进命令行;独立进程组;独立草稿目录;PID/日志/控制文件落盘。
+- 阶段 5 增强:
   - :func:`list_console_runs` / :func:`get_console_run` 历史列表/详情(状态调和,
-    事件库为事实来源);
-  - :func:`resume_run` 人工关卡恢复(复用 ``scripts/resume_workflow.py``,入口 A 同款);
-  - :func:`cancel_run` 任务取消(仅限本服务实例注册的活跃进程,防 PID 复用误杀);
+    事件库 + Agent Gate 文件状态为事实来源);
+  - :func:`resume_run` 按记录控制器分派:B 恢复 worker 后重启 drive,legacy A 复用
+    ``scripts/resume_workflow.py``;
+  - :func:`cancel_run` B 写取消请求并等待 drive 收尾,legacy A 终止注册进程;
   - 运行超时收割 ``CONSOLE_RUN_TIMEOUT_SEC``(惰性,随查询/写路径触发)。
 """
 
@@ -56,8 +55,27 @@ def console_run_json_path(task_dir: Path) -> Path:
 
 
 def _write_run_json(task_dir: Path, record: dict) -> Path:
+    """原子写运行记录,避免服务重启/并发读取读到半份 JSON。"""
     path = console_run_json_path(task_dir)
-    path.write_text(json.dumps(record, ensure_ascii=False, indent=2), encoding="utf-8")
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        with tmp.open("w", encoding="utf-8") as f:
+            json.dump(record, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        for attempt in range(10):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if attempt == 9:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
     return path
 
 
@@ -126,6 +144,9 @@ def prepare_run(
         (task_dir / "drafts").mkdir(exist_ok=True)
 
         record = {
+            "schema_version": 2,
+            "controller": "agent_gate",
+            "worker_backend": "gate",
             "thread_id": thread_id,
             "created_at": _now_iso(),
             "status": "prepared",
@@ -158,11 +179,13 @@ __all__ = [
     "CONSOLE_LAUNCH_BACKENDS",
     "ConsoleLaunchError",
     "ConsoleUploadError",
+    "attach_run",
     "cancel_run",
     "console_run_json_path",
     "get_console_run",
     "list_console_runs",
     "prepare_run",
+    "qa_recheck_run",
     "reconcile_run_state",
     "reconcile_stale_starting",
     "reap_now",
@@ -244,27 +267,8 @@ def resolve_console_backend() -> str:
     return backend
 
 
-#: 创建台表单可显式指定的后端白名单;stub 永不可由浏览器指定(防静默 Stub)
-CONSOLE_FORM_BACKENDS: tuple[str, ...] = ("claude-cli", "mcode-cli", "qoder-cli")
-
-
-def resolve_launch_backend(requested: str | None) -> str:
-    """解析一次启动的生效后端:浏览器显式选择优先,否则回落 env 门禁。
-
-    - requested 非空:必须 ∈ ``CONSOLE_FORM_BACKENDS``,否则 400;显式选择
-      即生效(不要求 env 已配置 —— 显式真实后端不构成"静默使用 Stub")。
-    - requested 为空:走 :func:`resolve_console_backend`(env 门禁原样保留,
-      旧客户端/curl 不带字段时行为与历史版本完全一致)。
-    """
-    backend = str(requested or "").strip().lower()
-    if not backend:
-        return resolve_console_backend()
-    if backend not in CONSOLE_FORM_BACKENDS:
-        raise ConsoleLaunchError(
-            f"llm_backend 非法: {backend!r}(允许: {', '.join(CONSOLE_FORM_BACKENDS)})",
-            status_code=400,
-        )
-    return backend
+#: 链路 B 操作员白名单（与 agent_gate.launcher.build_launcher 对齐）。
+CONSOLE_GATE_AGENTS: tuple[str, ...] = ("claude", "mcode", "qoder")
 
 
 def resolve_record_backend(recorded: str | None) -> str:
@@ -317,29 +321,49 @@ def _default_popen() -> Callable[..., Any]:
 
 
 def _prune_active_procs() -> None:
-    """把已退出的子进程从注册表清除;``CONSOLE_RUN_TIMEOUT_SEC > 0`` 时执行超时收割。
+    """把已退出的子进程从注册表清除，并按控制器分派超时/退出收尾。
 
-    超时收割是惰性的:随 start/resume/查询路径触发,不引后台线程(阶段 5)。
-    超时属硬失败:树杀 + record 置 failed(计划 §10.4 最大运行时间)。
+    legacy A 保持原有树杀与退出码语义；链路 B 先写取消请求让 drive 收尾，
+    退出时由 Agent Gate 控制面映射 drive 退出码（含 10=waiting_human）。
     """
     timeout = float(getattr(config, "CONSOLE_RUN_TIMEOUT_SEC", 0.0) or 0.0)
     now = time.monotonic()
     for tid, proc in list(_ACTIVE_PROCS.items()):
         started = _STARTED_AT.get(tid)
         timed_out = False
+        try:
+            record = json.loads(console_run_json_path(_task_dir_for(tid)).read_text(encoding="utf-8"))
+        except Exception:
+            record = {}
+        is_gate = record.get("controller") == "agent_gate"
         if proc.poll() is None and timeout > 0 and started is not None:
             if (now - started) > timeout:
-                _terminate_process_tree(proc)
+                if is_gate:
+                    from agent_gate.web_controller import (
+                        GateControlError,
+                        request_cancel,
+                        schedule_cancel_force,
+                    )
+
+                    try:
+                        request_cancel(tid, wait=False)
+                        schedule_cancel_force(tid)
+                    except GateControlError:
+                        pass
+                else:
+                    _terminate_process_tree(proc)
                 timed_out = True
         if proc.poll() is not None:
             _ACTIVE_PROCS.pop(tid, None)
             _STARTED_AT.pop(tid, None)
-            # P0-05(2026-11-18):进程退出即收尾 —— 退出码/结束时刻/结果写进
-            # 末条 resumes[] 条目,并在事件库无终态时把 record 从 starting 收敛
-            # 为 failed,绝不遗留永久 starting。收尾含一次只读事件库查询,仅在
-            # 进程真实退出时触发(频率极低),锁内执行无死锁风险(snapshot 不取本锁)。
-            _finalize_attempt_on_exit(tid, proc.poll())
-            if timed_out:
+            if is_gate:
+                from agent_gate.web_controller import cleanup_recorded_children, finalize_exit
+
+                cleanup_recorded_children(record)
+                finalize_exit(record, proc.poll())
+            else:
+                _finalize_attempt_on_exit(tid, proc.poll())
+            if timed_out and not is_gate:
                 _mark_record(
                     _task_dir_for(tid),
                     {
@@ -459,7 +483,51 @@ def reconcile_stale_starting(
             record = json.loads(record_path.read_text(encoding="utf-8"))
         except Exception:  # noqa: BLE001 — 损坏记录跳过
             continue
-        if record.get("status") not in ("starting", "running"):
+        if record.get("status") not in ("starting", "running", "cancelling"):
+            continue
+        if record.get("controller") == "agent_gate":
+            from agent_gate.web_controller import (
+                cleanup_recorded_children,
+                finalize_exit,
+                reconcile_state,
+            )
+
+            result_path = Path(str(
+                record.get("drive_result_path")
+                or (child / "agent_gate" / "drive_result.json")
+            ))
+            try:
+                persisted_result = json.loads(result_path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                persisted_result = None
+            if isinstance(persisted_result, dict):
+                try:
+                    cleanup_recorded_children(record)
+                    finalize_exit(
+                        record,
+                        persisted_result.get("exit_code"),
+                        task_dir=child,
+                    )
+                    converged.append(child.name)
+                except Exception:
+                    pass
+                continue
+            try:
+                gate_state = reconcile_state(record)
+            except Exception:
+                gate_state = "unknown"
+            if gate_state in ("starting", "running", "cancelling", "unknown"):
+                continue
+            if gate_state == "cancelled":
+                cleanup_recorded_children(record)
+            record["status"] = gate_state
+            if gate_state in ("completed", "failed", "cancelled"):
+                record.setdefault("finished_at", _now_iso())
+            try:
+                _write_run_json(child, record)
+            except Exception:
+                continue
+            converged.append(child.name)
             continue
         if _pid_alive(record.get("pid")) is True:
             continue
@@ -522,7 +590,23 @@ def active_thread_ids() -> list[str]:
     """
     with _ACTIVE_LOCK:
         _prune_active_procs()
-        return list(_ACTIVE_PROCS.keys())
+        active = set(_ACTIVE_PROCS) | set(_CLAIMED_TIDS)
+    # 服务重启后内存 claim 会丢失；手动 QA 仍按持久 PID + 创建令牌识别。
+    try:
+        from agent_gate.web_controller import qa_recheck_active
+
+        for child in Path(config.CONSOLE_OUTPUTS_ROOT).iterdir():
+            if not child.is_dir() or not CONSOLE_THREAD_ID_RE.match(child.name):
+                continue
+            try:
+                record = json.loads((child / "console_run.json").read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if record.get("controller") == "agent_gate" and qa_recheck_active(record):
+                active.add(child.name)
+    except OSError:
+        pass
+    return sorted(active)
 
 
 def _try_claim_thread(thread_id: str) -> str | None:
@@ -577,99 +661,29 @@ def _build_launch_env(task_dir: Path, attempt_id: str | None = None) -> dict[str
 def start_run(
     task_dir: Path,
     *,
-    llm_backend: str | None = None,
+    agent: str | None = None,
     popen: Callable[..., Any] | None = None,
     pg_check: Callable[[], None] | None = None,
     venv_python: str | None = None,
 ) -> dict:
-    """启动 ``task_dir`` 里已 prepared 的工作流任务(阶段 2)。
+    """启动一条新的链路 B 运行（``agent_gate drive``）。
 
-    Args:
-        task_dir: :func:`prepare_run` 生成的任务目录(console_run.json 必须存在
-            且 ``status == "prepared"``)。
-        llm_backend: 浏览器显式选择的后端(仅 claude-cli/mcode-cli/qoder-cli,API 层已
-            校验;空/None = 跟随服务端 CONSOLE_LLM_BACKEND 门禁)。
-        popen: 进程创建函数(缺省 ``subprocess.Popen``;单测注入假实现)。
-        pg_check: PG 预检函数(缺省 :func:`_check_postgres`;单测注入)。
-        venv_python: 子进程解释器(缺省主 .venv)。
-
-    Returns:
-        更新后的运行记录(status="starting")。
-
-    Raises:
-        ConsoleLaunchError: 400(llm_backend 非法)/ 409(重复启动/超并发)/
-            503(PG 或后端门禁)/ 500(Popen 失败)。
+    新运行不再接受 ``llm_backend``，也不会构造 ``scripts/run_workflow.py`` argv。
+    ``agent`` 只选择 B 的操作员（claude/mcode/qoder），不能切换回链路 A。
     """
-    spawn = popen if popen is not None else _default_popen()
-    check_pg = pg_check if pg_check is not None else _check_postgres
+    from agent_gate.web_controller import GateControlError
+    from agent_gate.web_controller import start_run as start_gate_run
 
-    record_path = console_run_json_path(Path(task_dir))
-    if not record_path.exists():
-        raise ConsoleLaunchError(f"任务不存在或未准备: {task_dir}", status_code=404)
-    record = json.loads(record_path.read_text(encoding="utf-8"))
-    tid = str(record.get("thread_id") or "")
-    validate_thread_id(tid)
-    state_path = Path(str(record.get("initial_state_path") or ""))
-    if record.get("status") != "prepared" or not state_path.exists():
-        raise ConsoleLaunchError(
-            f"任务 {tid} 状态为 {record.get('status')!r},不可重复启动", status_code=409
-        )
-
-    # P0-01(2026-11-18):原子占用替代"锁内检查→放锁→spawn→注册" ——
-    # 占用失败立即 409,占用成功即独占该 thread 直到链路结束。
-    claim_error = _try_claim_thread(tid)
-    if claim_error:
-        raise ConsoleLaunchError(claim_error, status_code=409)
     try:
-        # fail-closed 前置检查:任一不过就拒绝启动(不伪成功)
-        check_pg()
-        backend = resolve_launch_backend(llm_backend)
-
-        # argv 数组 + shell=False(计划 §7.3);提示词在 initial_state.json 里,
-        # 不进命令行;--skip-preflight 依据见阶段 0 契约文档 §6。
-        repo_root = Path(__file__).resolve().parents[1]
-        argv = [
-            venv_python if venv_python is not None else _default_venv_python(),
-            "scripts/run_workflow.py",
-            "--production",
-            "--skip-preflight",
-            "--thread-id", tid,
-            "--initial-state-json", str(state_path),
-            "--llm-backend", backend,
-        ]
-        log_path = Path(task_dir) / "console_run.log"
-        try:
-            with open(log_path, "ab") as log_file:
-                proc = spawn(
-                    argv,
-                    shell=False,
-                    cwd=str(repo_root),
-                    env=_build_launch_env(Path(task_dir)),
-                    stdout=log_file,
-                    stderr=subprocess.STDOUT,
-                    **_process_group_kwargs(),
-                )
-        except Exception as e:
-            record["status"] = "failed"
-            record["error"] = f"进程启动失败: {e}"
-            record["failed_at"] = _now_iso()
-            _write_run_json(Path(task_dir), record)
-            raise ConsoleLaunchError(f"进程启动失败: {e}", status_code=500) from e
-
-        record["status"] = "starting"
-        record["pid"] = proc.pid
-        record["llm_backend"] = backend
-        record["started_at"] = _now_iso()
-        record["log_path"] = str(log_path.resolve())
-        record["argv"] = argv
-        _write_run_json(Path(task_dir), record)
-        with _ACTIVE_LOCK:
-            _ACTIVE_PROCS[tid] = proc
-            _STARTED_AT[tid] = time.monotonic()
-        return record
-    finally:
-        # 转正或失败都释放占用;转正后的互斥由 _ACTIVE_PROCS 接管
-        _release_claim(tid)
+        return start_gate_run(
+            Path(task_dir),
+            agent=agent,
+            popen=popen,
+            pg_check=pg_check,
+            venv_python=venv_python,
+        )
+    except GateControlError as e:
+        raise ConsoleLaunchError(str(e), status_code=e.status_code) from e
 
 
 # ---------------------------------------------------------------------------
@@ -806,6 +820,29 @@ def reconcile_run_state(record: dict[str, Any], thread_id: str) -> str:
     status = str(record.get("status") or "")
     if status in ("prepared", "failed", "cancelled"):
         return status
+    if record.get("controller") == "agent_gate":
+        proc = _ACTIVE_PROCS.get(thread_id)
+        if proc is not None and proc.poll() is None:
+            return "starting" if status == "starting" else "running"
+        try:
+            from agent_gate.web_controller import reconcile_state
+
+            gate_state = reconcile_state(record)
+            if gate_state != "unknown":
+                return gate_state
+        except Exception:
+            gate_state = "unknown"
+        # 文件状态无法确认时，只接受 PG 的明确终态；不再用裸 PID 探活，
+        # 避免服务重启后 PID 复用把未知任务误报为 running。
+        snap = _latest_snapshot(thread_id)
+        if snap.get("available"):
+            derived = _derive_state_of(snap.get("last_event"))
+            if derived in (
+                "waiting_human", "completed", "failed", "cancelled",
+                "need_input", "budget_exhausted", "stalled", "crashed",
+            ):
+                return derived
+        return "unknown"
     # status == "starting"(或其它):事件库派生优先
     snap = _latest_snapshot(thread_id)
     if snap.get("available"):
@@ -855,6 +892,8 @@ def list_console_runs(
                 "created_at": record.get("created_at"),
                 "record_status": record.get("status"),
                 "state": reconcile_run_state(record, child.name),
+                "controller": record.get("controller") or "legacy_a",
+                "agent": record.get("agent"),
                 "llm_backend": record.get("llm_backend"),
                 "pid": record.get("pid"),
                 "video_count": len(record.get("files") or []),
@@ -902,12 +941,21 @@ def get_console_run(
         record = json.loads(record_path.read_text(encoding="utf-8"))
     except Exception as e:  # noqa: BLE001
         raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
-    return {
+    result = {
         "record": record,
         "task_dir": str(task_dir),
         "state": reconcile_run_state(record, thread_id),
         "initial_state": _read_initial_state(task_dir, record),
     }
+    if record.get("controller") == "agent_gate":
+        from agent_gate.web_controller import public_record, status_payload
+
+        result["record"] = public_record(record)
+        try:
+            result["gate"] = status_payload(record)
+        except Exception as e:
+            result["gate"] = {"state": result["state"], "error": str(e)[:500]}
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -1589,11 +1637,11 @@ def resume_run(
     venv_python: str | None = None,
     draft_guard: Callable[[str], dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    """人工关卡恢复(阶段 5):复用 ``scripts/resume_workflow.py`` 适配器。
+    """人工关卡恢复/失败重试：按 ``console_run.json.controller`` 分派。
 
-    恢复语义与入口 A 完全一致(ADR-2026-11-04):console 创建的运行
-    (``run_workflow.py`` 启动)只能由该 CLI 恢复;本函数只是把它的启动
-    收进同一套 Popen 纪律(argv 数组 / shell=False / 独立进程组 / 日志追加)。
+    链路 B 运行交给 ``agent_gate.web_controller.resume_run``：恢复 gate worker，
+    随后重新启动 drive 消费后续 mailbox 任务。legacy A 运行仍复用
+    ``scripts/resume_workflow.py``，保持历史任务可收尾。
 
     阶段 3(人工关卡与剪映草稿导入):Popen 之前执行恢复前文件安全门禁
     (:func:`_resume_draft_guard`)—— 剪映未关闭 / 草稿缺失或损坏 → 409 拒绝,
@@ -1631,6 +1679,29 @@ def resume_run(
         record = json.loads(record_path.read_text(encoding="utf-8"))
     except Exception as e:  # noqa: BLE001
         raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
+
+    if record.get("controller") == "agent_gate":
+        from agent_gate.web_controller import GateControlError
+        from agent_gate.web_controller import qa_recheck_active
+        from agent_gate.web_controller import resume_run as resume_gate_run
+
+        if qa_recheck_active(record):
+            raise ConsoleLaunchError(
+                f"任务 {thread_id} 仍有 QA 复检子进程在运行，暂不可恢复",
+                status_code=409,
+            )
+        try:
+            return resume_gate_run(
+                thread_id,
+                checkpoint=checkpoint,
+                value=value,
+                popen=popen,
+                pg_check=pg_check,
+                venv_python=venv_python,
+                draft_guard=draft_guard,
+            )
+        except GateControlError as e:
+            raise ConsoleLaunchError(str(e), status_code=e.status_code) from e
 
     state = reconcile_run_state(record, thread_id)
     # 2026-11-17:failed 也放行 —— 失败节点重试(CLI --continue 续跑,无挂起
@@ -1739,6 +1810,66 @@ def resume_run(
         _release_claim(thread_id)
 
 
+def qa_recheck_run(
+    thread_id: str,
+    *,
+    popen: Callable[..., Any] | None = None,
+    pg_check: Callable[[], None] | None = None,
+    venv_python: str | None = None,
+    draft_guard: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """启动链路 B 的手动 QA 复检/修复子进程。"""
+    from agent_gate.web_controller import GateControlError, start_qa_recheck
+
+    try:
+        return start_qa_recheck(
+            thread_id,
+            popen=popen,
+            pg_check=pg_check,
+            venv_python=venv_python,
+            draft_guard=draft_guard,
+        )
+    except GateControlError as e:
+        raise ConsoleLaunchError(str(e), status_code=e.status_code) from e
+
+
+def attach_run(
+    thread_id: str,
+    *,
+    popen: Callable[..., Any] | None = None,
+    pg_check: Callable[[], None] | None = None,
+    venv_python: str | None = None,
+    draft_guard: Callable[[str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """重新接管一个 drive 已死但 worker 仍存活的链路 B 运行。"""
+    from agent_gate.web_controller import GateControlError
+    from agent_gate.web_controller import attach_run as attach_gate_run
+    from agent_gate.web_controller import qa_recheck_active
+
+    record_path = console_run_json_path(_task_dir_for(thread_id))
+    if not record_path.exists():
+        raise ConsoleLaunchError(f"任务不存在:{thread_id}", status_code=404)
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as e:
+        raise ConsoleLaunchError(f"运行记录损坏:{e}", status_code=500) from e
+    if qa_recheck_active(record):
+        raise ConsoleLaunchError(
+            f"任务 {thread_id} 仍有 QA 复检子进程在运行，暂不可接管",
+            status_code=409,
+        )
+    try:
+        return attach_gate_run(
+            thread_id,
+            popen=popen,
+            pg_check=pg_check,
+            venv_python=venv_python,
+            draft_guard=draft_guard,
+        )
+    except GateControlError as e:
+        raise ConsoleLaunchError(str(e), status_code=e.status_code) from e
+
+
 def cancel_run(
     thread_id: str, *, terminate: Callable[[Any], None] | None = None
 ) -> dict[str, Any]:
@@ -1755,6 +1886,17 @@ def cancel_run(
     record_path = console_run_json_path(task_dir)
     if not record_path.exists():
         raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except Exception as e:
+        raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
+    if record.get("controller") == "agent_gate":
+        from agent_gate.web_controller import GateControlError, request_cancel
+
+        try:
+            return request_cancel(thread_id, terminate=terminate)
+        except GateControlError as e:
+            raise ConsoleLaunchError(str(e), status_code=e.status_code) from e
     kill = terminate if terminate is not None else _terminate_process_tree
     with _ACTIVE_LOCK:
         if thread_id in _CLAIMED_TIDS:
@@ -1813,6 +1955,14 @@ def delete_run(thread_id: str) -> dict[str, Any]:
         record = json.loads(record_path.read_text(encoding="utf-8"))
     except Exception as e:  # noqa: BLE001
         raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
+    if record.get("controller") == "agent_gate":
+        from agent_gate.web_controller import qa_recheck_active
+
+        if qa_recheck_active(record):
+            raise ConsoleLaunchError(
+                f"任务 {thread_id} 仍有 QA 复检子进程在运行，拒绝删除",
+                status_code=409,
+            )
     state = reconcile_run_state(record, thread_id)
     if state not in DELETABLE_STATES:
         hints = {

@@ -2,8 +2,8 @@
 
 职责与边界
 ----------
-- **唯一 async 执行入口**:封装 ``astream(stream_mode=["tasks","updates","custom"],
-  version="v2")`` 的完整消费循环,把 LangGraph 流事件经
+- **统一执行入口**:封装 ``astream`` / ``stream``(stream_mode=["tasks","updates",
+  "custom"], version="v2") 的完整消费循环,把 LangGraph 流事件经
   :class:`WorkflowStreamAdapter` 转成 §7.1 标准事件。``scripts/run_workflow.py``
   的 ``ainvoke``(:259)已迁移到这里;CLI / Web API 启动的运行因此产出**同一套**
   事件(设计 §6.2-B"避免一套路径能显示、另一套没有事件")。
@@ -82,6 +82,7 @@ __all__ = [
     "STATE_SUMMARY_KEYS",
     "WorkflowStreamAdapter",
     "run_with_events",
+    "run_with_events_sync",
     "run_id_new",
 ]
 
@@ -588,4 +589,179 @@ async def run_with_events(
             EVENT_RUN_COMPLETED,
             payload={"detail": {"node_attempts": adapter.node_attempt_counts}},
         )
+    return values
+
+
+def run_with_events_sync(
+    graph: Any,
+    initial_state: Any,
+    config: dict[str, Any],
+    *,
+    run_id: Optional[str] = None,
+    on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+    store: Any = None,
+    stream_mode: tuple[str, ...] = DEFAULT_STREAM_MODE,
+    completion_check: Optional[Callable[[dict[str, Any]], bool]] = None,
+) -> dict[str, Any]:
+    """同步执行入口:``stream`` 消费 + 标准事件发布;返回最终 state values。
+
+    与 :func:`run_with_events` 使用同一适配器、事件协议、恢复判定和终态规则,
+    仅将 LangGraph 的异步调用替换为同步调用,供 ``agent_gate`` 等同步 worker
+    复用同一套 PostgreSQL checkpointer 与事件存储。
+
+    Args:
+        graph: 已注入同步 checkpointer 的编译图。
+        initial_state: 初始 state dict / ``Command(resume=...)`` / ``None``
+            (后两者 = 恢复运行,首事件为 ``run.resumed``)。
+        config: LangGraph config,``configurable.thread_id`` 必填。
+        run_id: 业务运行标识;None 时自动生成。
+        on_event: 进程内订阅者;每个事件先落库再回调,回调异常不影响运行。
+        store: 需有 ``append_event(event)``;恢复时读取 ``latest_snapshot``
+            续接 attempt。None 使用默认 PG 事件表。
+        stream_mode: 流模式;默认含 custom。
+        completion_check: 可选终态业务校验；返回 False 时发 ``run.failed`` 而非
+            ``run.completed``（例如导出失败但图节点没有抛异常）。
+
+    Returns:
+        最终 state values(``get_state(config).values``)。interrupt / 未到终点时
+        同样返回当前快照 values,但不发 ``run.completed``;异常原样 re-raise。
+    """
+    cfg = config or {}
+    thread_id = ((cfg.get("configurable") or {}).get("thread_id")) or ""
+    if not thread_id:
+        raise ValueError(
+            "run_with_events_sync 需要 config.configurable.thread_id(事件按 thread_id 关联)"
+        )
+    run_id = run_id or run_id_new()
+    if store is None:
+        store = _default_store()
+
+    def emit(
+        event_type: str,
+        *,
+        node_id: Optional[str] = None,
+        attempt: int = 1,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> None:
+        event = make_event(
+            event_type,
+            thread_id=thread_id,
+            node_id=node_id,
+            attempt=attempt,
+            run_id=run_id,
+            payload=payload,
+        )
+        try:
+            event_id = store.append_event(event)
+        except Exception as e:  # noqa: BLE001 — 存储异常不拖垮运行
+            logger.warning(
+                "事件存储 append 失败(%s: %s);本事件不落库", type(e).__name__, e
+            )
+        else:
+            if event_id is not None:
+                event["id"] = event_id
+        if on_event is not None:
+            try:
+                on_event(event)
+            except Exception as e:  # noqa: BLE001 — 订阅者异常不拖垮运行
+                logger.warning(
+                    "事件订阅者回调失败(%s: %s)", type(e).__name__, e
+                )
+
+    from langgraph.types import Command  # 延迟 import:模块顶层保持无 langgraph 依赖
+
+    is_resume = initial_state is None or isinstance(initial_state, Command)
+
+    resumed_nodes: set[str] = set()
+    previous_attempts: dict[str, int] = {}
+    if is_resume:
+        try:
+            pre_snapshot = graph.get_state(cfg)
+            resumed_nodes = {
+                str(t.name)
+                for t in (getattr(pre_snapshot, "tasks", None) or ())
+                if getattr(t, "interrupts", None)
+            }
+        except Exception as e:  # noqa: BLE001 — 判定降级,只影响 resumed 归因
+            logger.warning("resume 前置快照获取失败(%s: %s)", type(e).__name__, e)
+        snapshot_getter = getattr(store, "latest_snapshot", None)
+        if callable(snapshot_getter):
+            try:
+                previous_attempts = dict(
+                    (snapshot_getter(thread_id) or {}).get("node_attempts") or {}
+                )
+            except Exception as e:  # noqa: BLE001
+                logger.warning("resume attempt 历史读取失败(%s: %s)", type(e).__name__, e)
+
+    adapter = WorkflowStreamAdapter(
+        emit,
+        conditional_edges=_conditional_edges_of(graph),
+        resumed_nodes=frozenset(resumed_nodes),
+        previous_attempts=previous_attempts,
+    )
+    emit(
+        EVENT_RUN_RESUMED if is_resume else EVENT_RUN_STARTED,
+        payload={
+            "reason": "resume" if is_resume else "start",
+            "detail": {"stream_mode": list(stream_mode), "version": STREAM_VERSION},
+        },
+    )
+
+    try:
+        for chunk in graph.stream(
+            initial_state,
+            config=cfg,
+            stream_mode=list(stream_mode),
+            version=STREAM_VERSION,
+        ):
+            if not isinstance(chunk, dict):
+                continue
+            chunk_type = chunk.get("type")
+            data = chunk.get("data")
+            if chunk_type == "tasks" and isinstance(data, dict):
+                if _is_task_end(data):
+                    adapter.handle_task_end(data)
+                else:
+                    adapter.handle_task_start(data)
+            elif chunk_type == "custom":
+                adapter.handle_custom(data)
+            # updates:与 tasks.end 双现,以 tasks 为准,忽略
+    except Exception as e:
+        emit(
+            EVENT_RUN_FAILED,
+            payload={"error": sanitize_exception(e), "reason": "graph execution raised"},
+        )
+        raise
+
+    suspended = False
+    values: dict[str, Any] = {}
+    try:
+        snapshot = graph.get_state(cfg)
+        values = dict(getattr(snapshot, "values", None) or {})
+        suspended = bool(getattr(snapshot, "interrupts", None)) or bool(
+            getattr(snapshot, "next", None)
+        )
+    except Exception as e:  # noqa: BLE001 — 终态查询失败不影响运行结果
+        logger.warning("get_state 终态判定失败(%s: %s)", type(e).__name__, e)
+    if not suspended:
+        completion_ok = True
+        if completion_check is not None:
+            try:
+                completion_ok = bool(completion_check(values))
+            except Exception as e:  # noqa: BLE001 — 校验失败按交付失败处理
+                logger.warning("completion_check 失败(%s)", type(e).__name__)
+                completion_ok = False
+        if completion_ok:
+            emit(
+                EVENT_RUN_COMPLETED,
+                payload={"detail": {"node_attempts": adapter.node_attempt_counts}},
+            )
+        else:
+            emit(
+                EVENT_RUN_FAILED,
+                payload={
+                    "reason": "delivery completion check failed",
+                    "detail": {"node_attempts": adapter.node_attempt_counts},
+                },
+            )
     return values

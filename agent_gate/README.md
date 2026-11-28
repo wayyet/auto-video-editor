@@ -98,7 +98,7 @@ qodercli --version
 $env:QODER_PERSONAL_ACCESS_TOKEN = "<PAT>"   # 或复用 qodercli 本机登录态
 $env:AGENT_GATE_QODER_BIN = "C:\Users\wayyet\.qoder\bin\qodercli\qodercli.exe"
 
-# 无状态 LLM 后端(网页创建台选 qoder-cli 时走这条)
+# 无状态 LLM 后端(legacy 入口 A；创建台新运行已不再使用)
 python -m agent_gate start --thread-id qoder-llm-001 --outputs-root outputs `
   --backend qoder-cli --video inputs\30s.mp4
 
@@ -112,6 +112,19 @@ python -m agent_gate drive --thread-id qoder-drive-001 --outputs-root outputs `
 - 真机验收:`RUN_QODER_LIVE=1 python -m pytest agent_gate/tests/test_qoder_live.py`;
   图片附件验收额外设置 `RUN_QODER_LIVE_MEDIA=1`。
 
+### 网页创建台(链路 B 控制面)
+
+`/console` 的新运行固定调用 `agent_gate drive`,并复用创建台生成的完整
+`initial_state.json`。每个任务在 `outputs/<thread_id>/operator/` 生成 answer-only
+MCP 项目,只开放 `gate_next_tasks`、`gate_get_task`、`gate_submit_result`,并固定
+thread_id。控制面新增:
+
+- `drive_control.json` / `drive_result.json`:控制器、worker、Agent 身份与终态;
+- `cancel_request.json`:协作取消,超时后按进程创建令牌验证并清理进程树;
+- `drive --resume-file` / `--continue-after-failure`:人工恢复或 checkpoint 重试;
+- `qa-recheck`:手动 QA 复检,失败自动修复再复检,不导出;
+- 同步 `graph.stream` 事件适配器:B worker 也产生 `node.*` 与交付事件。
+
 ---
 
 ## 目录
@@ -121,9 +134,12 @@ python -m agent_gate drive --thread-id qoder-drive-001 --outputs-root outputs `
 | `gate_client.py` | `GateLLMClient` —— 阻塞式文件信箱 client |
 | `mailbox.py` | 信箱读写(task / result / error / attempts) |
 | `service.py` | MCP 工具背后的业务层 |
-| `mcp_server.py` | 暴露给 Agent 的 MCP 服务(`video-agent`) |
-| `runner.py` | worker 进程拉起 / 图执行 / 状态文件 |
-| `drive.py` | 无人值守循环,停在人工关卡时退出码 **10** |
+| `mcp_server.py` | 暴露给 Agent 的完整 MCP 服务(`video-agent`) |
+| `answer_mcp_server.py` | 创建台 answer-only MCP(固定 thread,仅三个答题工具) |
+| `web_controller.py` | 创建台链路 B 启动/取消/恢复/接管/对账 |
+| `maintenance.py` | 手动 QA 复检与修复(不导出) |
+| `runner.py` | worker 进程拉起 / 同步流图执行 / 状态文件 |
+| `drive.py` | 无人值守循环,人工关卡退出码 **10**,取消退出码 **130** |
 | `cli.py` / `cli_client.py` | 操作员侧命令行;`cli_client.py` 是 `claude-cli` / `mcode-cli` / `qoder-cli` 一问一答适配器 |
 | `scaffold.py` | 生成仓库外的「操作员目录」 |
 | `media.py` | ffmpeg 抽帧 |

@@ -135,6 +135,20 @@ test("run 状态机 + branch.selected 记录", () => {
   const s2 = createMonitorState();
   applyEvent(s2, ev("run.failed", { id: 1 }));
   assert.equal(s2.run.state, RUN_STATE.FAILED);
+  applyEvent(s2, ev("run.cancelled", { id: 2, payload: { summary: { accepted: true } } }));
+  assert.equal(s2.run.state, RUN_STATE.CANCELLING);
+  applyEvent(s2, ev("controller.finished", { id: 3, payload: { summary: { outcome: "cancelled" } } }));
+  assert.equal(s2.run.state, RUN_STATE.CANCELLED);
+});
+
+test("controller 事件映射 drive 终态", () => {
+  const s = createMonitorState();
+  applyEvent(s, ev("controller.started", { id: 1 }));
+  assert.equal(s.run.state, RUN_STATE.RUNNING);
+  applyEvent(s, ev("controller.finished", { id: 2, payload: { summary: { outcome: "ask_human" } } }));
+  assert.equal(s.run.state, RUN_STATE.WAITING_HUMAN);
+  applyEvent(s, ev("controller.finished", { id: 3, payload: { summary: { outcome: "budget" } } }));
+  assert.equal(s.run.state, RUN_STATE.BUDGET_EXHAUSTED);
 });
 
 // ---------------------------------------------------------------------------
@@ -271,6 +285,8 @@ test("deriveRunState 与后端快照同规则", () => {
   assert.equal(deriveRunState("run.interrupted"), "waiting_human");
   assert.equal(deriveRunState("node.started"), "running");
   assert.equal(deriveRunState("node.succeeded"), "idle");
+  assert.equal(deriveRunState("run.cancelled"), "cancelled");
+  assert.equal(deriveRunState("controller.finished", { payload: { summary: { outcome: "crashed" } } }), "crashed");
   assert.equal(deriveRunState(undefined), "no_events");
   assert.equal(API_PATHS.runEvents("video 001"), "/api/workflow/runs/video%20001/events");
 });

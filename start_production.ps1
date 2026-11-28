@@ -219,20 +219,20 @@ function Test-TcpPortOpen {
 
 function Get-WebConfigFingerprint {
     # C-T2(执行设计 §6.6.C 第一阶段):本次启动期望的服务配置指纹。
-    # sha256("<PostgresUri>|<LlmBackend>|<MonitorHost>") 前 16 位十六进制。创建台
-    # LLM 后端(CONSOLE_LLM_BACKEND)随本脚本注入监控服务进程环境并决定创建台
-    # 行为,必须与 Postgres DSN 一并纳入指纹 —— 否则改了后端仍被「指纹一致→复用」
+    # sha256("<PostgresUri>|<LlmBackend>|<MonitorHost>|<GateConfig>") 前 16 位十六进制。
+    # 创建台 legacy 后端与链路 B 操作员/模型/预算配置随本脚本注入监控服务进程环境，
+    # 必须与 Postgres DSN 一并纳入指纹 —— 否则改了后端仍被「指纹一致→复用」
     # 误放行,旧进程带着缺失/过期的后端配置继续跑。
     # 绑定地址(MonitorHost,2026-11-07 起绑 0.0.0.0)同样纳入:否则从旧版
     # 127.0.0.1 绑定升级时,旧进程会被「指纹一致→复用」误放行,局域网永远
     # 访问不到(绑定地址改了但服务从不重启)。
     # 单向哈希 —— 不泄密码;只用于比对「上次启动服务的配置」与「这次想用的配置」
     # 是否一致,解决「HTTP 200 健康证明不了配置正确」的复用误判(§4.2 P0)。
-    param([string]$Uri, [string]$LlmBackend, [string]$BindHost = '0.0.0.0')
+    param([string]$Uri, [string]$LlmBackend, [string]$BindHost = '0.0.0.0', [string]$GateConfig = '')
 
     $sha = [System.Security.Cryptography.SHA256]::Create()
     try {
-        $bytes = [System.Text.Encoding]::UTF8.GetBytes("$Uri|$LlmBackend|$BindHost")
+        $bytes = [System.Text.Encoding]::UTF8.GetBytes("$Uri|$LlmBackend|$BindHost|$GateConfig")
         return ([System.BitConverter]::ToString($sha.ComputeHash($bytes)) -replace '-', '').ToLower().Substring(0, 16)
     } finally {
         $sha.Dispose()
@@ -350,7 +350,19 @@ foreach ($name in @(
     'AGENT_GATE_POSTGRES_URI',   # agent_gate 测试隔离变量,优先级高于 POSTGRES_URI;生产启动前备份并清除,防遗留值覆盖生产 DSN
     'APP_ENV',                   # 统一环境标识(B-T4);本脚本钉 production,resolver 据此拒绝测试库变量
     'AGENT_GATE_CKPT_BACKEND',   # agent_gate checkpoint 后端;本脚本钉 postgres(显式声明,防残留非法值)
-    'CONSOLE_LLM_BACKEND',       # 创建台 LLM 后端门禁(web/console_service.py);未设时下方默认钉 mcode-cli
+    'CONSOLE_LLM_BACKEND',       # legacy A / B 默认操作员映射;未设时下方默认钉 mcode-cli
+    'CONSOLE_AGENT_GATE_AGENT',  # 创建台链路 B 操作员(claude/mcode/qoder)
+    'CONSOLE_AGENT_GATE_MODEL',
+    'CONSOLE_AGENT_GATE_GRAPH_FACTORY',
+    'CONSOLE_AGENT_GATE_MCODE_CONFIG',
+    'CONSOLE_AGENT_GATE_REQUIRE_MCODE_LOCK',
+    'CONSOLE_AGENT_GATE_PERMISSION',
+    'CONSOLE_AGENT_GATE_BATCH',
+    'CONSOLE_AGENT_GATE_MAX_SESSIONS',
+    'CONSOLE_AGENT_GATE_MAX_WALL_S',
+    'CONSOLE_AGENT_GATE_SESSION_TIMEOUT_S',
+    'CONSOLE_AGENT_GATE_CANCEL_GRACE_SEC',
+    'CONSOLE_AGENT_GATE_LOG_TAIL_BYTES',
     'TTS_BACKEND',               # 中文配音后端门禁(2026-11-09 阶段2:production + 非真实后端时 node_generate_voiceover fail-closed);2026-11-14 起默认钉 jianying(剪映朗读音色 SAMI),firered 可显式回滚
     'STORYLINE_TTS_PROVIDER',    # storyline tts_ref.yaml 供应商名(必须与 yaml 块名一致,否则 generate_voiceover 把 provider 折叠成 stub → QA 误判 degraded);未设时下方默认钉 jianying
     'CONSOLE_ALLOW_STUB',        # stub 后端放行开关(仅开发/测试);备份/还原,生产不注入
@@ -376,12 +388,15 @@ Remove-Item Env:AGENT_GATE_POSTGRES_URI -ErrorAction SilentlyContinue
 $env:APP_ENV = 'production'
 # C-T1:钉住 checkpoint 后端为 postgres(显式声明,防残留的空值/非法值)。
 $env:AGENT_GATE_CKPT_BACKEND = 'postgres'
-# 创建台 LLM 后端门禁:web/console_service.py resolve_console_backend() 未配置
-# 即 503 拒绝启动(生产不静默回落 Stub;2026-11-06 创建台报障根因)。默认钉
-# mcode-cli(真实模型,每次调用拉起 `mcode exec`,与阶段4 真实模型 E2E 同款);
-# 调用方显式设过则尊重其值 —— 开发联调可设 stub,但须同时 CONSOLE_ALLOW_STUB=true
-# 才放行,否则创建台照样 503。
+# 创建台新运行固定走链路 B。CONSOLE_LLM_BACKEND 仅保留 legacy A 与默认操作员映射；
+# 显式 CONSOLE_AGENT_GATE_AGENT 优先，否则按 *-cli 映射到 claude/mcode/qoder。
 if (-not $env:CONSOLE_LLM_BACKEND) { $env:CONSOLE_LLM_BACKEND = 'mcode-cli' }
+if (-not $env:CONSOLE_AGENT_GATE_AGENT) {
+    $gateAgentMap = @{ 'claude-cli' = 'claude'; 'mcode-cli' = 'mcode'; 'qoder-cli' = 'qoder' }
+    if ($gateAgentMap.ContainsKey($env:CONSOLE_LLM_BACKEND)) {
+        $env:CONSOLE_AGENT_GATE_AGENT = $gateAgentMap[$env:CONSOLE_LLM_BACKEND]
+    }
+}
 # 中文配音后端门禁(2026-11-09 阶段2,效果缺失修复计划):生产下静音 Stub 不得
 # 冒充配音 —— node_generate_voiceover 在 APP_ENV=production 且 TTS_BACKEND
 # ∉ {firered, jianying} 时 fail-closed 拒绝合成。2026-11-14 起缺省钉 jianying
@@ -419,6 +434,7 @@ if ($target.Kind -ne 'local-managed') {
     Write-Phase "  AUTO_VIDEO_EDITOR_PREFLIGHT_SKIP_POSTGRES_START=1(外部 Postgres 模式)"
 }
 Write-Phase ("注入环境变量(所有子进程启动之前;脚本结束时还原): POSTGRES_URI = {0}, APP_ENV = {1}, AGENT_GATE_CKPT_BACKEND = {2}, CONSOLE_LLM_BACKEND = {3}, TTS_BACKEND = {4}, STORYLINE_TTS_PROVIDER = {8}, THREAD_ID = {5}, PYTHONIOENCODING = {6}, PYTHONUTF8 = {7}(STORYLINE_MODE 已清除:human 模式已删)" -f $maskedUri, $env:APP_ENV, $env:AGENT_GATE_CKPT_BACKEND, $env:CONSOLE_LLM_BACKEND, $env:TTS_BACKEND, $ThreadId, $env:PYTHONIOENCODING, $env:PYTHONUTF8, $env:STORYLINE_TTS_PROVIDER)
+Write-Phase ("Console Gate Agent: {0}" -f $env:CONSOLE_AGENT_GATE_AGENT)
 
 # ---------------------------------------------------------------
 # 顶部 banner
@@ -633,7 +649,8 @@ try {
     $webUrl      = "http://127.0.0.1:$MonitorPort/"
     $webPortOpen = Test-PortOpen $MonitorPort
     # C-T2:本次启动期望的配置指纹(启动/复用/重启时都写进 PID 文件,供下次比对)
-    $expectedFp = Get-WebConfigFingerprint -Uri $PostgresUri -LlmBackend $env:CONSOLE_LLM_BACKEND -BindHost $MonitorHost
+    $gateConfigFingerprint = "{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}" -f $env:CONSOLE_AGENT_GATE_AGENT, $env:CONSOLE_AGENT_GATE_MODEL, $env:CONSOLE_AGENT_GATE_GRAPH_FACTORY, $env:CONSOLE_AGENT_GATE_MCODE_CONFIG, $env:CONSOLE_AGENT_GATE_REQUIRE_MCODE_LOCK, $env:CONSOLE_AGENT_GATE_PERMISSION, $env:CONSOLE_AGENT_GATE_BATCH, $env:CONSOLE_AGENT_GATE_MAX_SESSIONS, $env:CONSOLE_AGENT_GATE_MAX_WALL_S, $env:CONSOLE_AGENT_GATE_SESSION_TIMEOUT_S
+    $expectedFp = Get-WebConfigFingerprint -Uri $PostgresUri -LlmBackend $env:CONSOLE_LLM_BACKEND -BindHost $MonitorHost -GateConfig $gateConfigFingerprint
 
     if ($webPortOpen) {
         if (-not (Test-WebHealthy -Url $webUrl -TimeoutSec 5)) {

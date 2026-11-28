@@ -177,13 +177,17 @@
 
     const EVENT_TYPES = [
       "snapshot", "store_error",
-      "run.started", "run.resumed", "run.interrupted", "run.completed", "run.failed",
+      "run.started", "run.resumed", "run.interrupted", "run.completed", "run.failed", "run.cancelled",
+      "controller.started", "controller.finished",
       "node.started", "node.succeeded", "node.failed", "node.waiting_input",
       "node.resumed", "node.retrying", "node.progress", "branch.selected",
     ];
     const STATE_LABEL = {
-      no_events: "无事件", idle: "空闲", running: "运行中",
+      no_events: "无事件", idle: "空闲", starting: "启动中", running: "运行中",
       waiting_human: "等待人工操作", completed: "已完成", failed: "失败",
+      cancelling: "正在取消", cancelled: "已取消", need_input: "缺少输入/配置",
+      budget_exhausted: "预算已耗尽", stalled: "Agent 无进展", crashed: "Worker 已崩溃",
+      orphaned: "控制器已退出(Worker 存活)", unknown: "未知",
     };
     const NODE_ST_LABEL = {
       running: "执行中", done: "已完成", waiting: "等待人工",

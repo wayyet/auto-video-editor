@@ -20,6 +20,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import config  # noqa: E402
 import web.console_service as cs  # noqa: E402
+from agent_gate import web_controller  # noqa: E402
 from web.console_service import (  # noqa: E402
     ConsoleLaunchError,
     get_console_run,
@@ -221,9 +222,10 @@ class TestRestartRecovery:
         """模拟服务重启:_ACTIVE_PROCS 清空后,历史仍可见、重复启动仍被 409 拒绝。"""
         result, root = prepared
         monkeypatch.setattr(config, "CONSOLE_OUTPUTS_ROOT", root)  # cancel_run 解析用
-        monkeypatch.setattr(config, "CONSOLE_LLM_BACKEND", "stub")
-        monkeypatch.setattr(config, "CONSOLE_ALLOW_STUB", True)
-        monkeypatch.setattr(cs, "_default_popen", lambda: (lambda a, **k: FakeProc(4321)))
+        monkeypatch.setattr(config, "CONSOLE_AGENT_GATE_AGENT", "qoder")
+        monkeypatch.setattr(web_controller, "_validate_launcher", lambda *a, **k: None)
+        monkeypatch.setattr(web_controller, "_identity_token", lambda pid: None)
+        monkeypatch.setattr("agent_gate.web_controller.subprocess.Popen", lambda a, **k: FakeProc(4321))
         monkeypatch.setattr(cs, "_check_postgres", lambda: None)
         monkeypatch.setattr(cs, "_latest_snapshot", lambda tid: _snap(False))
         monkeypatch.setattr(cs, "_pid_alive", lambda pid: False)
@@ -244,10 +246,10 @@ class TestRestartRecovery:
         detail = get_console_run(result["thread_id"], outputs_root=root)
         assert detail["state"] == "unknown"
 
-        # 重启后按 PID 盲杀被拒绝;对同一任务重复 start_run 也被 409 拒绝
-        with pytest.raises(ConsoleLaunchError) as ei:
-            cs.cancel_run(result["thread_id"])
-        assert ei.value.status_code == 409
+        # 重启后不按 PID 盲杀：控制器已不在时写取消记录并收敛；重复 start_run 仍 409
+        cancelled = cs.cancel_run(result["thread_id"])
+        assert cancelled["status"] == "cancelled"
+        assert (Path(cancelled["gate_root"]) / "cancel_request.json").exists()
         with pytest.raises(ConsoleLaunchError) as ei2:
             start_run(result["task_dir"], venv_python="py-exe")
         assert ei2.value.status_code == 409

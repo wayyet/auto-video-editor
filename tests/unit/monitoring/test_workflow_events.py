@@ -2,7 +2,7 @@
 
 覆盖面(§9.5 任务 4):
 
-- 事件类型常量与分区(§7.1 全部 13 类);
+- 事件类型常量与分区(§7.1 全部 16 类);
 - ``make_event`` 字段校验(node.* 必带 node_id / run.* 禁带 / attempt / 未知类型);
 - attempt 递增语义(重试序列的事件区分);
 - 脱敏:异常里夹路径/密钥(§9.5 明确要求的用例)、ASR 全文截断、
@@ -47,15 +47,15 @@ def test_event_type_constants_complete():
         "run.started", "node.started", "node.progress", "node.succeeded",
         "node.waiting_input", "node.resumed", "node.failed", "node.retrying",
         "branch.selected", "run.interrupted", "run.resumed", "run.completed",
-        "run.failed",
+        "run.failed", "run.cancelled", "controller.started", "controller.finished",
     }
     assert ALL_EVENT_TYPES == expected
-    assert NODE_EVENT_TYPES | RUN_EVENT_TYPES | BRANCH_EVENT_TYPES == ALL_EVENT_TYPES
+    assert NODE_EVENT_TYPES | RUN_EVENT_TYPES | BRANCH_EVENT_TYPES | ev.CONTROLLER_EVENT_TYPES == ALL_EVENT_TYPES
     # 分区互斥
     assert not (NODE_EVENT_TYPES & RUN_EVENT_TYPES)
     assert not (NODE_EVENT_TYPES & BRANCH_EVENT_TYPES)
     assert not (RUN_EVENT_TYPES & BRANCH_EVENT_TYPES)
-    assert len(ALL_EVENT_TYPES) == 13
+    assert len(ALL_EVENT_TYPES) == 16
 
 
 # ===========================================================================

@@ -38,15 +38,26 @@ export const NODE_STATUS = Object.freeze({
 export const RUN_STATE = Object.freeze({
   NO_EVENTS: "no_events",
   IDLE: "idle",
+  STARTING: "starting",
   RUNNING: "running",
   WAITING_HUMAN: "waiting_human",
   COMPLETED: "completed",
   FAILED: "failed",
+  CANCELLING: "cancelling",
+  CANCELLED: "cancelled",
+  NEED_INPUT: "need_input",
+  BUDGET_EXHAUSTED: "budget_exhausted",
+  STALLED: "stalled",
+  CRASHED: "crashed",
+  ORPHANED: "orphaned",
+  UNKNOWN: "unknown",
 });
 
 const LAST_EVENT_RUN_STATE = Object.freeze({
   "run.completed": "completed",
   "run.failed": "failed",
+  "run.cancelled": "cancelled",
+  "controller.started": "running",
   "run.interrupted": "waiting_human",
   "node.waiting_input": "waiting_human",
   "node.started": "running",
@@ -157,6 +168,30 @@ export function applyEvent(state, event) {
       state.run.state = RUN_STATE.COMPLETED;
     } else if (type === "run.failed") {
       state.run.state = RUN_STATE.FAILED;
+    } else if (type === "run.cancelled") {
+      state.run.state = payload.summary?.accepted ? RUN_STATE.CANCELLING : RUN_STATE.CANCELLED;
+    }
+    return { applied: true, state };
+  }
+
+  if (type === "controller.started" || type === "controller.finished") {
+    state.runId = event.run_id || state.runId;
+    state.run.lastEvent = event;
+    if (type === "controller.started") {
+      state.run.state = RUN_STATE.RUNNING;
+      state.run.startedAt = at;
+    } else {
+      const outcome = String(payload.summary?.outcome || "");
+      state.run.state = {
+        done: RUN_STATE.COMPLETED,
+        failed: RUN_STATE.FAILED,
+        need_input: RUN_STATE.NEED_INPUT,
+        budget: RUN_STATE.BUDGET_EXHAUSTED,
+        stalled: RUN_STATE.STALLED,
+        crashed: RUN_STATE.CRASHED,
+        ask_human: RUN_STATE.WAITING_HUMAN,
+        cancelled: RUN_STATE.CANCELLED,
+      }[outcome] || RUN_STATE.UNKNOWN;
     }
     return { applied: true, state };
   }
@@ -321,8 +356,24 @@ function traversedHasFrom(schemaEdges, traversed, from) {
 // ---------------------------------------------------------------------------
 
 /** 运行状态派生(与后端快照同规则;快照帧/冷启动用)。 */
-export function deriveRunState(lastEventType) {
+export function deriveRunState(lastEventType, lastEvent) {
   if (!lastEventType) return "no_events";
+  if (lastEventType === "run.cancelled") {
+    return lastEvent?.payload?.summary?.accepted ? "cancelling" : "cancelled";
+  }
+  if (lastEventType === "controller.finished") {
+    const outcome = String(lastEvent?.payload?.summary?.outcome || "");
+    return {
+      done: "completed",
+      failed: "failed",
+      need_input: "need_input",
+      budget: "budget_exhausted",
+      stalled: "stalled",
+      crashed: "crashed",
+      ask_human: "waiting_human",
+      cancelled: "cancelled",
+    }[outcome] || "unknown";
+  }
   return LAST_EVENT_RUN_STATE[lastEventType] || "idle";
 }
 

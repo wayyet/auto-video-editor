@@ -63,6 +63,16 @@ def _failed_snapshot(tid):
     return {"available": True, "last_event": {"event_type": "run.failed"}}
 
 
+def _as_legacy_a(record: dict) -> dict:
+    """把新建 fixture 改成改造前的 legacy A 记录，保留旧恢复契约覆盖。"""
+    for key in ("controller", "worker_backend", "agent", "gate_root", "gate_settings",
+                "project_dir", "outputs_root", "initial_state_file", "initial_state_sha256",
+                "drive_control_path", "drive_result_path"):
+        record.pop(key, None)
+    record.pop("llm_backend", None)
+    return record
+
+
 @pytest.fixture()
 def waiting_env(tmp_path, monkeypatch):
     """已启动(starting)任务 + 事件库调和为 waiting_human + 启动门禁放行。
@@ -87,7 +97,7 @@ def waiting_env(tmp_path, monkeypatch):
         outputs_root=tmp_path, probe=_ok_probe,
     )
     record_path = cs.console_run_json_path(result["task_dir"])
-    record = json.loads(record_path.read_text(encoding="utf-8"))
+    record = _as_legacy_a(json.loads(record_path.read_text(encoding="utf-8")))
     record["status"] = "starting"
     record["pid"] = 4321
     cs._write_run_json(result["task_dir"], record)
@@ -389,7 +399,7 @@ class TestAtomicClaim:
                 cs.start_run(result["task_dir"], popen=lambda a, **k: FakeProc(),
                              pg_check=lambda: None)
             assert ei2.value.status_code == 409
-            assert "已有恢复/重试进行中" in str(ei2.value)
+            assert "不是链路 B 新运行" in str(ei2.value)
             # 还原 starting,便于释放占用后验证恢复放行
             stored["status"] = "starting"
             cs._write_run_json(result["task_dir"], stored)
@@ -450,7 +460,7 @@ class TestRetryRunService:
             outputs_root=tmp_path, probe=_ok_probe,
         )
         record_path = cs.console_run_json_path(result["task_dir"])
-        record = json.loads(record_path.read_text(encoding="utf-8"))
+        record = _as_legacy_a(json.loads(record_path.read_text(encoding="utf-8")))
         record["status"] = "starting"
         record["pid"] = 4321
         cs._write_run_json(result["task_dir"], record)

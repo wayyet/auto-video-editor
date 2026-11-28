@@ -17,6 +17,18 @@ from pathlib import Path
 from web import api_workflow
 
 
+def test_controller_and_cancel_event_state_mapping():
+    assert api_workflow._derive_state(
+        {"event_type": "run.cancelled", "payload": {"summary": {"accepted": True}}}
+    ) == "cancelling"
+    assert api_workflow._derive_state(
+        {"event_type": "controller.finished", "payload": {"summary": {"outcome": "ask_human"}}}
+    ) == "waiting_human"
+    assert api_workflow._derive_state(
+        {"event_type": "controller.finished", "payload": {"summary": {"outcome": "budget"}}}
+    ) == "budget_exhausted"
+
+
 def test_repo_root_resolves_to_repo_root():
     """R-05:仓库根 = tests/ 的父目录;不得再指到仓库父目录。"""
     expected = Path(__file__).resolve().parents[2]

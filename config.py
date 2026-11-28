@@ -906,11 +906,45 @@ CONSOLE_FFPROBE_TIMEOUT_SEC: float = _console_env_float("CONSOLE_FFPROBE_TIMEOUT
 CONSOLE_TARGET_DURATION_MS_DEFAULT: int = _console_env_int("CONSOLE_TARGET_DURATION_MS_DEFAULT", DEFAULT_TARGET_DURATION_MS)
 CONSOLE_TARGET_DURATION_MS_MAX: int = _console_env_int("CONSOLE_TARGET_DURATION_MS_MAX", 600000)
 
-#: LLM 后端(阶段 2 起消费):空 = 未配置 → 创建台拒绝启动(不静默 Stub)。
+#: LLM 后端(legacy 链路 A / Agent Gate 操作员默认值映射)。
+#: 空 = 未配置;创建台链路 B 会优先读取 CONSOLE_AGENT_GATE_AGENT。
 CONSOLE_LLM_BACKEND: str = _console_env("CONSOLE_LLM_BACKEND", "")
 
-#: 是否放行 stub 后端(生产必须 false;开发/测试显式设 true)
+#: 是否放行 stub 后端(生产必须 false;开发/测试显式设 true;仅 legacy 链路 A)。
 CONSOLE_ALLOW_STUB: bool = _console_env_bool("CONSOLE_ALLOW_STUB", False)
+
+#: 创建台链路 B 的 Agent 操作员(claude / mcode / qoder)。
+#: 空 = 按 CONSOLE_LLM_BACKEND 映射:claude-cli→claude,mcode-cli→mcode,qoder-cli→qoder。
+CONSOLE_AGENT_GATE_AGENT: str = _console_env("CONSOLE_AGENT_GATE_AGENT", "").strip().lower()
+CONSOLE_AGENT_GATE_MODEL: str = _console_env("CONSOLE_AGENT_GATE_MODEL", "").strip()
+CONSOLE_AGENT_GATE_GRAPH_FACTORY: str = _console_env(
+    "CONSOLE_AGENT_GATE_GRAPH_FACTORY", "graph:build_graph"
+).strip()
+CONSOLE_AGENT_GATE_MCODE_CONFIG: str = _console_env(
+    "CONSOLE_AGENT_GATE_MCODE_CONFIG", ""
+).strip()
+CONSOLE_AGENT_GATE_REQUIRE_MCODE_LOCK: bool = _console_env_bool(
+    "CONSOLE_AGENT_GATE_REQUIRE_MCODE_LOCK", True
+)
+CONSOLE_AGENT_GATE_PERMISSION: str = _console_env(
+    "CONSOLE_AGENT_GATE_PERMISSION", "smart"
+).strip().lower()
+CONSOLE_AGENT_GATE_BATCH: int = _console_env_int("CONSOLE_AGENT_GATE_BATCH", 5)
+CONSOLE_AGENT_GATE_MAX_SESSIONS: int = _console_env_int(
+    "CONSOLE_AGENT_GATE_MAX_SESSIONS", 40
+)
+CONSOLE_AGENT_GATE_MAX_WALL_S: float = _console_env_float(
+    "CONSOLE_AGENT_GATE_MAX_WALL_S", 7200.0
+)
+CONSOLE_AGENT_GATE_SESSION_TIMEOUT_S: float = _console_env_float(
+    "CONSOLE_AGENT_GATE_SESSION_TIMEOUT_S", 900.0
+)
+CONSOLE_AGENT_GATE_CANCEL_GRACE_SEC: float = _console_env_float(
+    "CONSOLE_AGENT_GATE_CANCEL_GRACE_SEC", 15.0
+)
+CONSOLE_AGENT_GATE_LOG_TAIL_BYTES: int = _console_env_int(
+    "CONSOLE_AGENT_GATE_LOG_TAIL_BYTES", 128 * 1024
+)
 
 #: 活跃工作流子进程上限(阶段 2 起消费;超限 409)
 CONSOLE_MAX_CONCURRENT_RUNS: int = _console_env_int("CONSOLE_MAX_CONCURRENT_RUNS", 2)

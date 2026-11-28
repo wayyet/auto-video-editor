@@ -91,12 +91,16 @@ _SSE_STORE_CHECK_S = 20.0
 _SSE_PAGE = 500
 
 #: 终态事件:发出后关流(§9.7 任务 3:结束态发终态事件后关闭流)
-_TERMINAL_EVENT_TYPES = frozenset({"run.completed", "run.failed"})
+_TERMINAL_EVENT_TYPES = frozenset(
+    {"run.completed", "run.failed", "run.cancelled", "controller.finished"}
+)
 
 #: 最近一次派生状态的缓存注释……(无;派生是纯函数)
 _LAST_EVENT_STATE = {
     "run.completed": "completed",
     "run.failed": "failed",
+    "run.cancelled": "cancelled",
+    "controller.started": "running",
     "run.interrupted": "waiting_human",
     "node.waiting_input": "waiting_human",
     "node.started": "running",
@@ -110,7 +114,22 @@ def _derive_state(last_event: Any) -> str:
     """从最近事件派生运行状态(快照/快照帧用;前端可按事件流自行精算)。"""
     if not isinstance(last_event, dict):
         return "no_events"
-    return _LAST_EVENT_STATE.get(str(last_event.get("event_type") or ""), "idle")
+    event_type = str(last_event.get("event_type") or "")
+    if event_type == "run.cancelled" and (last_event.get("payload") or {}).get("summary", {}).get("accepted"):
+        return "cancelling"
+    if event_type == "controller.finished":
+        outcome = str((last_event.get("payload") or {}).get("summary", {}).get("outcome") or "")
+        return {
+            "done": "completed",
+            "failed": "failed",
+            "need_input": "need_input",
+            "budget": "budget_exhausted",
+            "stalled": "stalled",
+            "crashed": "crashed",
+            "ask_human": "waiting_human",
+            "cancelled": "cancelled",
+        }.get(outcome, "unknown")
+    return _LAST_EVENT_STATE.get(event_type, "idle")
 
 
 def _validate_thread_id(thread_id: str) -> str:
@@ -319,7 +338,12 @@ async def _sse_stream(thread_id: str, start_after: int) -> AsyncIterator[str]:
         for ev in batch or []:
             yield to_sse_frame(ev)
             cursor = max(cursor, int(ev.get("id") or 0))
-            if ev.get("event_type") in _TERMINAL_EVENT_TYPES:
+            event_type = str(ev.get("event_type") or "")
+            accepted_cancel = (
+                event_type == "run.cancelled"
+                and bool((ev.get("payload") or {}).get("summary", {}).get("accepted"))
+            )
+            if event_type in _TERMINAL_EVENT_TYPES and not accepted_cancel:
                 terminal_hit = True
         if terminal_hit:
             return  # 结束态:发终态事件后关流(§9.7 任务 3)
