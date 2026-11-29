@@ -20,7 +20,7 @@
 图接线(graph.py)::
 
     join_before_delivery → route_after_join_qa
-        gate 未失败            → export_final_video
+        gate 未失败            → END
         gate 失败 且未修复过    → delivery_qa_repair → join_before_delivery(回边复检)
         gate 失败 且已修复过    → delivery_qa_failed → END(raise → run.failed)
 

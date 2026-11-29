@@ -191,7 +191,7 @@ def test_new_nodes_registered(tmp_path, monkeypatch):
 
 
 def test_execution_order_after_reorder(tmp_path, monkeypatch):
-    steps, stops, _ = _drive(_seed(tmp_path, monkeypatch))
+    steps, stops, final = _drive(_seed(tmp_path, monkeypatch))
     s = lambda n: _first_step(steps, n)  # noqa: E731
 
     # 中文线:08 → 10 → 14 → 15
@@ -209,6 +209,11 @@ def test_execution_order_after_reorder(tmp_path, monkeypatch):
         assert sum(1 for _, x in steps if x == n) == 1, n
     # 正常路径:依次挂起 ① → ②(阶段3 后关卡⓪ 已随 human 模式链删除)。
     assert stops == [["①"], ["②"]]
+
+    executed = [name for _, name in steps]
+    assert "export_final_video" not in executed
+    assert executed[-1] == "join_before_delivery"
+    assert "final_export_status" not in final
 
 
 def test_english_branch_skips_cleanly_without_source_subtitles(tmp_path, monkeypatch):

@@ -36,10 +36,9 @@
     → node_13_adjust_volume
     → join_before_delivery           (交付 QA 闸门 + required-feature gate,单前驱)
     → 🔁 条件边(route_after_join_qa,阶段 6):
-      ├─→ export_final_video         (gate 通过;可选 MP4 导出,默认关闭记 skipped)
+      ├─→ END                         (gate 通过)
       ├─→ delivery_qa_repair         (gate 失败未修复:重跑幂等修复节点 → 回 join 复检)
       └─→ delivery_qa_failed         (复检仍失败:raise → run.failed,不静默 END)
-    → END
 
 2026-11-04 单流水线架构收敛(阶段3,见《单流水线架构设计与分阶段执行计划
 评审修订版》§6 阶段3 / R-03 / R-10 / R-11):
@@ -129,6 +128,8 @@ import uuid
 from pathlib import Path
 from typing import Optional
 
+from langgraph.graph import END
+
 from config import (
     NODE_07_MAX_RETRY,
     resolve_draft_dir,
@@ -154,7 +155,6 @@ from nodes.node_15_localize_covers_en import node_15_localize_covers_en
 from nodes.node_16a_translate_and_check import node_16a_translate_and_check
 from nodes.node_17_inject_english_tts import node_17_inject_english_tts
 from nodes.node_17a_synthesize_english_tts import node_17a_synthesize_english_tts
-from nodes.node_18_export_video import export_final_video
 from nodes.node_delivery_qa_repair import delivery_qa_failed, delivery_qa_repair
 from nodes.node_fork_english_branch import fork_draft_for_english_branch
 from nodes.node_join_before_delivery import join_before_delivery
@@ -270,7 +270,7 @@ def _route_after_storyline_join(state: WorkflowState) -> str:
 def route_after_join_qa(state: WorkflowState) -> str:
     """join_before_delivery 之后的条件路由(计划 §8 阶段 6 任务 4)。
 
-    - gate 未失败(required 类别全 passed/not_applicable)→ 可选导出;
+    - gate 未失败(required 类别全 passed/not_applicable)→ END;
     - gate 失败且尚未修复过 → ``delivery_qa_repair``(重跑幂等修复节点,
       回边到 join 复检);
     - gate 失败且修复过仍失败 → ``delivery_qa_failed``(raise → run.failed,
@@ -282,7 +282,7 @@ def route_after_join_qa(state: WorkflowState) -> str:
     """
     report = state.get("join_qa_report") or {}
     if not report.get("gate_failed"):
-        return "export_final_video"
+        return END
     if not state.get("delivery_qa_retry_count"):
         return "delivery_qa_repair"
     return "delivery_qa_failed"
@@ -493,7 +493,7 @@ def _build_state_graph():
     auto-only(2026-11-04 阶段3):``START`` 直达 ``storyline_load_media``,
     human 模式 5 节点与 fusion 融合层已删除(见模块 docstring)。
     """
-    from langgraph.graph import END, START, StateGraph
+    from langgraph.graph import START, StateGraph
 
     g = StateGraph(WorkflowState)
 
@@ -548,9 +548,6 @@ def _build_state_graph():
     g.add_node("node_17_inject_english_tts", node_17_inject_english_tts)
     g.add_node("node_17a_synthesize_english_tts", node_17a_synthesize_english_tts)
     g.add_node("join_before_delivery", join_before_delivery)
-    # 2026-11-07 阶段 6:可选最终 MP4 导出(交付 QA 与导出分离;开关关闭时
-    # 节点显式记 skipped,不静默)。
-    g.add_node("export_final_video", export_final_video)
     # 2026-11-09 阶段 6(效果缺失修复):required-feature gate 阻断路由两节点
     g.add_node("delivery_qa_repair", delivery_qa_repair)
     g.add_node("delivery_qa_failed", delivery_qa_failed)
@@ -707,23 +704,20 @@ def _build_state_graph():
     # 交付前 QA 闸门:单前驱,不再承担 fan-in
     g.add_edge("node_13_adjust_volume", "join_before_delivery")
 
-    # join → 条件路由(阶段 6:required-feature gate)→ 可选导出 / 定向修复 / 失败终止
-    # gate 未失败 → export;失败未修复 → repair(回边 join 复检);复检仍失败 →
-    # delivery_qa_failed(raise → run.failed)。导出与发布/关卡/QA 分离(计划 §8 阶段 6);
-    # FINAL_EXPORT_ENABLED=False 时节点显式记 final_export_status="skipped" 并上报
-    # export.skipped,不渲染。
+    # join → 条件路由(阶段 6:required-feature gate)→ END / 定向修复 / 失败终止
+    # gate 未失败 → END;失败未修复 → repair(回边 join 复检);复检仍失败 →
+    # delivery_qa_failed(raise → run.failed)。
     g.add_conditional_edges(
         "join_before_delivery",
         route_after_join_qa,
         {
-            "export_final_video": "export_final_video",
+            END: END,
             "delivery_qa_repair": "delivery_qa_repair",
             "delivery_qa_failed": "delivery_qa_failed",
         },
     )
     g.add_edge("delivery_qa_repair", "join_before_delivery")
     g.add_edge("delivery_qa_failed", END)
-    g.add_edge("export_final_video", END)
 
     # ---- auto 链 17 节点图边(plan_v4 §2.2 / §5 阶段 0)----
     # 起点:START 已直连 storyline_load_media(2026-11-04 阶段3)。
@@ -874,8 +868,7 @@ def _build_state_graph():
     g.add_edge(_plan_for_qa, "storyline_qa_gate")
 
     # qa_gate 条件边:retry→ group_clips;通过 / 失败→ join(边治理阶段5:
-    # render_video 预览旁支已整体删除 —— 子图交付物是 Canonical Timeline,
-    # 最终 MP4 仍由外层 node_18 export_final_video 负责,附件 §5.9)
+    # render_video 预览旁支已整体删除 —— 子图交付物是 Canonical Timeline)
     g.add_conditional_edges(
         "storyline_qa_gate",
         _qa_gate_mod.route_after_storyline_qa,

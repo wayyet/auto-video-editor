@@ -98,6 +98,7 @@ def test_node_names_endpoint_returns_registry_names():
     assert names["storyline_load_media"] == "载入媒体"
     assert names["node_06_human_reorder"] == "QC降级复核①"
     assert names["storyline_recommend_transition"] == "推荐转场"
+    assert "export_final_video" not in names
 
 
 def test_node_display_names_matches_graph_schema_source():

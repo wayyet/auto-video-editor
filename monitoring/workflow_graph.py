@@ -90,7 +90,8 @@ WORKFLOW_ID = "auto_video_editor_main"
 #: 后移到 node_11→node_12 之间(钩子原生写入落在 SDK 编译后,拓扑变更)→ bump 14。
 #: 2026-11 节点调序第一期:新增 node_17a_synthesize_english_tts /
 #: prewarm_subtitle_scout,10b→17 与 filter_clips→group_clips 改为列表屏障 → bump 15。
-SCHEMA_VERSION = 15
+#: 2026-11-29 移除 export_final_video,QA 通过条件路由改接 END(拓扑变更)→ bump 16。
+SCHEMA_VERSION = 16
 
 #: 关卡编号全集(阶段3 删除关卡⓪后剩 ①②③;2026-11-15 关卡③删除 → ①②;
 #: 2026-11-20 起关卡① 仅 QC 降级时挂起复核,编号与恢复契约不变)
@@ -258,11 +259,6 @@ _NODE_META: dict[str, dict[str, Any]] = {
         "group": "fx_delivery",
         "description": "交付前 QA;单前驱,不再承担 fan-in;2026-11-07 起做双语深度 QA(draft_integrity)",
     },
-    "export_final_video": {
-        "name": "最终 MP4 导出",
-        "group": "fx_delivery",
-        "description": "可选:FFmpeg 渲染中文主草稿为 MP4(阶段 6;默认关闭记 skipped)",
-    },
     "delivery_qa_repair": {
         "name": "交付 QA 定向修复",
         "group": "fx_delivery",
@@ -415,7 +411,7 @@ _EDGE_LABELS: dict[tuple[str, str], str] = {
     ("storyline_plan_timeline_ai_transition", "storyline_qa_gate"): "最终时间线单源(AI 开)",
     ("storyline_qa_gate", "storyline_group_clips"): "QA 未过,重试",
     ("storyline_qa_gate", "storyline_join"): "QA 通过/失败/空 plan(边治理阶段5 直连)",
-    ("join_before_delivery", "export_final_video"): "QA gate 通过",
+    ("join_before_delivery", "END"): "QA gate 通过",
     ("join_before_delivery", "delivery_qa_repair"): "required 缺失,定向修复",
     ("join_before_delivery", "delivery_qa_failed"): "复检仍失败,终止",
     ("delivery_qa_repair", "join_before_delivery"): "修复后回 QA 复检",

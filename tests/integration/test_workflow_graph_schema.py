@@ -50,7 +50,7 @@ ASSEMBLY_NODES = {
 #: 阶段3 删除的 human 模式 5 节点 + 运维节点 + B1 移除的 storyline ASR 旁支 2 节点
 #: 与 assembly ASR 复合节点(改名 assembly_visual_observe)+ 2026-11-10 移除的
 #: 检索素材节点 storyline_search_media + 2026-11-15 第六期移除的关卡③节点
-#: (不得再出现在编译图与 schema 中)
+#: + 2026-11-29 移除的最终 MP4 导出节点(不得再出现在编译图与 schema 中)
 REMOVED_NODES = {
     "clean_cache",
     "launch_openstoryline",
@@ -63,6 +63,7 @@ REMOVED_NODES = {
     "assembly_asr_and_visual_observe",
     "storyline_search_media",
     "node_checkpoint3_layout_review",
+    "export_final_video",
 }
 
 #: interrupt 关卡节点 → 关卡编号(2026-11-15 关卡③删除后仅 ①②)
@@ -139,6 +140,30 @@ def test_schema_matches_builder_truth(monkeypatch, qc):
     assert len(edge_ids) == len(set(edge_ids))
 
 
+@pytest.mark.parametrize("qc", [True, False])
+def test_export_node_removed_and_join_terminates(monkeypatch, qc):
+    compiled, schema = _make(monkeypatch, qc=qc)
+    assert "export_final_video" not in compiled.builder.nodes
+
+    node_ids = {n["id"] for n in schema["nodes"]}
+    assert "export_final_video" not in node_ids
+
+    triples = _edge_triples(schema)
+    assert not any("export_final_video" in edge for edge in triples)
+    assert ("join_before_delivery", "END", "conditional") in triples
+    assert ("join_before_delivery", "END", "normal") not in triples
+    assert ("join_before_delivery", "delivery_qa_repair", "conditional") in triples
+    assert ("join_before_delivery", "delivery_qa_failed", "conditional") in triples
+    assert ("delivery_qa_repair", "join_before_delivery", "normal") in triples
+    assert ("delivery_qa_failed", "END", "normal") in triples
+
+    edge = next(
+        e for e in schema["edges"]
+        if (e["from"], e["to"], e["kind"]) == ("join_before_delivery", "END", "conditional")
+    )
+    assert edge["label"] == "QA gate 通过"
+
+
 def test_schema_matches_drawn_graph_with_documented_artifacts(monkeypatch):
     """护栏:get_graph() 的画图偏差恰好等于"termini 合成 END 边"。
 
@@ -165,8 +190,8 @@ def test_schema_matches_drawn_graph_with_documented_artifacts(monkeypatch):
     assert len(expected_synthetic) == 0
 
     # schema − drawn = 有出边节点的普通直连 END(画图漏掉的**真**边)
-    # 当前拓扑中 →END 真边所在节点(join_before_delivery / escalate_guardrail_failure)
-    # 出边只有 →END,画图合成边与真边重合,故差集为空
+    # 当前拓扑中 →END 真边所在节点(escalate_guardrail_failure)出边只有 →END,
+    # 画图合成边与真边重合;join_before_delivery 的 →END 是条件边,差集为空
     assert schema_triples - drawn == set()
 
     # QC 关闭构建同规则
@@ -357,8 +382,9 @@ def test_checkpoint3_node_removed_and_10b_17_direct(monkeypatch):
     # 零变更,按 bump4 先例仅元数据文案也 bump(布局缓存失效)→ 11;
     # 2026-11-20 第九期:新增 storyline_search_web_topic_en 节点(拓扑变更)→ 12;
     # 2026-11-21 边核验 R2 第二步:join 条件路由删除 END 出口(拓扑变更)→ 13;
-    # 2026-11 节点调序第一期:新增 17a/scout 预热并调整两道屏障 → 15。
-    assert SCHEMA_VERSION == 15
+    # 2026-11 节点调序第一期:新增 17a/scout 预热并调整两道屏障 → 15;
+    # 2026-11-29 移除最终 MP4 导出节点,QA 通过条件路由改接 END → 16。
+    assert SCHEMA_VERSION == 16
     assert CHECKPOINT_MARKS == ("①", "②")
 
 

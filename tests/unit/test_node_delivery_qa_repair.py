@@ -1,7 +1,7 @@
 """delivery_qa_repair / delivery_qa_failed / route_after_join_qa 单测(阶段 6)。
 
 覆盖计划 §8 阶段 6 任务 4 的阻断路由语义:
-- gate 通过 → export;
+- gate 通过 → END;
 - gate 失败未修复 → repair(只重跑可修复类别,写 retry 计数);
 - gate 失败已修复过 → delivery_qa_failed raise(终止为 run.failed,不静默 END)。
 """
@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import pytest
+from langgraph.graph import END
 
 from graph import route_after_join_qa
 from nodes.node_delivery_qa_repair import (
@@ -43,8 +44,8 @@ def test_max_repairs_is_one() -> None:
     assert DELIVERY_QA_MAX_REPAIRS == 1
 
 
-def test_route_gate_ok_exports() -> None:
-    assert route_after_join_qa(_state(gate_failed=False)) == "export_final_video"
+def test_route_gate_ok_terminates() -> None:
+    assert route_after_join_qa(_state(gate_failed=False)) == END
 
 
 def test_route_gate_failed_routes_to_repair() -> None:
@@ -279,6 +280,7 @@ def test_repair_nodes_registered_in_graph() -> None:
     node_names = set(compiled.get_graph().nodes.keys())
     assert "delivery_qa_repair" in node_names
     assert "delivery_qa_failed" in node_names
+    assert "export_final_video" not in node_names
     edges = {(e.source, e.target) for e in compiled.get_graph().edges}
     assert ("join_before_delivery", "delivery_qa_repair") in edges
     assert ("delivery_qa_repair", "join_before_delivery") in edges
