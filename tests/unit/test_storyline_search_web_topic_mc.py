@@ -7,6 +7,8 @@
 """
 from __future__ import annotations
 
+from typing import Any, Optional
+
 import pytest
 
 import storyline_capabilities.search_web_topic as cap_mod
@@ -978,3 +980,148 @@ def test_gate_notify_callback_receives_progress_events(monkeypatch) -> None:
     # 能力层全量透传协议事件(含未知事件名);按 event 名过滤发生在节点层
     # _notify_login_gate,由 test_node_login_gate_* 与其标签用例覆盖
     assert [e["event"] for e in seen] == ["login_waiting", "login_finished", "boom"]
+
+
+# ---------------------------------------------------------------------------
+# 单浏览器共享会话
+# ---------------------------------------------------------------------------
+class _FakeSingleSession:
+    def __init__(
+        self,
+        *,
+        login_states: dict[str, str] | None = None,
+        search_results: dict[str, tuple[list[dict], Optional[str], str]] | None = None,
+    ) -> None:
+        self.login_states = login_states or {}
+        self.search_results = search_results or {}
+        self.verify_calls: list[str] = []
+        self.search_calls: list[str] = []
+        self.closed = False
+        self.context_id = object()
+
+    def verify_login(self, *, platform: str, **kwargs: Any):
+        self.verify_calls.append(platform)
+        state = self.login_states.get(platform, "LOGGED_IN")
+        return state, None if state == "LOGGED_IN" else "AUTH_REQUIRED", state, {
+            "login_attempted": state != "LOGGED_IN",
+            "elapsed_ms": 1,
+        }
+
+    def search_notes(self, *, platform: str, **kwargs: Any):
+        self.search_calls.append(platform)
+        records, error, message = self.search_results.get(
+            platform, ([_mc_note(1)], None, "")
+        )
+        return records, error, message, {}
+
+    def close(self) -> None:
+        self.closed = True
+
+    def summary(self) -> dict:
+        return {
+            "mode": "single",
+            "launch_count": 1,
+            "browser_ws_id": "stable",
+            "closed": self.closed,
+        }
+
+
+def _single_options(chain=("xhs", "dy"), **over: Any) -> dict:
+    options = _gate_options(chain=chain)
+    options["browser_session_mode"] = "single"
+    options.update(over)
+    return options
+
+
+def _install_single_session(monkeypatch, session: _FakeSingleSession) -> list[dict]:
+    calls: list[dict] = []
+
+    def fake_open(**kwargs: Any) -> _FakeSingleSession:
+        calls.append(kwargs)
+        return session
+
+    monkeypatch.setattr(cap_mod._mc_client, "open_web_topic_session", fake_open)
+    monkeypatch.setattr(
+        cap_mod._mc_client,
+        "verify_login",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("legacy verify called")),
+    )
+    monkeypatch.setattr(
+        cap_mod._mc_client,
+        "search_notes",
+        lambda **kwargs: (_ for _ in ()).throw(AssertionError("legacy search called")),
+    )
+    return calls
+
+
+def test_single_session_reused_for_gate_and_primary_search(monkeypatch) -> None:
+    session = _FakeSingleSession()
+    opens = _install_single_session(monkeypatch, session)
+
+    res = _mc_call(provider_options=_single_options())
+
+    assert res["status"] == "ok"
+    assert len(opens) == 1
+    assert opens[0]["platform_chain"] == ("xhs", "dy")
+    assert session.verify_calls == ["xhs", "dy"]
+    assert session.search_calls == ["xhs"]
+    assert session.closed is True
+    browser = res["diagnostics"]["browser_session"]
+    assert browser["launch_count"] == 1 and browser["closed"] is True
+    assert browser["browser_ws_id"] == "stable"
+
+
+def test_single_session_platform_fallback_keeps_same_browser(monkeypatch) -> None:
+    session = _FakeSingleSession(
+        search_results={
+            "xhs": ([], "NETWORK_ERROR", "xhs down"),
+            "dy": ([_mc_aweme(2)], None, ""),
+        }
+    )
+    opens = _install_single_session(monkeypatch, session)
+
+    res = _mc_call(provider_options=_single_options())
+
+    assert res["status"] == "ok"
+    assert len(opens) == 1
+    assert session.verify_calls == ["xhs", "dy"]
+    assert session.search_calls == ["xhs", "dy"]
+    assert res["platform_fallback"]["to_platform"] == "dy"
+    assert res["diagnostics"]["browser_session"]["closed"] is True
+
+
+def test_single_session_gate_failure_closes_without_search_or_bing(monkeypatch) -> None:
+    session = _FakeSingleSession(login_states={"dy": "NOT_LOGGED_IN"})
+    _install_single_session(monkeypatch, session)
+    bing_calls = _patch_bing_recorder(monkeypatch)
+
+    res = _mc_call(provider_options=_single_options())
+
+    assert res["error_code"] == "LOGIN_GATE_FAILED"
+    assert session.search_calls == [] and bing_calls == []
+    assert session.closed is True
+    assert res["diagnostics"]["login_preflight"]["browser_session"]["closed"] is True
+
+
+def test_single_session_all_fail_closes_before_single_bing_call(monkeypatch) -> None:
+    session = _FakeSingleSession(
+        search_results={
+            "xhs": ([], "NETWORK_ERROR", "xhs down"),
+            "dy": ([], "NETWORK_ERROR", "dy down"),
+        }
+    )
+    _install_single_session(monkeypatch, session)
+    bing_calls: list[str] = []
+
+    def fake_bing(**kwargs: Any):
+        assert session.closed is True
+        bing_calls.append("bing")
+        return [], "NO_RESULTS", {}
+
+    monkeypatch.setattr(cap_mod, "_bing_html_search", fake_bing)
+    res = _mc_call(provider_options=_single_options())
+
+    assert res["status"] == "no_results"
+    assert bing_calls == ["bing"]
+    assert session.search_calls == ["xhs", "dy"]
+    assert res["diagnostics"]["browser_session"]["closed"] is True

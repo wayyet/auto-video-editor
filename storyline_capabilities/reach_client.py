@@ -35,8 +35,9 @@ httpx 直连),协议行为已对活容器实测验证(server 1.30.0,响应恒为
 from __future__ import annotations
 
 import json
+import re
 from typing import Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 import httpx
 
@@ -50,6 +51,18 @@ _MIN_TIMEOUT_SECONDS = 10
 #: diagnostics 字段限长(审查 P2-05:source_summary 可能过长且含外部文本)。
 _DIAG_STRING_MAX = 300
 _DIAG_SOURCES_MAX = 50
+_SENSITIVE_QUERY_KEYS = frozenset(
+    {
+        "apikey", "token", "accesstoken", "refreshtoken", "auth",
+        "authorization", "password", "passwd", "pwd", "secret",
+        "cookie", "session", "sig", "signature", "credential",
+    }
+)
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+", re.IGNORECASE)
+_SECRET_ASSIGNMENT_RE = re.compile(
+    r"(?i)(api[_-]?key|access[_-]?token|token|auth|authorization|password|"
+    r"passwd|pwd|secret|cookie|session|sig|signature|credential)=([^&\s]+)"
+)
 
 _MCP_PROTOCOL_VERSION = "2025-06-18"
 _HTTP_ACCEPT = "application/json, text/event-stream"
@@ -179,12 +192,92 @@ def _normalize_sources_used(raw: Any) -> list[dict]:
     return out
 
 
-def _endpoint_netloc(endpoint: str) -> str:
-    """diagnostics 只留 endpoint 的 netloc(不落路径/查询串,防 future 凭据入参)。"""
+def _safe_hostport(endpoint: object) -> str:
+    """返回不含 userinfo 的 hostname[:port];无法安全解析时返回空串。"""
     try:
-        return urlparse(str(endpoint or "")).netloc[:120]
+        parsed = urlsplit(str(endpoint or ""))
+        host = parsed.hostname
+        port = parsed.port
     except ValueError:
         return ""
+    if not host:
+        return ""
+    host_out = f"[{host}]" if ":" in host else host
+    return f"{host_out}:{port}" if port is not None else host_out
+
+
+def _endpoint_netloc(endpoint: str) -> str:
+    """diagnostics 只留安全 hostname/port,不落 userinfo、路径或查询串。"""
+    return _safe_hostport(endpoint)[:120]
+
+
+def _redact_query(query: str) -> str:
+    pairs = parse_qsl(query, keep_blank_values=True)
+    safe: list[tuple[str, str]] = []
+    for key, value in pairs:
+        normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+        sensitive = normalized in _SENSITIVE_QUERY_KEYS or any(
+            term in normalized
+            for term in ("token", "secret", "password", "credential", "authorization", "cookie", "signature")
+        )
+        safe.append((key, "<redacted>" if sensitive else value))
+    return urlencode(safe).replace("%3Credacted%3E", "<redacted>")
+
+
+def _sanitize_endpoint(endpoint: object) -> str:
+    """完整 endpoint 的安全诊断形式:去 userinfo/fragment,敏感 query 值脱敏。"""
+    try:
+        parsed = urlsplit(str(endpoint or ""))
+    except ValueError:
+        return "<invalid-url>"
+    hostport = _safe_hostport(parsed.geturl())
+    if not hostport:
+        return "<invalid-url>"
+    return urlunsplit(
+        (parsed.scheme.lower(), hostport, parsed.path or "", _redact_query(parsed.query), "")
+    )[:_DIAG_STRING_MAX]
+
+
+def _sanitize_transport_text(text: object) -> str:
+    value = str(text or "")
+    value = _URL_RE.sub(lambda match: _sanitize_endpoint(match.group(0)), value)
+    value = _SECRET_ASSIGNMENT_RE.sub(r"\1=<redacted>", value)
+    value = "".join(" " if ord(ch) < 32 else ch for ch in value)
+    return value.strip()[:_DIAG_STRING_MAX]
+
+
+def _validate_reach_endpoint(endpoint: object) -> str:
+    """客户端侧完整 URL 校验;错误只报告组件,不回显原始 endpoint。"""
+    value = str(endpoint or "")
+    if not value:
+        raise ValueError("REACH endpoint component=empty")
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError("REACH endpoint component=whitespace")
+    for index, ch in enumerate(value):
+        if ch == "%" and (
+            index + 2 >= len(value)
+            or any(c not in "0123456789abcdefABCDEF" for c in value[index + 1:index + 3])
+        ):
+            raise ValueError("REACH endpoint component=encoding")
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        raise ValueError("REACH endpoint component=url") from None
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError("REACH endpoint component=scheme")
+    try:
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        component = "port" if "port" in str(exc).lower() else "hostname"
+        raise ValueError(f"REACH endpoint component={component}") from None
+    if not hostname:
+        raise ValueError("REACH endpoint component=hostname")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError("REACH endpoint component=port")
+    if parsed.fragment:
+        raise ValueError("REACH endpoint component=fragment")
+    return value
 
 
 def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
@@ -192,6 +285,7 @@ def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
 
     - :class:`ReachRpcError`:MCP JSON-RPC 层错误 → TOOL_ERROR;
     - ``TimeoutError``/超时 → NETWORK_ERROR(超时语义);
+    - ``httpx.InvalidURL`` 保留脱敏后的具体组件错误,便于定位历史故障;
     - 其余(连接拒绝/DNS/HTTP 错误)→ NETWORK_ERROR。
     """
     if isinstance(exc, ReachRpcError):
@@ -200,6 +294,9 @@ def _classify_transport_error(exc: BaseException) -> tuple[str, str]:
     text = str(exc).lower()
     if name == "TimeoutError" or "timeout" in text or "timed out" in text:
         return "NETWORK_ERROR", "reach-mcp request timed out"
+    if isinstance(exc, httpx.InvalidURL):
+        detail = _sanitize_transport_text(str(exc)) or "invalid URL"
+        return "NETWORK_ERROR", f"reach-mcp transport error (InvalidURL): {detail}"[:400]
     return "NETWORK_ERROR", f"reach-mcp transport error ({name})"
 
 
@@ -333,9 +430,7 @@ def search_via_reach(
         ValueError: ``endpoint`` 非 http/https(编程/配置错误,由节点层
             TOOL_EXECUTION_FAILED 留痕,与 MC 分支同款纪律)。
     """
-    scheme = urlparse(str(endpoint or "")).scheme.lower()
-    if scheme not in ("http", "https"):
-        raise ValueError(f"REACH endpoint 必须是 http/https URL: {endpoint!r}")
+    endpoint = _validate_reach_endpoint(endpoint)
 
     ordered_sources = _normalize_sources(sources)
     if not ordered_sources:
@@ -365,6 +460,13 @@ def search_via_reach(
         )
     except Exception as exc:  # noqa: BLE001 - 统一映射,不向节点层穿透
         error_code, message = _classify_transport_error(exc)
+        transport_error = {
+            "type": type(exc).__name__,
+            "message": _sanitize_transport_text(str(exc)),
+        }
+        if isinstance(exc, httpx.InvalidURL):
+            transport_error["endpoint"] = _sanitize_endpoint(endpoint)
+        diagnostics["transport_error"] = transport_error
         return None, error_code, message, diagnostics
 
     # isError=True 是工具执行失败(服务端已知错误),先于解包判定(P1-01)

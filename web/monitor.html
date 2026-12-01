@@ -90,6 +90,7 @@
     .st{ display:inline-block; padding:1px 7px; border-radius:999px; border:1px solid var(--border); font-size:10px; }
     .st.running{ color:var(--chip-run-text); border-color:var(--st-run); }
     .st.done{ color:var(--chip-done-text); border-color:var(--st-done); }
+    .st.business-warning{ color:var(--chip-wait-text); border-color:var(--st-wait); }
     .st.waiting{ color:var(--chip-wait-text); border-color:var(--st-wait); }
     .st.retrying{ color:var(--chip-wait-text); border-color:var(--st-retry); }
     .st.failed{ color:var(--chip-fail-text); border-color:var(--st-fail); }
@@ -168,7 +169,7 @@
   <script type="module">
     import {
       API_PATHS, applyEvent, computeNodeOrder, createMonitorState, computeCounts,
-      eventFromSse,
+      eventFromSse, nodeStatusPresentation,
     } from "/static/workflow_monitor.mjs";
     import {
       CONSOLE_API_PATHS, friendlyError, HISTORY_STATE_LABEL,
@@ -189,11 +190,6 @@
       budget_exhausted: "预算已耗尽", stalled: "Agent 无进展", crashed: "Worker 已崩溃",
       orphaned: "控制器已退出(Worker 存活)", unknown: "未知",
     };
-    const NODE_ST_LABEL = {
-      running: "执行中", done: "已完成", waiting: "等待人工",
-      retrying: "重试中", failed: "失败",
-    };
-
     const $ = (id) => document.getElementById(id);
     const chip = $("chip"), counts = $("counts"), meta = $("meta");
     const ndBody = $("ndBody"), ndTable = $("ndTable"), nodeEmpty = $("nodeEmpty");
@@ -279,11 +275,14 @@
       });
       for (const id of ids) {
         const n = monitor.nodes[id];
-        const label = NODE_ST_LABEL[n.status] || n.status || "—";
+        const present = nodeStatusPresentation(n.status, n.businessOutcome);
+        const label = present.label || "—";
         const name = NODE_NAMES[id] || id;
         const seq = NODE_ORDER.get(id);
+        const detail = n.businessDetail || {};
+        const title = [detail.error_code, detail.message].filter(Boolean).join(" · ");
         ndBody.insertAdjacentHTML("beforeend",
-          `<tr><td>${seq != null ? seq : "—"}</td><td>${escapeHtml(name)}</td><td><span class="st ${n.status || ""}">${label}</span></td><td>${n.attempt || 1}</td></tr>`);
+          `<tr><td>${seq != null ? seq : "—"}</td><td>${escapeHtml(name)}</td><td><span class="st ${n.status || ""}${present.warning ? " business-warning" : ""}" title="${escapeHtml(title)}">${escapeHtml(label)}</span></td><td>${n.attempt || 1}</td></tr>`);
       }
     }
     function handleEvent(esEvent) {

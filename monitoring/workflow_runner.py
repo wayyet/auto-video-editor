@@ -127,6 +127,33 @@ def summarize_state_delta(result: Any) -> dict[str, Any]:
     return summary
 
 
+_BUSINESS_RESULT_OUTCOMES = frozenset(
+    {"ok", "business_failed", "degraded", "no_results", "skipped"}
+)
+
+
+def _normalize_business_result(detail: Any) -> dict[str, Any] | None:
+    """custom ``business_result`` 的白名单归一;未知 outcome 直接丢弃。"""
+    if not isinstance(detail, dict):
+        return None
+    outcome = str(detail.get("outcome") or "").strip().lower()
+    if outcome not in _BUSINESS_RESULT_OUTCOMES:
+        return None
+    out: dict[str, Any] = {"outcome": outcome}
+    for key, limit in (("error_code", 64), ("provider", 64)):
+        value = str(detail.get(key) or "").strip()
+        if value:
+            out[key] = value[:limit]
+    message = str(detail.get("message") or "").strip()
+    if message:
+        out["message"] = "".join(
+            " " if ord(ch) < 32 else ch for ch in message
+        )[:300]
+    if detail.get("cache_hit") is True:
+        out["cache_hit"] = True
+    return out
+
+
 def _normalize_task_error(err: Any) -> dict[str, str]:
     """task end 的 ``error`` 字段(契约样例形如 ``{"ValueError": "msg"}``)
     归一为 ``{"type", "message"}``,再由 make_event 统一脱敏。"""
@@ -190,6 +217,9 @@ class WorkflowStreamAdapter:
         # node 名 -> 已用 attempt(重试递增;§11.1 同一节点可执行多次)
         self._node_attempts: dict[str, int] = dict(previous_attempts or {})
         self._recent_finished: deque[str] = deque(maxlen=self.RECENT_FINISHED_MAX)
+        #: 节点自定义业务结果,按 attempt 绑定到随后的 node.succeeded。
+        #: 不从 append-only status_log/error_log 推断,避免旧 attempt 串味。
+        self._business_results: dict[str, dict[str, Any]] = {}
         #: 已发过 node.failed(流内 task end error);供 run 级去重参考
         self.node_failed_emitted = False
 
@@ -206,6 +236,7 @@ class WorkflowStreamAdapter:
         task_id = data.get("id")
         if not name or not task_id:
             return
+        self._business_results.pop(name, None)
         triggers = [str(t) for t in (data.get("triggers") or []) if t]
         prev = self._tasks.get(task_id)
         is_resumed = name in self._resumed_nodes or (
@@ -275,6 +306,8 @@ class WorkflowStreamAdapter:
 
         err = data.get("error")
         interrupts = list(data.get("interrupts") or [])
+        if err or interrupts:
+            self._business_results.pop(name, None)
         if err:
             # §4.6 契约 2:task end error 与外层 raise 双现 → node.failed 只发一次
             payload: dict[str, Any] = {"error": _normalize_task_error(err)}
@@ -311,7 +344,11 @@ class WorkflowStreamAdapter:
                 },
             )
         else:
-            payload = {"summary": summarize_state_delta(data.get("result"))}
+            summary = summarize_state_delta(data.get("result"))
+            business = self._business_results.pop(name, None)
+            if business and int(business.get("attempt") or 0) == attempt:
+                summary["business_result"] = business["detail"]
+            payload = {"summary": summary}
             if duration_ms is not None:
                 payload["duration_ms"] = duration_ms
             self._emit(
@@ -329,8 +366,8 @@ class WorkflowStreamAdapter:
 
         约定载荷(节点侧)::
 
-            {"monitor_event": "waiting_input"|"progress", "node_id": str,
-             "waiting_kind": str, "detail": {...}}
+            {"monitor_event": "waiting_input"|"progress"|"business_result",
+             "node_id": str, "waiting_kind": str, "detail": {...}}
 
         ``node_id`` 缺失时:恰好一个活跃 task → 归属它;否则丢弃(记 debug)——
         宁可丢观测信号,也不把等待标到错误节点上。
@@ -363,11 +400,24 @@ class WorkflowStreamAdapter:
                 },
             )
         else:
+            progress_detail = detail
+            if kind == "business_result":
+                normalized = _normalize_business_result(detail)
+                if normalized is not None:
+                    self._business_results[node_id] = {
+                        "attempt": attempt,
+                        "detail": normalized,
+                    }
+                    progress_detail = normalized
+                else:
+                    progress_detail = {}
             self._emit(
                 EVENT_NODE_PROGRESS,
                 node_id=node_id,
                 attempt=attempt,
-                payload={"summary": {"monitor_event": kind or "custom", **detail}},
+                payload={
+                    "summary": {"monitor_event": kind or "custom", **progress_detail}
+                },
             )
 
     # -- branch.selected(§7.3 规则 8,全部 inferred=true) -------------------

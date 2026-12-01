@@ -18,6 +18,7 @@ from __future__ import annotations
 import fnmatch
 import ntpath
 import os
+import urllib.parse
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -296,14 +297,44 @@ STORYLINE_ENABLE_WEB_TOPIC_EN: bool = (
     in ("1", "true", "yes")
 )
 
-STORYLINE_WEB_TOPIC_REACH_ENDPOINT: str = os.environ.get(
-    "STORYLINE_WEB_TOPIC_REACH_ENDPOINT", "http://127.0.0.1:8765/mcp"
-).strip()
-if not STORYLINE_WEB_TOPIC_REACH_ENDPOINT.lower().startswith(("http://", "https://")):
-    raise ValueError(
-        "STORYLINE_WEB_TOPIC_REACH_ENDPOINT 必须是 http/https URL:"
-        f"{STORYLINE_WEB_TOPIC_REACH_ENDPOINT!r}"
-    )
+def _validate_reach_endpoint(raw: object) -> str:
+    """启动期校验完整 ReachMCP URL;错误只报告组件,不回显可能含凭据的 URL。"""
+    value = str(raw or "")
+    name = "STORYLINE_WEB_TOPIC_REACH_ENDPOINT"
+    if not value:
+        raise ValueError(f"{name} component=empty")
+    if any(ch.isspace() or ord(ch) < 32 for ch in value):
+        raise ValueError(f"{name} component=whitespace")
+    for index, ch in enumerate(value):
+        if ch == "%" and (
+            index + 2 >= len(value)
+            or any(c not in "0123456789abcdefABCDEF" for c in value[index + 1:index + 3])
+        ):
+            raise ValueError(f"{name} component=encoding")
+    try:
+        parsed = urllib.parse.urlsplit(value)
+    except ValueError:
+        raise ValueError(f"{name} component=url") from None
+    if parsed.scheme.lower() not in ("http", "https"):
+        raise ValueError(f"{name} component=scheme")
+    try:
+        hostname = parsed.hostname
+        port = parsed.port
+    except ValueError as exc:
+        component = "port" if "port" in str(exc).lower() else "hostname"
+        raise ValueError(f"{name} component={component}") from None
+    if not hostname:
+        raise ValueError(f"{name} component=hostname")
+    if port is not None and not 1 <= port <= 65535:
+        raise ValueError(f"{name} component=port")
+    if parsed.fragment:
+        raise ValueError(f"{name} component=fragment")
+    return value
+
+
+STORYLINE_WEB_TOPIC_REACH_ENDPOINT: str = _validate_reach_endpoint(
+    os.environ.get("STORYLINE_WEB_TOPIC_REACH_ENDPOINT", "http://127.0.0.1:8765/mcp")
+)
 
 _raw_reach_sources = [
     s.strip().lower()

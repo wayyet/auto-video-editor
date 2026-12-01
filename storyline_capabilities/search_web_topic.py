@@ -332,15 +332,15 @@ def _looks_blocked(text: str, markers: tuple[str, ...]) -> bool:
 
 def _write_debug_dump(
     debug_dir: Optional[Path], diagnostics: dict[str, Any], body: str
-) -> None:
-    """受限诊断落盘(审查修订版 §5.5)。
+) -> bool:
+    """受限诊断落盘(审查修订版 §5.5),返回本轮是否成功写入。
 
     仅当调用方显式传 ``debug_dir`` 才写;``.txt`` 纯文本(不给 Web 服务当
     HTML 展示)、≤64KiB、临时文件+原子替换;任何落盘失败静默吞掉——诊断文件
     绝不能改变检索/工作流状态,也不能覆盖原始错误。
     """
     if debug_dir is None:
-        return
+        return False
     try:
         debug_dir = Path(debug_dir)
         debug_dir.mkdir(parents=True, exist_ok=True)
@@ -358,8 +358,9 @@ def _write_debug_dump(
         tmp = debug_dir / "search_web_topic_debug.txt.tmp"
         tmp.write_text(payload, encoding="utf-8", errors="replace")
         tmp.replace(debug_dir / "search_web_topic_debug.txt")
+        return True
     except Exception:  # noqa: BLE001
-        pass
+        return False
 
 
 def _normalize_google_result_url(raw: object) -> Optional[str]:
@@ -895,7 +896,18 @@ def _bing_html_search(
         "parser_version": _PARSER_VERSIONS["bing_html"],
         "response_content_type": None,
         "response_bytes": None,
+        "parser_anchor_count": None,
+        "normalized_result_count": None,
+        "relevance_token_count": None,
+        "relevance_required": None,
+        "debug_dump_written": False,
     }
+
+    def _dump(body: str) -> None:
+        diagnostics["debug_dump_written"] = _write_debug_dump(
+            debug_dir, diagnostics, body
+        )
+
     if not _HAS_REQUESTS:
         return [], "NETWORK_ERROR", diagnostics
     proxies: Optional[dict[str, str]] = None
@@ -946,7 +958,7 @@ def _bing_html_search(
                 if _looks_blocked(resp_text, _BING_BLOCKED_MARKERS)
                 else "HTTP_ERROR"
             )
-            _write_debug_dump(debug_dir, diagnostics, resp_text)
+            _dump(resp_text)
             return [], code, diagnostics
         if _requests_exceptions is not None and isinstance(
             e,
@@ -956,14 +968,14 @@ def _bing_html_search(
                 _requests_exceptions.MissingSchema,
             ),
         ):
-            _write_debug_dump(debug_dir, diagnostics, "")
+            _dump("")
             return [], "PROXY_ERROR", diagnostics
-        _write_debug_dump(debug_dir, diagnostics, "")
+        _dump("")
         return [], "NETWORK_ERROR", diagnostics
 
     # 挑战页识别优先于一切解析(§5.4-3):命中即停,不做任何规避。
     if _looks_blocked(html, _BING_BLOCKED_MARKERS):
-        _write_debug_dump(debug_dir, diagnostics, html)
+        _dump(html)
         return [], "PROVIDER_BLOCKED", diagnostics
 
     parser = _SerpResultParser(snippet_hints=_BING_SNIPPET_CLASS_HINTS)
@@ -972,6 +984,8 @@ def _bing_html_search(
         parser.close()
     except Exception:  # noqa: BLE001
         pass
+    diagnostics["parser_anchor_count"] = len(parser.anchors)
+    diagnostics["relevance_token_count"] = len(_relevance_tokens(query))
 
     # 配对:每个结果锚点取文档序其后第一条未消费摘要。
     results: list[dict[str, Any]] = []
@@ -1007,11 +1021,12 @@ def _bing_html_search(
             }
         )
 
+    diagnostics["normalized_result_count"] = len(results)
     if not results:
         low = html.lower()
         if any(marker.lower() in low for marker in _BING_NO_RESULTS_MARKERS):
             return [], "NO_RESULTS", diagnostics
-        _write_debug_dump(debug_dir, diagnostics, html)
+        _dump(html)
         return [], "PARSE_ERROR", diagnostics
     # 相关性守卫(2026-11-19 真机事故):解析成功但与检索词零相关的降级 SERP
     # (如数据中心出口被反爬降级、返回整页无关缓存结果)不算成功,落盘取证
@@ -1019,8 +1034,11 @@ def _bing_html_search(
     matched = _count_relevant_results(query, results)
     diagnostics["relevance_matched"] = matched
     diagnostics["relevance_total"] = len(results)
-    if matched < min(WEB_TOPIC_RELEVANCE_MIN_MATCHED, len(results)):
-        _write_debug_dump(debug_dir, diagnostics, html)
+    diagnostics["relevance_required"] = min(
+        WEB_TOPIC_RELEVANCE_MIN_MATCHED, len(results)
+    )
+    if matched < diagnostics["relevance_required"]:
+        _dump(html)
         return [], "IRRELEVANT_RESULTS", diagnostics
     return results, None, diagnostics
 
@@ -1469,46 +1487,83 @@ def search_web_topic(
             max_results=max_results,
         )
 
-        # ---- 登录预检闸门(2026-11-21 第10期审查修订版 §3/§4.3) ----
-        # 用户拍板:每次实际调用 MC 前,对 platform_chain 逐平台验证登录;
-        # 未登录就地弹二维码扫码复检;全部通过才进检索链。闸门失败 = 不跑链、
-        # 不回退 Bing(fail-closed),不得伪装成 NETWORK_ERROR/NO_RESULTS。
-        # 仅 cache miss 才走到这里(节点层缓存命中提前返回,不触 MC)。
         login_gate_enabled = bool(opts.get("login_gate_enabled"))
         login_gate_timeout = int(opts.get("login_gate_timeout_seconds") or 750)
         login_gate_total_raw = opts.get("login_gate_total_timeout_seconds")
         login_gate_total = int(login_gate_total_raw) if login_gate_total_raw else 0
         notify = opts.get("notify")
         login_preflight: Optional[dict[str, Any]] = None
-        if login_gate_enabled:
-            gate_started = time.monotonic()
-            gate_deadline = (
-                gate_started + login_gate_total if login_gate_total > 0 else None
+        browser_session_summary: Optional[dict[str, Any]] = None
+        mc_session: Optional[_mc_client.MCWebTopicSession] = None
+        if str(opts.get("browser_session_mode") or "") == "single":
+            mc_session = _mc_client.open_web_topic_session(
+                platform_chain=platform_chain,
+                project_root=str(opts.get("project_root")),
+                save_root=str(opts.get("save_root")),
+                cdp_port=int(opts.get("cdp_port") or 9222),
+                headless=bool(opts.get("headless") or False),
+                lock_dir=opts.get("lock_dir"),
+                notify=notify if callable(notify) else None,
+                lock_stale_seconds=max(
+                    7200,
+                    login_gate_total + int(mc_chain_timeout) + 600,
+                ),
             )
-            gate_results: list[dict[str, Any]] = []
-            gate_failed_platforms: list[str] = []
-            for gate_platform in platform_chain:
-                per_platform_timeout = login_gate_timeout
-                if gate_deadline is not None:
-                    remaining_budget = gate_deadline - time.monotonic()
-                    if remaining_budget <= 30:
-                        # 总预算不足以再完成一次有意义的探测:fail-closed
-                        gate_results.append(
-                            {
-                                "platform": str(gate_platform),
-                                "state": _mc_client.MC_LOGIN_STATE_CHECK_ERROR,
-                                "login_attempted": False,
-                                "elapsed_ms": 0,
-                                "message": "gate_total_budget_exhausted",
-                            }
+
+            def verify_login(**kwargs: Any) -> tuple[Any, Any, str, dict[str, Any]]:
+                return mc_session.verify_login(
+                    platform=kwargs["platform"],
+                    timeout_seconds=kwargs["timeout_seconds"],
+                    interactive=kwargs.get("interactive", True),
+                    on_event=kwargs.get("on_event"),
+                )
+
+            def search_notes(**kwargs: Any) -> tuple[Any, Any, str, dict[str, Any]]:
+                return mc_session.search_notes(
+                    query=kwargs["query"],
+                    max_results=kwargs["max_results"],
+                    platform=kwargs["platform"],
+                    timeout_seconds=kwargs["timeout_seconds"],
+                )
+
+        else:
+            verify_login = _mc_client.verify_login
+            search_notes = _mc_client.search_notes
+
+        try:
+            # ---- 登录预检闸门(2026-11-21 第10期审查修订版 §3/§4.3) ----
+            # 用户拍板:每次实际调用 MC 前,对 platform_chain 逐平台验证登录;
+            # 未登录就地弹二维码扫码复检;全部通过才进检索链。闸门失败 = 不跑链、
+            # 不回退 Bing(fail-closed),不得伪装成 NETWORK_ERROR/NO_RESULTS。
+            # 仅 cache miss 才走到这里(节点层缓存命中提前返回,不触 MC)。
+            if login_gate_enabled:
+                gate_started = time.monotonic()
+                gate_deadline = (
+                    gate_started + login_gate_total if login_gate_total > 0 else None
+                )
+                gate_results: list[dict[str, Any]] = []
+                gate_failed_platforms: list[str] = []
+                for gate_platform in platform_chain:
+                    per_platform_timeout = login_gate_timeout
+                    if gate_deadline is not None:
+                        remaining_budget = gate_deadline - time.monotonic()
+                        if remaining_budget <= 30:
+                            # 总预算不足以再完成一次有意义的探测:fail-closed
+                            gate_results.append(
+                                {
+                                    "platform": str(gate_platform),
+                                    "state": _mc_client.MC_LOGIN_STATE_CHECK_ERROR,
+                                    "login_attempted": False,
+                                    "elapsed_ms": 0,
+                                    "message": "gate_total_budget_exhausted",
+                                }
+                            )
+                            gate_failed_platforms.append(str(gate_platform))
+                            break
+                        per_platform_timeout = min(
+                            per_platform_timeout, int(remaining_budget)
                         )
-                        gate_failed_platforms.append(str(gate_platform))
-                        break
-                    per_platform_timeout = min(
-                        per_platform_timeout, int(remaining_budget)
-                    )
-                gate_state, _gate_err, gate_message, gate_diag = (
-                    _mc_client.verify_login(
+                    gate_state, _gate_err, gate_message, gate_diag = verify_login(
                         platform=str(gate_platform),
                         project_root=str(opts.get("project_root")),
                         timeout_seconds=per_platform_timeout,
@@ -1517,129 +1572,134 @@ def search_web_topic(
                         interactive=True,
                         on_event=(lambda ev: notify(ev)) if callable(notify) else None,
                     )
-                )
-                gate_results.append(
-                    {
-                        "platform": str(gate_platform),
-                        "state": gate_state,
-                        "login_attempted": bool(gate_diag.get("login_attempted")),
-                        "elapsed_ms": int(gate_diag.get("elapsed_ms") or 0),
-                        "message": str(gate_message or "")[:200],
-                    }
-                )
-                if gate_state != _mc_client.MC_LOGIN_STATE_LOGGED_IN:
-                    gate_failed_platforms.append(str(gate_platform))
-            login_preflight = {
-                "enabled": True,
-                "verdict": "pass" if not gate_failed_platforms else "failed",
-                "platform_chain": list(platform_chain),
-                "results": gate_results,
-                "failed_platforms": gate_failed_platforms,
-                "elapsed_ms": int((time.monotonic() - gate_started) * 1000),
-            }
-            if login_preflight["verdict"] != "pass":
-                failed_names = ", ".join(
-                    f"{_mc_client.platform_label(p)}({p})"
-                    for p in gate_failed_platforms
-                )
-                gate_doc = _result(
-                    items=[],
-                    error_code="LOGIN_GATE_FAILED",
-                    message=(
-                        f"MediaCrawler 登录预检未通过: {failed_names}; "
-                        "已阻断平台链与 Bing 回退(在弹出的浏览器窗口完成扫码后重试)"
-                    ),
-                    diagnostics={"login_preflight": login_preflight},
-                )
-                gate_doc["request_hash"] = effective_request_hash
-                gate_doc["provider"] = "mediacrawler"
-                gate_doc["requested_provider"] = "mediacrawler"
-                gate_doc["engine"] = (
-                    f"MediaCrawler({_mc_client.platform_label(str(mc_platform))})"
-                )
-                return gate_doc
+                    gate_results.append(
+                        {
+                            "platform": str(gate_platform),
+                            "state": gate_state,
+                            "login_attempted": bool(gate_diag.get("login_attempted")),
+                            "elapsed_ms": int(gate_diag.get("elapsed_ms") or 0),
+                            "message": str(gate_message or "")[:200],
+                        }
+                    )
+                    if gate_state != _mc_client.MC_LOGIN_STATE_LOGGED_IN:
+                        gate_failed_platforms.append(str(gate_platform))
+                login_preflight = {
+                    "enabled": True,
+                    "verdict": "pass" if not gate_failed_platforms else "failed",
+                    "platform_chain": list(platform_chain),
+                    "results": gate_results,
+                    "failed_platforms": gate_failed_platforms,
+                    "elapsed_ms": int((time.monotonic() - gate_started) * 1000),
+                }
+                if login_preflight["verdict"] != "pass":
+                    failed_names = ", ".join(
+                        f"{_mc_client.platform_label(p)}({p})"
+                        for p in gate_failed_platforms
+                    )
+                    gate_doc = _result(
+                        items=[],
+                        error_code="LOGIN_GATE_FAILED",
+                        message=(
+                            f"MediaCrawler 登录预检未通过: {failed_names}; "
+                            "已阻断平台链与 Bing 回退(在弹出的浏览器窗口完成扫码后重试)"
+                        ),
+                        diagnostics={"login_preflight": login_preflight},
+                    )
+                    gate_doc["request_hash"] = effective_request_hash
+                    gate_doc["provider"] = "mediacrawler"
+                    gate_doc["requested_provider"] = "mediacrawler"
+                    gate_doc["engine"] = (
+                        f"MediaCrawler({_mc_client.platform_label(str(mc_platform))})"
+                    )
+                    return gate_doc
 
-        attempts: list[dict[str, Any]] = []
-        selected_items: list[dict[str, Any]] = []
-        selected_platform = ""
-        selected_label = ""
-        # 整链 deadline(审查修订版 §3.5):单平台 timeout 只是单次上限,预算
-        # (chain_timeout_seconds)耗尽后不再启动下一平台,直接进 Bing。
-        deadline = time.monotonic() + max(int(mc_chain_timeout), 1)
-        for attempt_index, platform in enumerate(platform_chain):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            attempts: list[dict[str, Any]] = []
+            selected_items: list[dict[str, Any]] = []
+            selected_platform = ""
+            selected_label = ""
+            # 整链 deadline(审查修订版 §3.5):单平台 timeout 只是单次上限,预算
+            # (chain_timeout_seconds)耗尽后不再启动下一平台,直接进 Bing。
+            deadline = time.monotonic() + max(int(mc_chain_timeout), 1)
+            for attempt_index, platform in enumerate(platform_chain):
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    attempts.append(
+                        {
+                            "platform": platform,
+                            "attempt_index": attempt_index,
+                            "error_code": "TIME_BUDGET_EXHAUSTED",
+                            "message": (
+                                "chain time budget exhausted before this attempt started"
+                            ),
+                        }
+                    )
+                    break
+                label = _mc_client.platform_label(platform)
+                try:
+                    records, error_code, message, diag = search_notes(
+                        query=str(query),
+                        max_results=max_results,
+                        platform=platform,
+                        project_root=str(opts.get("project_root")),
+                        save_root=str(opts.get("save_root")),
+                        timeout_seconds=min(mc_per_attempt_timeout, int(remaining)),
+                        headless=bool(opts.get("headless") or False),
+                        cdp_port=int(opts.get("cdp_port") or 9222),
+                        lock_dir=opts.get("lock_dir"),
+                    )
+                except (TypeError, ValueError) as exc:
+                    # provider_options 形状错误属编程错误:节点层 TOOL_EXECUTION_FAILED 留痕
+                    raise ValueError(
+                        f"mediacrawler provider_options invalid: {exc}"
+                    ) from exc
+
+                items = (
+                    []
+                    if error_code
+                    else _map_mc_records(records, max_results, platform=platform)
+                )
+                # 单平台成功条件(审查修订版 §4.2):子进程成功 + 结果文件可读 +
+                # 映射后 ≥1 条有效 + 相关性守卫通过;任一不满足 → 记录原因后试下一
+                # 平台。相关性守卫(2026-11-19 真机事故防线)逐平台执行,低相关结果
+                # 不算成功。
+                relevance_blocked = False
+                if error_code is None and items:
+                    matched = _count_relevant_results(str(query), items)
+                    diag.setdefault("relevance_matched", matched)
+                    diag.setdefault("relevance_total", len(items))
+                    if matched < min(WEB_TOPIC_RELEVANCE_MIN_MATCHED, len(items)):
+                        relevance_blocked = True
+                attempt_error = error_code or (
+                    "NO_RESULTS"
+                    if not items
+                    else ("IRRELEVANT_RESULTS" if relevance_blocked else None)
+                )
+                attempt_message = str(message or "")
+                if relevance_blocked:
+                    attempt_message = (
+                        f"relevance matched {diag['relevance_matched']}"
+                        f"/{diag['relevance_total']} results"
+                    )
                 attempts.append(
                     {
                         "platform": platform,
                         "attempt_index": attempt_index,
-                        "error_code": "TIME_BUDGET_EXHAUSTED",
-                        "message": (
-                            "chain time budget exhausted before this attempt started"
-                        ),
+                        "error_code": attempt_error,
+                        "message": attempt_message,
+                        "diagnostics": diag,
                     }
                 )
-                break
-            label = _mc_client.platform_label(platform)
-            try:
-                records, error_code, message, diag = _mc_client.search_notes(
-                    query=str(query),
-                    max_results=max_results,
-                    platform=platform,
-                    project_root=str(opts.get("project_root")),
-                    save_root=str(opts.get("save_root")),
-                    timeout_seconds=min(mc_per_attempt_timeout, int(remaining)),
-                    headless=bool(opts.get("headless") or False),
-                    cdp_port=int(opts.get("cdp_port") or 9222),
-                    lock_dir=opts.get("lock_dir"),
-                )
-            except (TypeError, ValueError) as exc:
-                # provider_options 形状错误属编程错误:节点层 TOOL_EXECUTION_FAILED 留痕
-                raise ValueError(
-                    f"mediacrawler provider_options invalid: {exc}"
-                ) from exc
-
-            items = (
-                []
-                if error_code
-                else _map_mc_records(records, max_results, platform=platform)
-            )
-            # 单平台成功条件(审查修订版 §4.2):子进程成功 + 结果文件可读 +
-            # 映射后 ≥1 条有效 + 相关性守卫通过;任一不满足 → 记录原因后试下一
-            # 平台。相关性守卫(2026-11-19 真机事故防线)逐平台执行,低相关结果
-            # 不算成功。
-            relevance_blocked = False
-            if error_code is None and items:
-                matched = _count_relevant_results(str(query), items)
-                diag.setdefault("relevance_matched", matched)
-                diag.setdefault("relevance_total", len(items))
-                if matched < min(WEB_TOPIC_RELEVANCE_MIN_MATCHED, len(items)):
-                    relevance_blocked = True
-            attempt_error = error_code or (
-                "NO_RESULTS"
-                if not items
-                else ("IRRELEVANT_RESULTS" if relevance_blocked else None)
-            )
-            attempt_message = str(message or "")
-            if relevance_blocked:
-                attempt_message = (
-                    f"relevance matched {diag['relevance_matched']}"
-                    f"/{diag['relevance_total']} results"
-                )
-            attempts.append(
-                {
-                    "platform": platform,
-                    "attempt_index": attempt_index,
-                    "error_code": attempt_error,
-                    "message": attempt_message,
-                    "diagnostics": diag,
-                }
-            )
-            if attempt_error is None:
-                selected_items = items
-                selected_platform = platform
-                selected_label = label
-                break
+                if attempt_error is None:
+                    selected_items = items
+                    selected_platform = platform
+                    selected_label = label
+                    break
+        finally:
+            if mc_session is not None:
+                mc_session.close()
+                browser_session_summary = mc_session.summary()
+                if login_preflight is not None:
+                    login_preflight["browser_session"] = browser_session_summary
 
         diagnostics: dict[str, Any] = {
             "requested_provider": "mediacrawler",
@@ -1654,6 +1714,8 @@ def search_web_topic(
             # primary 保持 = 主平台(首次尝试)诊断,兼容既有页面与断言(§4.4)
             "primary": (attempts[0].get("diagnostics") or {}) if attempts else {},
         }
+        if browser_session_summary is not None:
+            diagnostics["browser_session"] = browser_session_summary
         # 登录预检留痕(第10期审查修订版 §4.3):向后兼容可选字段,读侧 .get 兼容;
         # 闸门禁用时保持既有产物形状逐字不变
         if login_preflight is not None:

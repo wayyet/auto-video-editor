@@ -23,6 +23,7 @@ from pathlib import Path
 import pytest
 
 from nodes._draft_io import apply_and_write, write_draft
+from nodes.storyline import _common as storyline_common
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -46,6 +47,8 @@ SINGLE_SOURCE: dict[str, str] = {
     "resolve_video_input_paths": "nodes/storyline/_common.py",
     "append_status_tag": "nodes/storyline/_common.py",
     "append_error": "nodes/storyline/_common.py",
+    "emit_node_monitor_event": "nodes/storyline/_common.py",
+    "emit_web_topic_business_result": "nodes/storyline/_common.py",
 }
 
 # 刻意保留的副本位置:不算生产实现,扫描时跳过(计划 §3.3 D2/§4 G-A10)。
@@ -168,3 +171,82 @@ def test_apply_and_write_emits_done_tag_then_jianying_warning(
     assert apply_and_write(
         tmp_path / "draft_content.json", {}, "node_08", done_tag="node_08_done"
     ) == ["node_08_done"]
+
+
+# ---------------------------------------------------------------------------
+# 检索业务结果观测:业务失败不改变 LangGraph 生命周期,但必须可见
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("doc", "kwargs", "expected"),
+    [
+        ({"status": "ok"}, {}, "ok"),
+        ({"status": "failed", "error_code": "NETWORK_ERROR"}, {}, "business_failed"),
+        ({"status": "no_results", "error_code": "NO_RESULTS"}, {}, "no_results"),
+        ({"status": "skipped"}, {}, "skipped"),
+        ({"status": "ok", "fallback": {"to_provider": "bing_html"}}, {}, "degraded"),
+        (
+            {"status": "cache_hit", "error_code": "IRRELEVANT_RESULTS"},
+            {"cache_hit": True},
+            "business_failed",
+        ),
+        ({"status": "ok"}, {"artifact_written": False}, "business_failed"),
+    ],
+)
+def test_web_topic_business_result_outcome_mapping(
+    monkeypatch: pytest.MonkeyPatch, doc: dict, kwargs: dict, expected: str
+) -> None:
+    captured: list[dict] = []
+    monkeypatch.setattr(
+        storyline_common,
+        "emit_node_monitor_event",
+        lambda node_id, **payload: captured.append({"node_id": node_id, **payload}),
+    )
+
+    storyline_common.emit_web_topic_business_result("search", doc, **kwargs)
+
+    assert len(captured) == 1
+    assert captured[0]["monitor_event"] == "business_result"
+    assert captured[0]["detail"]["outcome"] == expected
+    if kwargs.get("cache_hit"):
+        assert captured[0]["detail"]["cache_hit"] is True
+    if kwargs.get("artifact_written") is False:
+        assert captured[0]["detail"]["error_code"] == "ARTIFACT_WRITE_FAILED"
+
+
+def test_web_topic_business_result_message_redacts_userinfo_and_tokens(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    captured: list[dict] = []
+    monkeypatch.setattr(
+        storyline_common,
+        "emit_node_monitor_event",
+        lambda node_id, **payload: captured.append({"node_id": node_id, **payload}),
+    )
+
+    storyline_common.emit_web_topic_business_result(
+        "search",
+        {
+            "status": "failed",
+            "error_code": "NETWORK_ERROR",
+            "message": "https://user:pass@example.com/mcp?token=secret&safe=1",
+        },
+    )
+
+    message = captured[0]["detail"]["message"]
+    assert "user:pass" not in message
+    assert "secret" not in message
+    assert "<redacted>" in message
+
+
+def test_node_monitor_event_failure_never_blocks_workflow(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import langgraph.config as lg_config
+
+    def unavailable():
+        raise RuntimeError("stream writer unavailable")
+
+    monkeypatch.setattr(lg_config, "get_stream_writer", unavailable)
+    storyline_common.emit_node_monitor_event(
+        "search", monitor_event="business_result", detail={"outcome": "ok"}
+    )

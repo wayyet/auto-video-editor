@@ -321,6 +321,7 @@
     /* 运行状态(§4.1) */
     .node.st-running{ border-color: var(--st-run); box-shadow: 0 0 0 1px var(--st-run), var(--shadow); animation: pulse 1.6s ease-in-out infinite; }
     .node.st-done{ border-color: color-mix(in srgb, var(--st-done) 55%, var(--border)); }
+    .node.st-business-warning{ border-color: var(--st-wait); box-shadow: 0 0 0 1px var(--st-wait), var(--shadow); }
     .node.st-waiting{ border-color: var(--st-wait); box-shadow: 0 0 0 1px var(--st-wait), var(--shadow); }
     .node.st-retrying{ border-color: var(--st-retry); box-shadow: 0 0 0 1px var(--st-retry), var(--shadow); }
     .node.st-failed{ border-color: var(--st-fail); box-shadow: 0 0 0 1.5px var(--st-fail), var(--shadow); }
@@ -341,6 +342,7 @@
     }
     .statusdot.running{ background: transparent; border:2px solid var(--st-run); animation: dotpulse 1.2s ease-in-out infinite; }
     .statusdot.done{ background: var(--st-done); border-color: var(--st-done); }
+    .statusdot.business-warning{ background: var(--st-wait); border-color: var(--st-wait); }
     .statusdot.waiting{ background: var(--st-wait); border-color: var(--st-wait); }
     .statusdot.retrying{ background: var(--st-retry); border-color: var(--st-retry); }
     .statusdot.failed{ background: var(--st-fail); border-color: var(--st-fail); }
@@ -427,6 +429,11 @@
       text-overflow:ellipsis;
       white-space:nowrap;
     }
+    .badge.business-badge{
+      color:var(--wait-text);
+      border-color:var(--wait-border);
+      background:var(--wait-bg);
+    }
 
     .node-body{
       padding: 12px;
@@ -506,6 +513,17 @@
       word-break:break-word;
       border:1px solid var(--err-border);
       background:var(--err-bg);
+      border-radius:8px;
+      padding:6px 8px;
+    }
+    .runWarn{
+      color:var(--wait-text);
+      font-family:var(--mono);
+      font-size:11px;
+      white-space:pre-wrap;
+      word-break:break-word;
+      border:1px solid var(--wait-border);
+      background:var(--wait-bg);
       border-radius:8px;
       padding:6px 8px;
     }
@@ -1172,6 +1190,9 @@
         statusDot.title = "未开始";
         const statusAttempt = document.createElement("span");
         statusAttempt.className = "statusAttempt";
+        const businessBadge = document.createElement("span");
+        businessBadge.className = "badge business-badge";
+        businessBadge.hidden = true;
 
         const badges = document.createElement("div");
         badges.className = "node-badges";
@@ -1180,6 +1201,7 @@
         badgeKind.textContent = node.kind || "node";
         badges.appendChild(statusDot);
         badges.appendChild(statusAttempt);
+        badges.appendChild(businessBadge);
         if (state.view !== "main"){
           const badgePro = document.createElement("span");
           badgePro.className = "badge";
@@ -1610,22 +1632,31 @@
       // ---------------------------------------------------------------------------
       // 实时层钩子(module 脚本经 window.__wfHooks 调用;渲染层不订阅任何网络)
       // ---------------------------------------------------------------------------
-      function setNodeStatus(id, status, attempt){
+      function setNodeStatus(id, status, attempt, businessOutcome){
         state.nodeStatus[id] = status;
         const el = state.nodeEls.get(id);
         if(!el) return;
-        for(const cls of ["st-running","st-done","st-waiting","st-retrying","st-failed","st-skipped"]){
+        for(const cls of ["st-running","st-done","st-waiting","st-retrying","st-failed","st-skipped","st-business-warning"]){
           el.classList.remove(cls);
         }
         if (status && status !== "idle") el.classList.add("st-" + status);
+        const present = window.__wfNodeStatusPresentation
+          ? window.__wfNodeStatusPresentation(status, businessOutcome)
+          : {
+              label: ({running:"执行中",done:"已完成",waiting:"等待人工/网页操作",retrying:"重试中",failed:"失败",skipped:"未参与"})[status] || "未开始",
+              warning: false,
+            };
+        if (present.warning) el.classList.add("st-business-warning");
         const dot = el.querySelector(".statusdot");
         if (dot){
           dot.className = "statusdot" + (status && status !== "idle" ? " " + status : "");
-          const labels = {
-            running: "执行中", done: "已完成", waiting: "等待人工/网页操作",
-            retrying: "重试中", failed: "失败", skipped: "未参与",
-          };
-          dot.title = labels[status] || "未开始";
+          if (present.warning) dot.classList.add("business-warning");
+          dot.title = present.label;
+        }
+        const badge = el.querySelector(".business-badge");
+        if (badge){
+          badge.hidden = !present.warning;
+          badge.textContent = present.warning ? present.label : "";
         }
         const att = el.querySelector(".statusAttempt");
         if (att){
@@ -1675,11 +1706,10 @@
           sec.innerHTML = '<div class="empty">—</div>';
           return;
         }
-        const labels = {
-          running: "执行中", done: "已完成", waiting: "等待人工/网页操作",
-          retrying: "重试中", failed: "失败", skipped: "未参与",
-        };
-        const parts = [`<span class="kv">状态: <b>${escapeHtml(labels[info.status] || info.status)}</b></span>`];
+        const present = window.__wfNodeStatusPresentation
+          ? window.__wfNodeStatusPresentation(info.status, info.businessOutcome)
+          : {label: info.status || "未开始", warning: false};
+        const parts = [`<span class="kv">状态: <b>${escapeHtml(present.label || info.status)}</b></span>`];
         if (info.attempt) parts.push(`<span class="kv">attempt: ${escapeHtml(info.attempt)}</span>`);
         if (info.durationMs != null) parts.push(`<span class="kv">耗时: ${escapeHtml(info.durationMs)}ms</span>`);
         if (info.durations && info.durations.length > 1){
@@ -1698,6 +1728,11 @@
         if (info.lastError){
           const e = info.lastError;
           html += `<div class="runErr">${escapeHtml((e.type ? e.type + ": " : "") + (e.message || ""))}</div>`;
+        }
+        if (present.warning && info.businessDetail){
+          const d = info.businessDetail;
+          const prefix = d.error_code ? d.error_code + (d.message ? " · " : "") : "";
+          html += `<div class="runWarn">${escapeHtml(prefix + (d.message || ""))}</div>`;
         }
         if (info.lastProgress){
           html += `<div class="small mono">progress: ${escapeHtml(JSON.stringify(info.lastProgress))}</div>`;
@@ -1958,6 +1993,7 @@
     try {
       const wm = await import("/static/workflow_monitor.mjs");
       window.__wfNormalizeMain = wm.normalizeMainGraph;
+      window.__wfNodeStatusPresentation = wm.nodeStatusPresentation;
 
       const threadInput = document.getElementById("threadInput");
       const btnSub = document.getElementById("btnSubscribe");
@@ -2008,7 +2044,7 @@
       function applyProjection() {
         if (hooks.getView() !== "main") return;
         for (const [id, n] of Object.entries(monitor.nodes)) {
-          hooks.setNodeStatus(id, n.status, n.attempt);
+          hooks.setNodeStatus(id, n.status, n.attempt, n.businessOutcome);
         }
         const { traversed, active } = wm.edgeStates(hooks.getSchemaEdges(), monitor);
         hooks.setEdgeStates(traversed, active);

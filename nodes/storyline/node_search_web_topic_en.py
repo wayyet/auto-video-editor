@@ -39,6 +39,7 @@ from nodes.storyline._common import (
     append_error,
     append_status_tag,
     build_web_topic_query,
+    emit_web_topic_business_result,
 )
 
 # 能力层 error_code → 状态标签(语义与中文节点同款;英文线专属标签后缀 _en)。
@@ -159,10 +160,16 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
     artifact_path = str(out_path)
     artifact_tombstone = ""  # 产物写失败时的 State 清除值(审查 P0-04)
 
-    def _finish(tag: str, doc: dict | None, *, extra_rows: list[str] | None = None) -> dict:
-        wrote = doc is None or _put_artifact(out_path, doc)
+    def _finish(
+        tag: str,
+        doc: dict | None,
+        *,
+        extra_rows: list[str] | None = None,
+        business_message: str | None = None,
+    ) -> dict:
+        wrote = doc is not None and _put_artifact(out_path, doc)
         rows: list[str] = []
-        if not wrote and doc is not None:
+        if not wrote:
             # 产物写失败:节点逻辑本身可能成功,标签如实保留,但 State 不回指
             # 不存在的文件(置 tombstone),并以 error_log 留痕(审查 §6.2)
             rows.append(
@@ -180,6 +187,13 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
                 if row not in base_rows:
                     base_rows.append(row)
             update["error_log"] = base_rows
+        emit_web_topic_business_result(
+            "storyline_search_web_topic_en",
+            doc,
+            cache_hit=bool(doc and doc.get("status") == "cache_hit"),
+            artifact_written=wrote,
+            message=business_message,
+        )
         return update
 
     # ---- 1) 开关关:每轮写 skipped 产物 + 清旧引用(P0-05) ----
@@ -275,6 +289,7 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
             extra_rows=[
                 f"[storyline:search_web_topic_en] TOOL_EXECUTION_FAILED: {e!r}"
             ],
+            business_message=type(e).__name__,
         )
 
     if isinstance(result, dict):

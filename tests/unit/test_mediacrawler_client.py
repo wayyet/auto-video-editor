@@ -11,15 +11,14 @@ JSON + TTL 清扫(P1-06/P2-08)/ 超时进程树清理(P2-09)。
 """
 from __future__ import annotations
 
+import io
 import json
 import os
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any
-
-import pytest
+from typing import Any, Optional
 
 import storyline_capabilities.mediacrawler_client as mc
 
@@ -956,3 +955,239 @@ def test_streaming_runner_isolates_on_event_exceptions(tmp_path: Path) -> None:
     assert timeout_flag is None and returncode == 0
     assert [e["event"] for e in events] == ["login_waiting", "boom"]
     assert result is not None and result["state"] == "LOGGED_IN"
+
+
+# ---------------------------------------------------------------------------
+# 单浏览器会话适配器(NDJSON v2)
+# ---------------------------------------------------------------------------
+class _FakeSessionProc:
+    def __init__(self) -> None:
+        self.args = ["python", "web_topic_session.py"]
+        self.stdin = io.StringIO()
+        self.stdout = None
+        self.stderr = None
+        self.returncode = None
+
+    def poll(self) -> Optional[int]:
+        return self.returncode
+
+    def wait(self, timeout: Optional[float] = None) -> int:
+        self.returncode = 0
+        return 0
+
+
+def _session(tmp_path: Path) -> tuple[mc.MCWebTopicSession, dict[str, Any]]:
+    env = _mc_env(tmp_path)
+    (Path(env["root"]) / mc.MC_WEB_TOPIC_SESSION_SCRIPT).write_text(
+        "# fake session\n", encoding="utf-8"
+    )
+    session = mc.MCWebTopicSession(
+        platform_chain=("xhs", "dy"),
+        project_root=env["root"],
+        save_root=env["save_root"],
+        lock_dir=Path(env["lock_dir"]),
+    )
+    session._proc = _FakeSessionProc()
+    session._summary.update({"launch_count": 1, "cdp_port": 9333, "browser_ws_id": "stable"})
+    return session, env
+
+
+def test_session_verify_login_uses_one_protocol_stream_and_forwards_progress(
+    tmp_path: Path,
+) -> None:
+    session, _ = _session(tmp_path)
+    seen: list[dict] = []
+    session._stdout_q.put(
+        {
+            "protocol_version": 2,
+            "type": "progress",
+            "event": "login_waiting",
+            "platform": "xhs",
+        }
+    )
+    session._stdout_q.put(
+        {
+            "protocol_version": 2,
+            "type": "result",
+            "request_id": 1,
+            "command": "verify_login",
+            "platform": "xhs",
+            "state": "LOGGED_IN",
+            "login_attempted": True,
+            "elapsed_ms": 12,
+            "detail": "ok",
+        }
+    )
+
+    state, error, message, diag = session.verify_login(
+        platform="xhs", timeout_seconds=30, on_event=seen.append
+    )
+
+    assert state == mc.MC_LOGIN_STATE_LOGGED_IN and error is None
+    assert message == "ok" and diag["login_attempted"] is True
+    assert diag["events"] == ["login_waiting"]
+    assert seen[0]["event"] == "login_waiting"
+    sent = session._proc.stdin.getvalue()
+    assert '"command": "verify_login"' in sent
+    assert session.summary()["browser_ws_id"] == "stable"
+
+
+def test_session_search_reuses_result_reader_and_deletes_raw_dir(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session, env = _session(tmp_path)
+
+    def fake_command(**kwargs: Any) -> tuple[dict, None]:
+        run_dir = Path(kwargs["payload"]["run_dir"])
+        data_dir = run_dir / "xhs" / "json"
+        data_dir.mkdir(parents=True)
+        (data_dir / "search_contents_20261129.json").write_text(
+            json.dumps([{"note_id": "1", "title": "夏季防晒"}]), encoding="utf-8"
+        )
+        return (
+            {
+                "type": "result",
+                "request_id": 1,
+                "command": "search",
+                "platform": "xhs",
+                "ok": True,
+                "elapsed_ms": 5,
+            },
+            None,
+        )
+
+    monkeypatch.setattr(session, "_command", fake_command)
+    records, error, _, diag = session.search_notes(
+        query="夏季防晒", max_results=10, platform="xhs", timeout_seconds=30
+    )
+
+    assert error is None and records[0]["note_id"] == "1"
+    assert diag["raw_dir_deleted"] is True
+    assert not (Path(env["save_root"]) / diag["run_id"]).exists()
+
+
+def test_session_protocol_eof_fails_closed(tmp_path: Path) -> None:
+    session, _ = _session(tmp_path)
+    session._stdout_q.put(None)
+
+    state, error, _, diag = session.verify_login(platform="xhs", timeout_seconds=30)
+
+    assert state == mc.MC_LOGIN_STATE_CHECK_ERROR
+    assert error == "NETWORK_ERROR"
+    assert session.summary()["startup_error"] is True
+    assert diag["events"] == []
+
+
+def test_session_lock_busy_does_not_launch_process(
+    tmp_path: Path, monkeypatch
+) -> None:
+    env = _mc_env(tmp_path)
+    (Path(env["root"]) / mc.MC_WEB_TOPIC_SESSION_SCRIPT).write_text(
+        "# fake session\n", encoding="utf-8"
+    )
+    held = mc._acquire_named_lock(
+        Path(env["lock_dir"]), mc.MC_WEB_TOPIC_SESSION_LOCK, 300, "other"
+    )
+    assert held is not None
+    monkeypatch.setattr(
+        mc.subprocess,
+        "Popen",
+        lambda *args, **kwargs: (_ for _ in ()).throw(AssertionError("must not launch")),
+    )
+    try:
+        session = mc.open_web_topic_session(
+            platform_chain=("xhs",),
+            project_root=env["root"],
+            save_root=env["save_root"],
+            lock_dir=Path(env["lock_dir"]),
+        )
+        assert session.summary()["lock_busy"] is True
+        state, error, _, _ = session.verify_login(platform="xhs", timeout_seconds=1)
+        assert state == mc.MC_LOGIN_STATE_CHECK_ERROR and error == "NETWORK_ERROR"
+    finally:
+        mc._release_named_lock(held, "other")
+
+
+def test_session_close_releases_locks_and_runs_profile_cleanup(
+    tmp_path: Path, monkeypatch
+) -> None:
+    session, env = _session(tmp_path)
+    session_lock = mc._acquire_named_lock(
+        Path(env["lock_dir"]), mc.MC_WEB_TOPIC_SESSION_LOCK, 300, session._token
+    )
+    cdp_lock = mc.acquire_cdp_lock(Path(env["lock_dir"]), 9222, 300)
+    session._session_lock = session_lock
+    session._cdp_lock = cdp_lock
+    session._stdout_q.put(
+        {"protocol_version": 2, "type": "session_closed", "closed": True}
+    )
+    cleanup_calls: list[list[str]] = []
+    monkeypatch.setattr(
+        mc,
+        "_run_subprocess",
+        lambda cmd, cwd, timeout_seconds: (
+            cleanup_calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")
+        ),
+    )
+
+    session.close()
+
+    assert session.summary()["closed"] is True
+    assert not session_lock.exists()
+    assert not cdp_lock.exists()
+    assert cleanup_calls and "--cleanup-profile" in cleanup_calls[0]
+
+
+def test_session_real_pipe_protocol_start_verify_search_close(
+    tmp_path: Path, monkeypatch
+) -> None:
+    env = _mc_env(tmp_path)
+    root = Path(env["root"])
+    script = root / mc.MC_WEB_TOPIC_SESSION_SCRIPT
+    script.write_text(
+        "import json, pathlib, sys\n"
+        "def send(payload):\n"
+        "    payload['protocol_version'] = 2\n"
+        "    sys.stdout.write(json.dumps(payload) + '\\n')\n"
+        "    sys.stdout.flush()\n"
+        "if '--cleanup-profile' in sys.argv:\n"
+        "    raise SystemExit(0)\n"
+        "for line in sys.stdin:\n"
+        "    msg = json.loads(line)\n"
+        "    if msg['type'] == 'init':\n"
+        "        send({'type':'ready','launch_count':1,'cdp_port':9333,'browser_ws_id':'pipe','closed':False})\n"
+        "    elif msg['type'] == 'command' and msg['command'] == 'verify_login':\n"
+        "        send({'type':'progress','event':'probing','platform':msg['platform']})\n"
+        "        send({'type':'result','request_id':msg['request_id'],'command':'verify_login','platform':msg['platform'],'state':'LOGGED_IN','login_attempted':False,'elapsed_ms':1,'detail':'ok'})\n"
+        "    elif msg['type'] == 'command' and msg['command'] == 'search':\n"
+        "        run = pathlib.Path(msg['run_dir'])\n"
+        "        data = run / 'xhs' / 'json'\n"
+        "        data.mkdir(parents=True)\n"
+        "        (data / 'search_contents_pipe.json').write_text(json.dumps([{'note_id':'pipe'}]), encoding='utf-8')\n"
+        "        send({'type':'result','request_id':msg['request_id'],'command':'search','platform':'xhs','ok':True,'elapsed_ms':1})\n"
+        "    elif msg['type'] == 'close':\n"
+        "        send({'type':'session_closed','closed':True})\n"
+        "        break\n",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(mc, "_resolve_python_exe", lambda root: Path(sys.executable))
+
+    session = mc.open_web_topic_session(
+        platform_chain=("xhs",),
+        project_root=env["root"],
+        save_root=env["save_root"],
+        lock_dir=Path(env["lock_dir"]),
+        startup_timeout_seconds=10,
+    )
+    try:
+        state, error, _, _ = session.verify_login(platform="xhs", timeout_seconds=10)
+        records, search_error, _, diag = session.search_notes(
+            query="q", max_results=1, platform="xhs", timeout_seconds=10
+        )
+    finally:
+        session.close()
+
+    assert state == mc.MC_LOGIN_STATE_LOGGED_IN and error is None
+    assert search_error is None and records == [{"note_id": "pipe"}]
+    assert diag["raw_dir_deleted"] is True
+    assert session.summary()["closed"] is True

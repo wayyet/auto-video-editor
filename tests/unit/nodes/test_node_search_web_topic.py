@@ -58,6 +58,19 @@ def _state(tmp_path: Path, **extra: Any) -> dict:
     return state
 
 
+def _capture_business_events(monkeypatch) -> list[dict]:
+    events: list[dict] = []
+
+    def capture(node_id, *, monitor_event, detail=None, waiting_kind=None):
+        if monitor_event == "business_result":
+            events.append({"node_id": node_id, "detail": detail or {}})
+
+    monkeypatch.setattr(
+        "nodes.storyline._common.emit_node_monitor_event", capture
+    )
+    return events
+
+
 def test_node_builds_query_from_artifacts_when_manual_query_missing(
     tmp_path: Path, monkeypatch
 ) -> None:
@@ -231,6 +244,7 @@ def test_node_tags_no_results_without_error_log(
     """无结果是软态:固定标签 no_results,不进 error_log。"""
     captured: dict = {}
     monkeypatch.setattr(node_mod, "cap_topic", _fake_cap_topic(captured))  # NO_RESULTS
+    events = _capture_business_events(monkeypatch)
 
     out = storyline_search_web_topic_node(
         _state(tmp_path, storyline_targets={"query": "夏季防晒"})
@@ -239,6 +253,10 @@ def test_node_tags_no_results_without_error_log(
     assert out["status_log"] == ["storyline_search_web_topic_no_results"]
     assert "error_log" not in out
     assert Path(out["storyline_web_topic_artifact"]).exists()
+    assert events == [{
+        "node_id": "storyline_search_web_topic",
+        "detail": {"outcome": "no_results", "error_code": "NO_RESULTS"},
+    }]
 
 
 def test_node_tags_capability_failure_and_logs_error(
@@ -255,6 +273,7 @@ def test_node_tags_capability_failure_and_logs_error(
         }
 
     monkeypatch.setattr(node_mod, "cap_topic", fake_network_error)
+    events = _capture_business_events(monkeypatch)
 
     out = storyline_search_web_topic_node(
         _state(tmp_path, storyline_targets={"query": "夏季防晒"})
@@ -264,6 +283,14 @@ def test_node_tags_capability_failure_and_logs_error(
     assert any(
         "[storyline:search_web_topic] NETWORK_ERROR" in e for e in out["error_log"]
     )
+    assert events == [{
+        "node_id": "storyline_search_web_topic",
+        "detail": {
+            "outcome": "business_failed",
+            "error_code": "NETWORK_ERROR",
+            "message": "DuckDuckGo request failed.",
+        },
+    }]
 
 
 def test_node_fake_without_new_fields_defaults_to_done(
@@ -380,6 +407,7 @@ def test_cache_hit_of_failed_artifact_reuses_without_network(
 
     monkeypatch.setattr(node_mod, "cap_topic", _no_network)
     _patch_engine_config(monkeypatch)
+    events = _capture_business_events(monkeypatch)
     cached = _ok_result("夏季防晒")
     cached.update({"status": "failed", "error_code": "NETWORK_ERROR", "message": "down"})
     # 手工构造产物必须带节点同款 request_hash 才算同语义缓存(§4.5)
@@ -401,6 +429,15 @@ def test_cache_hit_of_failed_artifact_reuses_without_network(
     assert doc["status"] == "cache_hit"
     assert doc["error_code"] == "NETWORK_ERROR"  # 失败原因原样保留,不假成功
     assert out["status_log"] == ["storyline_search_web_topic_failed"]
+    assert events == [{
+        "node_id": "storyline_search_web_topic",
+        "detail": {
+            "outcome": "business_failed",
+            "error_code": "NETWORK_ERROR",
+            "message": "down",
+            "cache_hit": True,
+        },
+    }]
 
 
 def test_cache_hit_of_no_results_keeps_soft_tag(tmp_path: Path, monkeypatch) -> None:
@@ -676,6 +713,7 @@ def test_node_mc_assembles_provider_options_and_effective_hash(
     assert opts["project_root"] == _MC_PROJECT_ROOT
     assert opts["timeout_seconds"] == 600
     assert opts["headless"] is True
+    assert opts["browser_session_mode"] == "single"
     assert opts["mc_revision"] == _MC_REVISION
     assert opts["save_root"].endswith("web_topic_mc")
     # 节点计算的 request_hash 与能力层同函数(平台+revision 编入,两侧一致才命中缓存)
@@ -709,11 +747,16 @@ def test_node_mc_query_all_commas_becomes_skip(tmp_path: Path, monkeypatch) -> N
 
     monkeypatch.setattr(node_mod, "cap_topic", _no_network)
     _patch_mc_engine_config(monkeypatch)
+    events = _capture_business_events(monkeypatch)
 
     out = storyline_search_web_topic_node(
         _state(tmp_path, storyline_targets={"query": ", ,"})
     )
     assert out["status_log"] == ["storyline_search_web_topic_skipped"]
+    assert events == [{
+        "node_id": "storyline_search_web_topic",
+        "detail": {"outcome": "skipped"},
+    }]
 
 
 def test_node_mc_fallback_success_keeps_done_plus_fallback_tag(
@@ -723,6 +766,7 @@ def test_node_mc_fallback_success_keeps_done_plus_fallback_tag(
     captured: dict = {}
     monkeypatch.setattr(node_mod, "cap_topic", _fake_cap_topic(captured))
     _patch_mc_engine_config(monkeypatch)
+    events = _capture_business_events(monkeypatch)
 
     # 伪造回退产物:ok + fallback 键(真实回退语义由能力层测试锁定)
     state = _state(tmp_path, storyline_targets={"query": "夏季防晒"})
@@ -747,6 +791,10 @@ def test_node_mc_fallback_success_keeps_done_plus_fallback_tag(
     ]
     assert "error_log" not in out
     assert captured["provider"] == "mediacrawler"
+    assert events == [{
+        "node_id": "storyline_search_web_topic",
+        "detail": {"outcome": "degraded"},
+    }]
 
 
 def test_node_mc_cache_miss_when_revision_changes(
@@ -1159,9 +1207,34 @@ def test_node_mc_branch_passes_gate_config_and_notify(
     storyline_search_web_topic_node(
         _state(tmp_path, storyline_targets={"query": "夏季防晒"})
     )
-
     opts = captured["provider_options"]
     assert opts["login_gate_enabled"] is True
     assert opts["login_gate_timeout_seconds"] == 750
     assert opts["login_gate_total_timeout_seconds"] == 3000
     assert callable(opts["notify"])
+
+
+def test_node_unexpected_exception_emits_business_failure_without_raw_details(
+    tmp_path: Path, monkeypatch
+) -> None:
+    def boom(**kwargs: Any) -> dict:
+        raise RuntimeError("https://user:pass@example.com/mcp?token=secret")
+
+    monkeypatch.setattr(node_mod, "cap_topic", boom)
+    _patch_engine_config(monkeypatch)
+    events = _capture_business_events(monkeypatch)
+
+    out = storyline_search_web_topic_node(
+        _state(tmp_path, storyline_targets={"query": "夏季防晒"})
+    )
+
+    assert out["status_log"] == ["storyline_search_web_topic_failed"]
+    assert events == [{
+        "node_id": "storyline_search_web_topic",
+        "detail": {
+            "outcome": "business_failed",
+            "error_code": "TOOL_EXECUTION_FAILED",
+            "provider": _TEST_ENGINE,
+            "message": "RuntimeError",
+        },
+    }]

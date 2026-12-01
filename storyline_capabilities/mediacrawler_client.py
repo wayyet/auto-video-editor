@@ -76,11 +76,12 @@ import subprocess
 import tempfile
 import threading
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 # 适配器语义版本(字段映射/CLI 形态/错误分类变化时手动 bump;进 request_hash)。
-MEDIACRAWLER_ADAPTER_VERSION: str = "1"
+MEDIACRAWLER_ADAPTER_VERSION: str = "2"
 
 # 单个原始结果文件大小上限(异常膨胀视为损坏,防读爆内存)。
 MC_RAW_MAX_BYTES: int = 10 * 1024 * 1024
@@ -152,6 +153,9 @@ _PARSE_CRASH_MARKERS: tuple[str, ...] = (
 # ---- 登录预检闸门(2026-11-21 第10期审查修订版 §4.1/§4.2) ----
 # MC 侧检查脚本名(位于 <project_root>/check_login.py;本地新增,上游无此文件)。
 MC_CHECK_LOGIN_SCRIPT: str = "check_login.py"
+MC_WEB_TOPIC_SESSION_SCRIPT: str = "web_topic_session.py"
+MC_WEB_TOPIC_PROTOCOL_VERSION: int = 2
+MC_WEB_TOPIC_SESSION_LOCK: str = "mediacrawler_web_topic_session.lock"
 # NDJSON 协议版本:check_login.py stdout 每行 {"protocol_version":1,...};
 # 版本不一致按 CHECK_ERROR 处理,不得推断为登录成功。
 MC_LOGIN_PROTOCOL_VERSION: int = 1
@@ -352,6 +356,50 @@ def release_cdp_lock(lock_path: Optional[Path]) -> None:
         lock_path.unlink()
 
 
+def _acquire_named_lock(
+    lock_dir: Optional[Path], name: str, stale_seconds: int, token: str
+) -> Optional[Path]:
+    directory = Path(lock_dir) if lock_dir is not None else Path(tempfile.gettempdir())
+    with contextlib.suppress(OSError):
+        directory.mkdir(parents=True, exist_ok=True)
+    lock_path = directory / name
+    payload = f"pid={os.getpid()} token={token} acquired_at={time.time()}\n"
+    for _ in (1, 2):
+        try:
+            fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            return lock_path
+        except FileExistsError:
+            pass
+        except OSError:
+            return None
+        try:
+            if time.time() - lock_path.stat().st_mtime > stale_seconds:
+                with contextlib.suppress(OSError):
+                    lock_path.unlink()
+                continue
+        except OSError:
+            continue
+        return None
+    return None
+
+
+def _release_named_lock(lock_path: Optional[Path], token: str) -> None:
+    if lock_path is None:
+        return
+    with contextlib.suppress(OSError):
+        if token in lock_path.read_text(encoding="utf-8"):
+            lock_path.unlink()
+
+
+def _touch_named_lock(lock_path: Optional[Path]) -> None:
+    if lock_path is None:
+        return
+    with contextlib.suppress(OSError):
+        os.utime(lock_path, None)
+
+
 # ---------------------------------------------------------------------------
 # 子进程执行(P2-09:超时按进程树终止,方案B防孤儿 Chrome)
 # ---------------------------------------------------------------------------
@@ -400,6 +448,60 @@ def _run_subprocess(
             subprocess.CompletedProcess(proc.args, proc.returncode, out, err),
             f"timeout after {timeout_seconds}s (process tree killed)",
         )
+
+
+def _read_search_output(
+    *,
+    run_dir: Path,
+    output_platform: str,
+    diagnostics: dict[str, Any],
+    proc: subprocess.CompletedProcess,
+) -> tuple[list[dict[str, Any]], Optional[str], str]:
+    stamp = run_dir.name
+    data_dir = run_dir / output_platform / "json"
+    candidates = sorted(data_dir.glob("search_contents_*.json"))
+    if not candidates:
+        candidates = sorted(data_dir.glob("*.json"))
+    if not candidates:
+        _persist_failure_evidence(run_dir, data_dir, proc, diagnostics)
+        joined = _redact(f"{proc.stderr or ''}\n{proc.stdout or ''}").lower()
+        if any(marker in joined for marker in _AUTH_HINT_MARKERS):
+            return [], "AUTH_REQUIRED", (
+                "MediaCrawler finished (exit 0) without result file and "
+                "stderr/stdout suggests login/QR-scan state not established "
+                f"(run_id={stamp}; platform={output_platform}); "
+                "scan-login may be required"
+            )
+        return [], "NO_RESULTS", (
+            f"MediaCrawler finished (exit 0) but wrote no result file "
+            f"(run_id={stamp})"
+        )
+    out_file = candidates[-1]
+    diagnostics["output_file"] = f"{output_platform}/json/{out_file.name}"
+
+    if out_file.stat().st_size > MC_RAW_MAX_BYTES:
+        return [], "PARSE_ERROR", (
+            f"MediaCrawler result file oversized "
+            f"({out_file.stat().st_size} > {MC_RAW_MAX_BYTES} bytes)"
+        )
+
+    try:
+        records = json.loads(out_file.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return [], "PARSE_ERROR", f"MediaCrawler result unreadable: {exc}"
+
+    if isinstance(records, dict):
+        inner = records.get("data") or records.get("items")
+        records = inner if isinstance(inner, list) else None
+    if not isinstance(records, list):
+        return [], "PARSE_ERROR", "MediaCrawler result file is not a JSON list"
+    if not records:
+        return [], "NO_RESULTS", "MediaCrawler returned an empty result list"
+
+    with contextlib.suppress(OSError):
+        shutil.rmtree(run_dir, ignore_errors=True)
+        diagnostics["raw_dir_deleted"] = True
+    return records, None, ""
 
 
 def search_notes(
@@ -525,58 +627,14 @@ def search_notes(
                 "stdout_tail/stderr_tail for details"
             ), diagnostics
 
-        candidates = sorted(data_dir.glob("search_contents_*.json"))
-        if not candidates:
-            # 兜底:结果文件命名变更时按任意 json 容错(glob 取最新)
-            candidates = sorted(data_dir.glob("*.json"))
-        if not candidates:
-            # 退出码 0 但无结果文件(2026-11-21 审查修订版 §3.7):保留现场证据
-            # 并区分登录态问题(AUTH_REQUIRED)与真实空结果(NO_RESULTS)——
-            # MC 登录失败走 sys.exit() 退出码 0,不能伪装成"无搜索结果"。
-            _persist_failure_evidence(run_dir, data_dir, proc, diagnostics)
-            joined = _redact(f"{proc.stderr or ''}\n{proc.stdout or ''}").lower()
-            if any(marker in joined for marker in _AUTH_HINT_MARKERS):
-                return [], "AUTH_REQUIRED", (
-                    "MediaCrawler finished (exit 0) without result file and "
-                    "stderr/stdout suggests login/QR-scan state not established "
-                    f"(run_id={stamp}; platform={output_platform}); "
-                    "scan-login may be required"
-                ), diagnostics
-            return [], "NO_RESULTS", (
-                f"MediaCrawler finished (exit 0) but wrote no result file "
-                f"(run_id={stamp})"
-            ), diagnostics
-        out_file = candidates[-1]
-        diagnostics["output_file"] = f"{output_platform}/json/{out_file.name}"
-
-        if out_file.stat().st_size > MC_RAW_MAX_BYTES:
-            return [], "PARSE_ERROR", (
-                f"MediaCrawler result file oversized "
-                f"({out_file.stat().st_size} > {MC_RAW_MAX_BYTES} bytes)"
-            ), diagnostics
-
-        try:
-            records = json.loads(out_file.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            return [], "PARSE_ERROR", f"MediaCrawler result unreadable: {exc}", diagnostics
-
-        if isinstance(records, dict):
-            # 防御:个别版本可能包一层 {"data": [...]};认不出形状交给 PARSE_ERROR
-            inner = records.get("data") or records.get("items")
-            records = inner if isinstance(inner, list) else None
-        if not isinstance(records, list):
-            return [], "PARSE_ERROR", (
-                "MediaCrawler result file is not a JSON list"
-            ), diagnostics
-        if not records:
-            return [], "NO_RESULTS", (
-                "MediaCrawler returned an empty result list"
-            ), diagnostics
-
-        # 数据最小化(P1-06):原始记录已读入,本次运行目录即删(失败残留走 TTL 清扫)
-        with contextlib.suppress(OSError):
-            shutil.rmtree(run_dir, ignore_errors=True)
-            diagnostics["raw_dir_deleted"] = True
+        records, read_error, read_message = _read_search_output(
+            run_dir=run_dir,
+            output_platform=output_platform,
+            diagnostics=diagnostics,
+            proc=proc,
+        )
+        if read_error is not None:
+            return [], read_error, read_message, diagnostics
         return records, None, "", diagnostics
     finally:
         release_cdp_lock(lock_path)
@@ -812,3 +870,501 @@ def verify_login(
         return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", message, diagnostics
     finally:
         release_cdp_lock(lock_path)
+
+
+class MCWebTopicSession:
+    """auto-video-editor 侧单浏览器会话协议适配器。"""
+
+    def __init__(
+        self,
+        *,
+        platform_chain: tuple[str, ...],
+        project_root: str,
+        save_root: str,
+        cdp_port: int = 9222,
+        headless: bool = False,
+        lock_dir: Optional[Path] = None,
+        notify: Optional[Callable[[dict[str, Any]], None]] = None,
+        startup_timeout_seconds: int = 420,
+        lock_stale_seconds: int = 7200,
+    ):
+        self.platform_chain = tuple(str(item) for item in platform_chain)
+        self.project_root = str(project_root)
+        self.save_root = str(save_root)
+        self.cdp_port = int(cdp_port)
+        self.headless = bool(headless)
+        self.lock_dir = lock_dir
+        self.notify = notify
+        self.startup_timeout_seconds = max(int(startup_timeout_seconds), 1)
+        self.lock_stale_seconds = max(int(lock_stale_seconds), 1)
+        self.session_id = uuid.uuid4().hex
+        self._token = uuid.uuid4().hex
+        self._session_lock: Optional[Path] = None
+        self._cdp_lock: Optional[Path] = None
+        self._proc: Optional[subprocess.Popen] = None
+        self._stdout_q: "queue.Queue[Optional[dict[str, Any]]]" = queue.Queue()
+        self._stderr_chunks: list[str] = []
+        self._stderr_lock = threading.Lock()
+        self._threads: list[threading.Thread] = []
+        self._events: list[dict[str, Any]] = []
+        self._request_seq = 0
+        self._startup_error: Optional[tuple[str, str]] = None
+        self._summary: dict[str, Any] = {
+            "mode": "single",
+            "session_id": self.session_id,
+            "launch_count": 0,
+            "closed": False,
+        }
+        self._closed = False
+
+    def __enter__(self) -> "MCWebTopicSession":
+        return self
+
+    def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
+        self.close()
+
+    def _base_diagnostics(self, platform: str, timeout_seconds: int) -> dict[str, Any]:
+        return {
+            "platform": str(platform),
+            "adapter_version": MEDIACRAWLER_ADAPTER_VERSION,
+            "parser_version": f"mc_{platform}_v{MEDIACRAWLER_ADAPTER_VERSION}",
+            "mc_revision": detect_revision(self.project_root),
+            "headless": self.headless,
+            "timeout_seconds": int(timeout_seconds),
+            "cdp_port": self.cdp_port,
+            "returncode": None,
+            "events": [],
+            "browser_session": self.summary(),
+        }
+
+    def _read_stdout(self) -> None:
+        assert self._proc is not None and self._proc.stdout is not None
+        try:
+            for line in self._proc.stdout:
+                try:
+                    message = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(message, dict):
+                    continue
+                if message.get("protocol_version") != MC_WEB_TOPIC_PROTOCOL_VERSION:
+                    continue
+                self._stdout_q.put(message)
+        finally:
+            self._stdout_q.put(None)
+
+    def _read_stderr(self) -> None:
+        assert self._proc is not None and self._proc.stderr is not None
+        try:
+            for line in self._proc.stderr:
+                with self._stderr_lock:
+                    self._stderr_chunks.append(line)
+        except Exception:
+            pass
+
+    def _stderr_tail(self) -> str:
+        with self._stderr_lock:
+            return _tail(_redact("".join(self._stderr_chunks)), MC_LOGIN_DIAG_TAIL_CHARS)
+
+    def _send(self, payload: dict[str, Any]) -> None:
+        if self._proc is None or self._proc.stdin is None:
+            raise RuntimeError("MediaCrawler session is not running")
+        self._proc.stdin.write(
+            json.dumps(
+                {"protocol_version": MC_WEB_TOPIC_PROTOCOL_VERSION, **payload},
+                ensure_ascii=False,
+            )
+            + "\n"
+        )
+        self._proc.stdin.flush()
+        _touch_named_lock(self._session_lock)
+
+    def _wait_message(
+        self,
+        message_type: str,
+        *,
+        timeout_seconds: int,
+        request_id: Any = None,
+    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        deadline = time.monotonic() + max(int(timeout_seconds), 1)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None, f"timed out waiting for {message_type}"
+            try:
+                message = self._stdout_q.get(timeout=min(remaining, 1.0))
+            except queue.Empty:
+                if self._proc is not None and self._proc.poll() is not None:
+                    return None, "MediaCrawler session process exited"
+                continue
+            if message is None:
+                return None, "MediaCrawler session stdout closed"
+            _touch_named_lock(self._session_lock)
+            kind = str(message.get("type") or "")
+            if kind == "progress":
+                self._events.append(message)
+                if self.notify is not None:
+                    with contextlib.suppress(Exception):
+                        self.notify(message)
+                continue
+            if kind == "fatal":
+                return None, str(message.get("message") or "session fatal error")
+            if kind == "session_closed":
+                return None, "MediaCrawler session closed"
+            if kind == "protocol_error":
+                if request_id is None or message.get("request_id") == request_id:
+                    return None, str(message.get("message") or "protocol error")
+                continue
+            if kind == message_type and (
+                request_id is None or message.get("request_id") == request_id
+            ):
+                return message, None
+            if self._proc is not None and self._proc.poll() is not None:
+                return None, "MediaCrawler session process exited"
+
+    def _start(self) -> None:
+        root = resolve_root(self.project_root)
+        ok, reason = preflight(self.project_root)
+        if not ok:
+            self._startup_error = ("NETWORK_ERROR", reason)
+            return
+        script_path = root / MC_WEB_TOPIC_SESSION_SCRIPT
+        if not script_path.is_file():
+            self._startup_error = (
+                "NETWORK_ERROR",
+                f"{MC_WEB_TOPIC_SESSION_SCRIPT} 不存在({root});本地 MC 检出版本过旧",
+            )
+            return
+
+        self._session_lock = _acquire_named_lock(
+            self.lock_dir,
+            MC_WEB_TOPIC_SESSION_LOCK,
+            self.lock_stale_seconds,
+            self._token,
+        )
+        if self._session_lock is None:
+            self._startup_error = (
+                "NETWORK_ERROR",
+                "MediaCrawler busy: another single-browser web topic session is active",
+            )
+            self._summary["lock_busy"] = True
+            return
+        self._cdp_lock = acquire_cdp_lock(
+            self.lock_dir, self.cdp_port, self.lock_stale_seconds
+        )
+        if self._cdp_lock is None:
+            self._startup_error = (
+                "NETWORK_ERROR",
+                f"MediaCrawler busy: another task holds the CDP lock (port {self.cdp_port})",
+            )
+            self._summary["cdp_lock_busy"] = True
+            _release_named_lock(self._session_lock, self._token)
+            self._session_lock = None
+            return
+
+        cmd = [
+            str(_resolve_python_exe(root)),
+            MC_WEB_TOPIC_SESSION_SCRIPT,
+            "--parent-pid",
+            str(os.getpid()),
+        ]
+        try:
+            self._proc = subprocess.Popen(
+                cmd,
+                cwd=str(root),
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+            )
+        except OSError as exc:
+            self._startup_error = ("NETWORK_ERROR", f"MediaCrawler session launch failed: {exc}")
+            return
+
+        self._threads = [
+            threading.Thread(target=self._read_stdout, daemon=True),
+            threading.Thread(target=self._read_stderr, daemon=True),
+        ]
+        for thread in self._threads:
+            thread.start()
+        try:
+            self._send(
+                {
+                    "type": "init",
+                    "session_id": self.session_id,
+                    "platform_chain": list(self.platform_chain),
+                    "cdp_port": self.cdp_port,
+                    "headless": self.headless,
+                    "save_root": self.save_root,
+                }
+            )
+            ready, error = self._wait_message(
+                "ready", timeout_seconds=self.startup_timeout_seconds
+            )
+        except (OSError, RuntimeError) as exc:
+            ready, error = None, str(exc)
+        if error is not None or ready is None:
+            self._startup_error = (
+                "NETWORK_ERROR",
+                f"MediaCrawler single-browser session startup failed: {error}",
+            )
+            self._summary["startup_error"] = True
+            return
+        self._summary.update(
+            {
+                key: value
+                for key, value in ready.items()
+                if key not in ("type", "protocol_version")
+            }
+        )
+        self._summary["startup_error"] = False
+
+    def _next_request_id(self) -> int:
+        self._request_seq += 1
+        return self._request_seq
+
+    def _command(
+        self,
+        *,
+        command: str,
+        platform: str,
+        timeout_seconds: int,
+        payload: Optional[dict[str, Any]] = None,
+    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        if self._startup_error is not None:
+            return None, self._startup_error[1]
+        request_id = self._next_request_id()
+        self._events = []
+        message = {
+            "type": "command",
+            "request_id": request_id,
+            "command": command,
+            "platform": platform,
+            "timeout_seconds": max(int(timeout_seconds), 1),
+            **(payload or {}),
+        }
+        try:
+            self._send(message)
+        except (OSError, RuntimeError) as exc:
+            self._startup_error = ("NETWORK_ERROR", str(exc))
+            return None, str(exc)
+        result, error = self._wait_message(
+            "result",
+            request_id=request_id,
+            timeout_seconds=max(int(timeout_seconds) + 15, 30),
+        )
+        if error is not None or result is None:
+            self._startup_error = ("NETWORK_ERROR", error or "missing command result")
+        return result, error
+
+    def verify_login(
+        self,
+        *,
+        platform: str,
+        timeout_seconds: int,
+        interactive: bool = True,
+        on_event: Optional[Callable[[dict[str, Any]], None]] = None,
+    ) -> tuple[str, Optional[str], str, dict[str, Any]]:
+        if on_event is not None:
+            self.notify = on_event
+        diagnostics = self._base_diagnostics(platform, timeout_seconds)
+        diagnostics["interactive"] = bool(interactive)
+        diagnostics["login_attempted"] = False
+        if self._startup_error is not None:
+            return (
+                MC_LOGIN_STATE_CHECK_ERROR,
+                self._startup_error[0],
+                self._startup_error[1],
+                diagnostics,
+            )
+        result, error = self._command(
+            command="verify_login",
+            platform=platform,
+            timeout_seconds=timeout_seconds,
+            payload={"interactive": bool(interactive)},
+        )
+        diagnostics["events"] = [str(item.get("event") or "") for item in self._events]
+        diagnostics["stderr_tail"] = self._stderr_tail()
+        diagnostics["browser_session"] = self.summary()
+        if error is not None or result is None:
+            return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", error or "missing result", diagnostics
+        if str(result.get("platform") or "") != str(platform):
+            return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", "login check platform mismatch", diagnostics
+        state = str(result.get("state") or "")
+        if state not in MC_LOGIN_STATES:
+            return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", "login check protocol state invalid", diagnostics
+        diagnostics["login_attempted"] = bool(result.get("login_attempted"))
+        diagnostics["elapsed_ms"] = int(result.get("elapsed_ms") or 0)
+        diagnostics["login_state_detail"] = str(result.get("detail") or "")[:500]
+        message = str(result.get("detail") or "")
+        if state == MC_LOGIN_STATE_LOGGED_IN:
+            return state, None, message, diagnostics
+        if state == MC_LOGIN_STATE_NOT_LOGGED_IN:
+            return state, "AUTH_REQUIRED", message, diagnostics
+        return state, "NETWORK_ERROR", message, diagnostics
+
+    def search_notes(
+        self,
+        *,
+        query: str,
+        max_results: int,
+        platform: str,
+        timeout_seconds: int,
+    ) -> tuple[list[dict[str, Any]], Optional[str], str, dict[str, Any]]:
+        submitted_query = normalize_query(query)
+        diagnostics = self._base_diagnostics(platform, timeout_seconds)
+        diagnostics.update(
+            {
+                "query_submitted": submitted_query,
+                "output_file": None,
+                "swept_runs": 0,
+                "raw_dir_deleted": False,
+            }
+        )
+        if self._startup_error is not None:
+            return [], self._startup_error[0], self._startup_error[1], diagnostics
+
+        save_root_path = resolve_root(self.save_root)
+        diagnostics["swept_runs"] = sweep_stale_runs(save_root_path)
+        stamp = _dt.datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        run_dir = save_root_path / stamp
+        diagnostics["run_id"] = stamp
+        output_platform = MC_OUTPUT_DIR_BY_PLATFORM.get(str(platform), str(platform))
+        result, error = self._command(
+            command="search",
+            platform=platform,
+            timeout_seconds=timeout_seconds,
+            payload={
+                "query": submitted_query,
+                "max_results": max(int(max_results), 1),
+                "run_dir": str(run_dir),
+            },
+        )
+        diagnostics["events"] = [str(item.get("event") or "") for item in self._events]
+        diagnostics["stderr_tail"] = self._stderr_tail()
+        diagnostics["browser_session"] = self.summary()
+        if self._proc is not None:
+            diagnostics["returncode"] = self._proc.poll()
+        if error is not None or result is None:
+            proc = subprocess.CompletedProcess(
+                getattr(self._proc, "args", []),
+                self._proc.poll() if self._proc is not None else None,
+                "",
+                self._stderr_tail(),
+            )
+            _persist_failure_evidence(run_dir, run_dir / output_platform / "json", proc, diagnostics)
+            return [], "NETWORK_ERROR", error or "missing search result", diagnostics
+        diagnostics["elapsed_ms"] = int(result.get("elapsed_ms") or 0)
+        if not result.get("ok"):
+            error_code = str(result.get("error_code") or "NETWORK_ERROR")
+            if error_code not in ("NETWORK_ERROR", "AUTH_REQUIRED", "PARSE_ERROR", "NO_RESULTS"):
+                if error_code == "SESSION_LOST":
+                    self._startup_error = ("NETWORK_ERROR", "browser session disconnected")
+                error_code = "NETWORK_ERROR"
+            proc = subprocess.CompletedProcess(
+                getattr(self._proc, "args", []),
+                0,
+                "",
+                self._stderr_tail(),
+            )
+            _persist_failure_evidence(run_dir, run_dir / output_platform / "json", proc, diagnostics)
+            if result.get("timeout"):
+                diagnostics["timeout"] = True
+            return [], error_code, str(result.get("message") or error_code), diagnostics
+
+        diagnostics["returncode"] = 0
+        proc = subprocess.CompletedProcess(
+            getattr(self._proc, "args", []), 0, "", self._stderr_tail()
+        )
+        records, read_error, read_message = _read_search_output(
+            run_dir=run_dir,
+            output_platform=output_platform,
+            diagnostics=diagnostics,
+            proc=proc,
+        )
+        if read_error is not None:
+            return [], read_error, read_message, diagnostics
+        return records, None, "", diagnostics
+
+    def summary(self) -> dict[str, Any]:
+        return {
+            **self._summary,
+            "closed": self._closed,
+            "startup_error": self._startup_error is not None,
+        }
+
+    def close(self) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        started = time.monotonic()
+        if self._proc is not None:
+            with contextlib.suppress(OSError, RuntimeError):
+                self._send({"type": "close"})
+            with contextlib.suppress(Exception):
+                self._wait_message("session_closed", timeout_seconds=15)
+            with contextlib.suppress(OSError):
+                if self._proc.stdin is not None:
+                    self._proc.stdin.close()
+            try:
+                self._proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                _kill_process_tree(self._proc.pid)
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    self._proc.wait(timeout=10)
+            for pipe in (self._proc.stdout, self._proc.stderr):
+                with contextlib.suppress(Exception):
+                    pipe.close()
+            for thread in self._threads:
+                thread.join(timeout=2)
+            if self._summary.get("launch_count"):
+                root = resolve_root(self.project_root)
+                python_exe = _resolve_python_exe(root)
+                if python_exe is not None:
+                    with contextlib.suppress(Exception):
+                        _run_subprocess(
+                            [
+                                str(python_exe),
+                                MC_WEB_TOPIC_SESSION_SCRIPT,
+                                "--parent-pid",
+                                str(os.getpid()),
+                                "--cleanup-profile",
+                            ],
+                            cwd=str(root),
+                            timeout_seconds=20,
+                        )
+        self._summary["closed"] = True
+        self._summary["cleanup_ms"] = int((time.monotonic() - started) * 1000)
+        _release_named_lock(self._session_lock, self._token)
+        release_cdp_lock(self._cdp_lock)
+        self._session_lock = None
+        self._cdp_lock = None
+
+
+def open_web_topic_session(
+    *,
+    platform_chain: tuple[str, ...],
+    project_root: str,
+    save_root: str,
+    cdp_port: int = 9222,
+    headless: bool = False,
+    lock_dir: Optional[Path] = None,
+    notify: Optional[Callable[[dict[str, Any]], None]] = None,
+    startup_timeout_seconds: int = 420,
+    lock_stale_seconds: int = 7200,
+) -> MCWebTopicSession:
+    session = MCWebTopicSession(
+        platform_chain=platform_chain,
+        project_root=project_root,
+        save_root=save_root,
+        cdp_port=cdp_port,
+        headless=headless,
+        lock_dir=lock_dir,
+        notify=notify,
+        startup_timeout_seconds=startup_timeout_seconds,
+        lock_stale_seconds=lock_stale_seconds,
+    )
+    session._start()
+    return session

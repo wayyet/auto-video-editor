@@ -162,6 +162,106 @@ def append_error(
 
 
 # ---------------------------------------------------------------------------
+# 节点观测事件:业务结果与 LangGraph 生命周期分离(2026-11-29)
+# ---------------------------------------------------------------------------
+_BUSINESS_RESULT_OUTCOMES = frozenset(
+    {"ok", "business_failed", "degraded", "no_results", "skipped"}
+)
+_SENSITIVE_QUERY_KEY_RE = re.compile(
+    r"(?i)([?&](?:api[_-]?key|access[_-]?token|token|auth|authorization|password|"
+    r"passwd|pwd|secret|cookie|session|sig|signature|credential)=)[^&\s]+"
+)
+
+
+def emit_node_monitor_event(
+    node_id: str,
+    *,
+    monitor_event: str,
+    detail: dict[str, Any] | None = None,
+    waiting_kind: str | None = None,
+) -> None:
+    """经 LangGraph custom stream 上报节点级观测事件。
+
+    观测通道失败绝不能影响主流程:图运行时外 ``get_stream_writer()`` 会抛
+    ``RuntimeError``,任何异常均在此吞掉。调用方只应传白名单字段。
+    """
+    payload: dict[str, Any] = {
+        "monitor_event": str(monitor_event or "custom"),
+        "node_id": str(node_id),
+        "detail": detail if isinstance(detail, dict) else {},
+    }
+    if waiting_kind:
+        payload["waiting_kind"] = str(waiting_kind)
+    try:
+        from langgraph.config import get_stream_writer
+
+        writer = get_stream_writer()
+        if callable(writer):
+            writer(payload)
+    except Exception:  # noqa: BLE001 — 观测通道失败不阻断工作流
+        pass
+
+
+def _business_message(message: object) -> str:
+    """业务事件消息脱敏限长;不承载 query、完整 diagnostics 或原始响应。"""
+    text = str(message or "")
+    text = re.sub(r"(?i)(https?://)[^/\s@]+@", r"\1", text)
+    text = _SENSITIVE_QUERY_KEY_RE.sub(r"\1<redacted>", text)
+    text = "".join(" " if ord(ch) < 32 else ch for ch in text)
+    return text.strip()[:_DIAG_BUSINESS_MESSAGE_MAX]
+
+
+#: 业务事件消息上限(与检索产物 message 的展示预算一致,避免 SSE 大对象)。
+_DIAG_BUSINESS_MESSAGE_MAX = 300
+
+
+def emit_web_topic_business_result(
+    node_id: str,
+    result: object,
+    *,
+    cache_hit: bool = False,
+    artifact_written: bool = True,
+    message: str | None = None,
+) -> None:
+    """从检索产物推导白名单业务结果并发射 ``business_result``。
+
+    规则顺序:写盘失败 → 显式跳过 → 业务失败 → 无结果 → 回退降级 → 成功。
+    ``cache_hit`` 只改变审计字段,不掩盖原产物的 ``error_code`` / ``fallback``。
+    """
+    doc = result if isinstance(result, dict) else {}
+    status = str(doc.get("status") or "").lower()
+    error_code = str(doc.get("error_code") or "").strip().upper()
+    if not artifact_written:
+        outcome = "business_failed"
+        error_code = error_code or "ARTIFACT_WRITE_FAILED"
+        if message is None:
+            message = "本轮检索产物写入失败"
+    elif status == "skipped":
+        outcome = "skipped"
+    elif status == "failed" or (error_code and error_code != "NO_RESULTS"):
+        outcome = "business_failed"
+    elif status == "no_results" or error_code == "NO_RESULTS":
+        outcome = "no_results"
+    elif doc.get("fallback") or doc.get("platform_fallback"):
+        outcome = "degraded"
+    else:
+        outcome = "ok"
+
+    detail: dict[str, Any] = {"outcome": outcome}
+    if error_code:
+        detail["error_code"] = error_code[:64]
+    raw_message = message if message is not None else doc.get("message")
+    if raw_message:
+        detail["message"] = _business_message(raw_message)
+    provider = str(doc.get("provider") or "").strip()
+    if provider:
+        detail["provider"] = provider[:64]
+    if cache_hit or status == "cache_hit":
+        detail["cache_hit"] = True
+    emit_node_monitor_event(node_id, monitor_event="business_result", detail=detail)
+
+
+# ---------------------------------------------------------------------------
 # 产物读盘(原 node_plan_timeline_pro / node_plan_timeline_ai_transition 各存一份)
 # ---------------------------------------------------------------------------
 def _read_json_artifact(
@@ -567,6 +667,8 @@ __all__ = [
     "_resolve_outputs_root",
     "append_status_tag",
     "append_error",
+    "emit_node_monitor_event",
+    "emit_web_topic_business_result",
     "_read_json_artifact",
     "_read_groups",
     "_read_media",

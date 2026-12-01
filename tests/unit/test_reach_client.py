@@ -14,6 +14,7 @@ import json
 
 import pytest
 
+from config import _validate_reach_endpoint as validate_config_endpoint
 from storyline_capabilities import reach_client
 from storyline_capabilities.reach_client import (
     REACH_ADAPTER_VERSION,
@@ -232,6 +233,48 @@ def test_search_timeout_maps_to_network_error(monkeypatch: pytest.MonkeyPatch) -
     monkeypatch.setattr(reach_client, "_call_reach_search", fake_call)
     _, error_code, message, _ = search_via_reach(**_ARGS)
     assert error_code == "NETWORK_ERROR" and "timed out" in message
+
+
+def test_search_invalid_url_keeps_specific_sanitized_diagnostics(monkeypatch: pytest.MonkeyPatch) -> None:
+    import httpx
+
+    def fake_call(**kwargs):
+        raise httpx.InvalidURL("Invalid URL component 'port'")
+
+    monkeypatch.setattr(reach_client, "_call_reach_search", fake_call)
+    endpoint = "http://user:pass@127.0.0.1:8765/mcp?token=secret&safe=1"
+    _, error_code, message, diag = search_via_reach(**{**_ARGS, "endpoint": endpoint})
+
+    assert error_code == "NETWORK_ERROR"
+    assert "InvalidURL" in message and "port" in message
+    transport = diag["transport_error"]
+    assert transport["type"] == "InvalidURL"
+    assert "port" in transport["message"]
+    assert "user:pass" not in transport["endpoint"]
+    assert "secret" not in transport["endpoint"]
+    assert "<redacted>" in transport["endpoint"]
+    assert "safe=1" in transport["endpoint"]
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "component"),
+    [
+        ("http://127.0.0.1:bad/mcp", "port"),
+        ("http://[::1/mcp", "url"),
+        ("http://127.0.0.1:8765/m cp", "whitespace"),
+        ("http://127.0.0.1:8765/%zz", "encoding"),
+        ("http://", "hostname"),
+    ],
+)
+def test_reach_endpoint_validation_reports_component_without_raw_url(
+    endpoint: str, component: str
+) -> None:
+    for validate in (reach_client._validate_reach_endpoint, validate_config_endpoint):
+        with pytest.raises(ValueError) as exc_info:
+            validate(endpoint)
+        message = str(exc_info.value)
+        assert f"component={component}" in message
+        assert endpoint not in message
 
 
 def test_search_rpc_error_maps_to_tool_error(monkeypatch: pytest.MonkeyPatch) -> None:

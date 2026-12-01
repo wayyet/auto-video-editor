@@ -22,6 +22,7 @@ import {
   legacyLayoutKey,
   mainLayoutKey,
   normalizeMainGraph,
+  nodeStatusPresentation,
 } from "../static/workflow_monitor.mjs";
 import { getLayoutCacheKey } from "../static/workflow_layout.mjs";
 
@@ -81,6 +82,56 @@ test("resumed 从等待转回执行中", () => {
   assert.equal(s.nodes.cp.status, NODE_STATUS.RUNNING);
   assert.equal(s.nodes.cp.resumed, true);
   assert.equal(s.nodes.cp.waitingKind, null);
+});
+
+test("业务结果追加警告但不改变 done 计数与边投影", () => {
+  const s = createMonitorState();
+  applyEvent(s, ev("node.started", { id: 1, node_id: "search" }));
+  applyEvent(s, ev("node.succeeded", {
+    id: 2,
+    node_id: "search",
+    payload: {
+      duration_ms: 12,
+      summary: {
+        business_result: {
+          outcome: "business_failed",
+          error_code: "IRRELEVANT_RESULTS",
+          message: "0/10",
+        },
+      },
+    },
+  }));
+
+  assert.equal(s.nodes.search.status, NODE_STATUS.DONE);
+  assert.equal(s.nodes.search.businessOutcome, "business_failed");
+  assert.equal(s.nodes.search.businessDetail.error_code, "IRRELEVANT_RESULTS");
+  assert.deepEqual(nodeStatusPresentation(NODE_STATUS.DONE, "business_failed"), {
+    label: "已完成·业务失败",
+    warning: true,
+  });
+  assert.deepEqual(nodeStatusPresentation(NODE_STATUS.DONE, "degraded"), {
+    label: "已完成·降级",
+    warning: true,
+  });
+  assert.deepEqual(nodeStatusPresentation(NODE_STATUS.DONE, "no_results"), {
+    label: "已完成·无结果",
+    warning: true,
+  });
+  assert.deepEqual(nodeStatusPresentation(NODE_STATUS.DONE, "skipped"), {
+    label: "已完成·已跳过",
+    warning: true,
+  });
+  assert.equal(computeCounts(s).done, 1);
+  const { traversed } = edgeStates([{ id: "search->END", from: "search", to: "END" }], s);
+  assert.equal(traversed.has("search->END"), false, "未完成运行仍不提前点亮 END");
+
+  applyEvent(s, ev("node.retrying", { id: 3, node_id: "search", attempt: 2 }));
+  assert.equal(s.nodes.search.businessOutcome, null);
+  assert.equal(s.nodes.search.businessDetail, null);
+  assert.deepEqual(nodeStatusPresentation(NODE_STATUS.RETRYING, "business_failed"), {
+    label: "重试中",
+    warning: false,
+  });
 });
 
 // ---------------------------------------------------------------------------

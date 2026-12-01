@@ -26,6 +26,8 @@ from nodes.storyline._common import (
     append_error,
     append_status_tag,
     build_web_topic_query,
+    emit_node_monitor_event,
+    emit_web_topic_business_result,
 )
 from storyline_capabilities.mediacrawler_client import (
     detect_revision,
@@ -76,25 +78,12 @@ PLATFORM_FALLBACK_STATUS_TAG = "storyline_search_web_topic_fallback_platform"
 
 
 def _emit_monitor_event(event: str, *, detail: dict | None = None) -> None:
-    """经 LangGraph custom stream 上报节点级观测事件(runner 归一为 node.progress)。
-
-    node_05_generate_draft 同款先例:图运行时外调用 get_stream_writer() 会
-    RuntimeError —— 观测事件绝不影响主流程,任何异常吞掉。
-    """
-    try:
-        from langgraph.config import get_stream_writer
-
-        writer = get_stream_writer()
-        if callable(writer):
-            writer(
-                {
-                    "monitor_event": "progress",
-                    "node_id": "storyline_search_web_topic",
-                    "detail": {"event": event, **(detail or {})},
-                }
-            )
-    except Exception:  # noqa: BLE001 — 观测通道失败不阻断工作流
-        pass
+    """经 LangGraph custom stream 上报节点级进度(runner 归一为 node.progress)。"""
+    emit_node_monitor_event(
+        "storyline_search_web_topic",
+        monitor_event="progress",
+        detail={"event": event, **(detail or {})},
+    )
 
 
 def _notify_login_gate(event: dict) -> None:
@@ -173,17 +162,19 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "search_web_topic.json"
 
+    def _skip() -> dict:
+        emit_web_topic_business_result(
+            "storyline_search_web_topic", {"status": "skipped"}
+        )
+        return {"status_log": append_status_tag(state, SKIPPED_STATUS_TAG)}
+
     # 2026-11-14 依赖约简阶段5:节点每轮必跑(不踩 D10),开关关闭或检索词为空
     # 在节点内部软跳过 —— 只落标签,不发网络请求、不写产物(§9 方案 1)。
     if not config.STORYLINE_ENABLE_WEB_TOPIC:
-        return {
-            "status_log": append_status_tag(state, SKIPPED_STATUS_TAG),
-        }
+        return _skip()
     query = build_web_topic_query(state)
     if not query:
-        return {
-            "status_log": append_status_tag(state, SKIPPED_STATUS_TAG),
-        }
+        return _skip()
 
     # 2026-11-19 审查修订版 P2-01/P2-03:引擎/代理/诊断开关由 config 决定
     # (进程启动时读取,改后须重启进程;§5.1-5)。google_html 强制 socks5h://
@@ -213,6 +204,7 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             "save_root": str(out_dir / "web_topic_mc"),
             "timeout_seconds": int(config.STORYLINE_WEB_TOPIC_MC_TIMEOUT),
             "headless": bool(config.STORYLINE_WEB_TOPIC_MC_HEADLESS),
+            "browser_session_mode": "single",
             "mc_revision": mc_revision,
             # 第10期审查修订版 §4.4:登录预检闸门配置与进度回调透传
             "login_gate_enabled": bool(config.STORYLINE_WEB_TOPIC_MC_LOGIN_GATE),
@@ -232,9 +224,7 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         query = normalize_query(query)
         if not query:
             # 规整后为空(如检索词全由逗号/空白组成)→ 与空检索词同款软跳过
-            return {
-                "status_log": append_status_tag(state, SKIPPED_STATUS_TAG),
-            }
+            return _skip()
     # query_hash 在检索词最终定形(含 MC 逗号规整)之后计算:必须与能力层
     # 按同一 query 文本计算,否则 QA 重试缓存永远对不上。
     query_hash = hashlib.sha256(query.encode("utf-8")).hexdigest()
@@ -254,6 +244,9 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             out_path.write_text(
                 json.dumps(cached, ensure_ascii=False, default=str), encoding="utf-8"
             )
+            emit_web_topic_business_result(
+                "storyline_search_web_topic", cached, cache_hit=True
+            )
             return {
                 "storyline_web_topic_artifact": str(out_path),
                 "status_log": append_status_tag(state, *_status_tags_for(cached)),
@@ -269,6 +262,15 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             provider_options=provider_options,
         )
     except Exception as e:  # noqa: BLE001
+        emit_web_topic_business_result(
+            "storyline_search_web_topic",
+            {
+                "status": "failed",
+                "error_code": "TOOL_EXECUTION_FAILED",
+                "provider": engine,
+            },
+            message=type(e).__name__,
+        )
         return {
             "error_log": [
                 *list(state.get("error_log", []) or []),
@@ -298,6 +300,7 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
     out_path.write_text(
         json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8"
     )
+    emit_web_topic_business_result("storyline_search_web_topic", result)
 
     # 2026-11-10 阶段2:成功 / 无结果 / 失败三类分别落固定标签,error_log 只记失败。
     # 2026-11-20 审查阶段4:MC 回退 Bing 成功=检索成功(不标 failed),但追加

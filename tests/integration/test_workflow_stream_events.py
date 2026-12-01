@@ -141,6 +141,27 @@ def _handshake_graph() -> Any:
     return g.compile(checkpointer=InMemorySaver())
 
 
+def _node_business_result(state: dict) -> dict:
+    _writer()({
+        "monitor_event": "business_result",
+        "node_id": "search",
+        "detail": {
+            "outcome": "business_failed",
+            "error_code": "NETWORK_ERROR",
+            "message": "endpoint down",
+        },
+    })
+    return {"seen": ["search"]}
+
+
+def _business_result_graph() -> Any:
+    g = StateGraph(ProbeState)
+    g.add_node("search", _node_business_result)
+    g.add_edge(START, "search")
+    g.add_edge("search", END)
+    return g.compile(checkpointer=InMemorySaver())
+
+
 class LeakState(TypedDict, total=False):
     # 泄漏测试专用 schema:白名单外键必须真实存在于 state 才能进节点返回增量
     video_input_paths: list[str]
@@ -368,6 +389,32 @@ async def test_custom_waiting_event(isolated_postgres_db, monkeypatch) -> None:
     idx = {f"{e['event_type']}:{e['node_id']}": i for i, e in enumerate(events)}
     assert idx["node.waiting_input:custom_handshake"] < idx["node.succeeded:custom_handshake"]
     assert _types(events)[-1] == "run.completed"
+
+
+async def test_business_result_survives_event_store_without_node_failure(
+    isolated_postgres_db, monkeypatch
+) -> None:
+    _isolate_event_store(monkeypatch, isolated_postgres_db())
+    events: list[dict] = []
+    await run_with_events(
+        _business_result_graph(), {}, {"configurable": {"thread_id": "t-business"}},
+        on_event=events.append,
+    )
+
+    succeeded = _by_type(events, "node.succeeded")
+    assert len(succeeded) == 1
+    assert succeeded[0]["payload"]["summary"]["business_result"] == {
+        "outcome": "business_failed",
+        "error_code": "NETWORK_ERROR",
+        "message": "endpoint down",
+    }
+    assert not _by_type(events, "node.failed")
+    assert _types(events)[-1] == "run.completed"
+
+    from monitoring.workflow_event_store import fetch_events_after
+
+    stored = _by_type(fetch_events_after("t-business"), "node.succeeded")
+    assert stored[0]["payload"]["summary"]["business_result"]["outcome"] == "business_failed"
 
 
 # ---------------------------------------------------------------------------

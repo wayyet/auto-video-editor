@@ -98,6 +98,19 @@ def _state(tmp_path: Path, **extra: Any) -> dict:
     return state
 
 
+def _capture_business_events(monkeypatch) -> list[dict]:
+    events: list[dict] = []
+
+    def capture(node_id, *, monitor_event, detail=None, waiting_kind=None):
+        if monitor_event == "business_result":
+            events.append({"node_id": node_id, "detail": detail or {}})
+
+    monkeypatch.setattr(
+        "nodes.storyline._common.emit_node_monitor_event", capture
+    )
+    return events
+
+
 _EN_QUERY = "Portable power station review"
 
 
@@ -131,6 +144,7 @@ def test_node_en_success_writes_artifact_and_state(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(_EN_QUERY))
     monkeypatch.setattr(node_mod, "cap_topic", _fake_cap(captured, _ok_cap_result(_EN_QUERY)))
     _patch_en_config(monkeypatch)
+    events = _capture_business_events(monkeypatch)
 
     out = storyline_search_web_topic_en_node(_state(tmp_path))
 
@@ -149,6 +163,10 @@ def test_node_en_success_writes_artifact_and_state(tmp_path, monkeypatch) -> Non
     # 中文线零改动:不写中文键/中文标签
     assert "storyline_web_topic_artifact" not in out
     assert not any("search_web_topic_skipped" in t for t in out["status_log"])
+    assert events == [{
+        "node_id": "storyline_search_web_topic_en",
+        "detail": {"outcome": "ok", "provider": "reach_mcp"},
+    }]
 
 
 # ---------------------------------------------------------------------------
@@ -159,6 +177,7 @@ def test_node_en_disabled_writes_skipped_artifact(tmp_path, monkeypatch) -> None
     captured: dict = {}
     monkeypatch.setattr(node_mod, "cap_topic", _fake_cap(captured))
     _patch_en_config(monkeypatch, enabled=False)
+    events = _capture_business_events(monkeypatch)
 
     out = storyline_search_web_topic_en_node(_state(tmp_path))
 
@@ -166,6 +185,14 @@ def test_node_en_disabled_writes_skipped_artifact(tmp_path, monkeypatch) -> None
     doc = _read_artifact(tmp_path)
     assert doc["status"] == "skipped"
     assert out["status_log"][-1] == "storyline_search_web_topic_en_skipped"
+    assert events == [{
+        "node_id": "storyline_search_web_topic_en",
+        "detail": {
+            "outcome": "skipped",
+            "message": "英文线开关关闭(STORYLINE_ENABLE_WEB_TOPIC_EN=false)",
+            "provider": "reach_mcp",
+        },
+    }]
 
 
 def test_node_en_stub_translation_skips(tmp_path, monkeypatch) -> None:
@@ -266,6 +293,39 @@ def test_node_en_cache_hit(tmp_path, monkeypatch) -> None:
     assert out["status_log"][-1] == "storyline_search_web_topic_en_done"
 
 
+def test_node_en_failed_cache_hit_still_emits_business_failure(tmp_path, monkeypatch) -> None:
+    path = _seed_ok_cache(tmp_path)
+    doc = json.loads(path.read_text(encoding="utf-8"))
+    doc.update({
+        "status": "failed",
+        "error_code": "NETWORK_ERROR",
+        "message": "cached failure",
+        "search_web_topic": [],
+    })
+    path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    captured: dict = {}
+    monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(_EN_QUERY))
+    monkeypatch.setattr(node_mod, "cap_topic", _fake_cap(captured, _ok_cap_result(_EN_QUERY)))
+    _patch_en_config(monkeypatch)
+    events = _capture_business_events(monkeypatch)
+
+    out = storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_web_topic_en_artifact=str(path))
+    )
+
+    assert captured == {}
+    assert out["status_log"][-1] == "storyline_search_web_topic_en_failed"
+    assert events == [{
+        "node_id": "storyline_search_web_topic_en",
+        "detail": {
+            "outcome": "business_failed",
+            "error_code": "NETWORK_ERROR",
+            "message": "cached failure",
+            "cache_hit": True,
+        },
+    }]
+
+
 def test_node_en_force_refresh_bypasses_cache(tmp_path, monkeypatch) -> None:
     path = _seed_ok_cache(tmp_path)
     captured: dict = {}
@@ -310,6 +370,7 @@ def test_node_en_capability_failure_writes_failed_and_error_log(tmp_path, monkey
         _fake_cap(captured, {"status": "failed", "error_code": "NETWORK_ERROR", "message": "endpoint down", "search_web_topic": []}),
     )
     _patch_en_config(monkeypatch)
+    events = _capture_business_events(monkeypatch)
 
     out = storyline_search_web_topic_en_node(_state(tmp_path))
 
@@ -318,6 +379,14 @@ def test_node_en_capability_failure_writes_failed_and_error_log(tmp_path, monkey
     assert out["status_log"][-1] == "storyline_search_web_topic_en_failed"
     assert any("search_web_topic_en" in row for row in out["error_log"])
     assert "storyline_web_topic_artifact" not in out, "英文线失败不得触碰中文键"
+    assert events == [{
+        "node_id": "storyline_search_web_topic_en",
+        "detail": {
+            "outcome": "business_failed",
+            "error_code": "NETWORK_ERROR",
+            "message": "endpoint down",
+        },
+    }]
 
 
 def test_node_en_capability_exception_never_raises(tmp_path, monkeypatch) -> None:
@@ -327,12 +396,22 @@ def test_node_en_capability_exception_never_raises(tmp_path, monkeypatch) -> Non
     monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(_EN_QUERY))
     monkeypatch.setattr(node_mod, "cap_topic", boom)
     _patch_en_config(monkeypatch)
+    events = _capture_business_events(monkeypatch)
 
     out = storyline_search_web_topic_en_node(_state(tmp_path))
 
     doc = _read_artifact(tmp_path)
     assert doc["status"] == "failed" and doc["error_code"] == "TOOL_EXECUTION_FAILED"
     assert any("TOOL_EXECUTION_FAILED" in row for row in out["error_log"])
+    assert events == [{
+        "node_id": "storyline_search_web_topic_en",
+        "detail": {
+            "outcome": "business_failed",
+            "error_code": "TOOL_EXECUTION_FAILED",
+            "message": "RuntimeError",
+            "provider": "reach_mcp",
+        },
+    }]
 
 
 def test_node_en_artifact_write_failure_returns_tombstone(tmp_path, monkeypatch) -> None:
@@ -340,6 +419,7 @@ def test_node_en_artifact_write_failure_returns_tombstone(tmp_path, monkeypatch)
     monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(_EN_QUERY))
     monkeypatch.setattr(node_mod, "cap_topic", _fake_cap({}, _ok_cap_result(_EN_QUERY)))
     _patch_en_config(monkeypatch)
+    events = _capture_business_events(monkeypatch)
     # 让产物路径变成目录 → write_text 抛 IsADirectoryError(OSError 子类)
     (tmp_path / "out" / "storyline" / "search_web_topic_en.json").mkdir(parents=True)
 
@@ -348,6 +428,15 @@ def test_node_en_artifact_write_failure_returns_tombstone(tmp_path, monkeypatch)
     assert out["storyline_web_topic_en_artifact"] == ""
     assert out["status_log"][-1] == "storyline_search_web_topic_en_done"
     assert any("ARTIFACT_WRITE_FAILED" in row for row in out["error_log"])
+    assert events == [{
+        "node_id": "storyline_search_web_topic_en",
+        "detail": {
+            "outcome": "business_failed",
+            "error_code": "ARTIFACT_WRITE_FAILED",
+            "message": "本轮检索产物写入失败",
+            "provider": "reach_mcp",
+        },
+    }]
 
 
 # ---------------------------------------------------------------------------

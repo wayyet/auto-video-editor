@@ -431,3 +431,91 @@ def test_missing_thread_id_is_rejected_before_events() -> None:
         run_with_events_sync(_linear_graph(), {}, {"configurable": {}}, store=store)
 
     assert store.events == []
+
+
+# ---------------------------------------------------------------------------
+# 业务结果与节点生命周期分离:business_result 绑定到同 attempt 的 succeeded
+# ---------------------------------------------------------------------------
+def _business_adapter() -> tuple[Any, list[dict[str, Any]]]:
+    events: list[dict[str, Any]] = []
+
+    def emit(event_type: str, **kwargs: Any) -> None:
+        events.append({"event_type": event_type, **kwargs})
+
+    return workflow_runner.WorkflowStreamAdapter(emit), events
+
+
+def test_business_result_is_whitelisted_and_merged_into_node_succeeded() -> None:
+    adapter, events = _business_adapter()
+    adapter.handle_task_start({"id": "t1", "name": "search", "triggers": []})
+    adapter.handle_custom(
+        {
+            "monitor_event": "business_result",
+            "node_id": "search",
+            "detail": {
+                "outcome": "business_failed",
+                "error_code": "NETWORK_ERROR",
+                "message": "endpoint down",
+                "provider": "reach_mcp",
+                "cache_hit": True,
+                "query": "must-not-leak",
+            },
+        }
+    )
+    adapter.handle_task_end(
+        {"id": "t1", "name": "search", "result": {"status_log": ["failed"]}}
+    )
+
+    progress = _by_type(events, "node.progress")[0]
+    assert progress["payload"]["summary"] == {
+        "monitor_event": "business_result",
+        "outcome": "business_failed",
+        "error_code": "NETWORK_ERROR",
+        "message": "endpoint down",
+        "provider": "reach_mcp",
+        "cache_hit": True,
+    }
+    succeeded = _by_type(events, "node.succeeded")[0]
+    assert succeeded["payload"]["summary"]["business_result"] == {
+        "outcome": "business_failed",
+        "error_code": "NETWORK_ERROR",
+        "message": "endpoint down",
+        "provider": "reach_mcp",
+        "cache_hit": True,
+    }
+    assert not _by_type(events, "node.failed")
+
+
+def test_business_result_does_not_leak_across_retry_or_failed_attempt() -> None:
+    adapter, events = _business_adapter()
+    adapter.handle_task_start({"id": "t1", "name": "search", "triggers": []})
+    adapter.handle_custom(
+        {
+            "monitor_event": "business_result",
+            "node_id": "search",
+            "detail": {"outcome": "business_failed", "error_code": "OLD"},
+        }
+    )
+    adapter.handle_task_end({"id": "t1", "name": "search", "result": {}})
+    assert "business_result" in _by_type(events, "node.succeeded")[0]["payload"]["summary"]
+
+    adapter.handle_task_start({"id": "t2", "name": "search", "triggers": []})
+    adapter.handle_task_end({"id": "t2", "name": "search", "result": {}})
+    succeeded = _by_type(events, "node.succeeded")[-1]
+    assert succeeded["attempt"] == 2
+    assert "business_result" not in succeeded["payload"]["summary"]
+
+    adapter.handle_task_start({"id": "t3", "name": "search", "triggers": []})
+    adapter.handle_custom(
+        {
+            "monitor_event": "business_result",
+            "node_id": "search",
+            "detail": {"outcome": "business_failed", "error_code": "NEW"},
+        }
+    )
+    adapter.handle_task_end(
+        {"id": "t3", "name": "search", "error": {"ValueError": "boom"}}
+    )
+    adapter.handle_task_start({"id": "t4", "name": "search", "triggers": []})
+    adapter.handle_task_end({"id": "t4", "name": "search", "result": {}})
+    assert "business_result" not in _by_type(events, "node.succeeded")[-1]["payload"]["summary"]

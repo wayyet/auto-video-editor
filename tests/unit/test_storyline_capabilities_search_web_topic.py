@@ -602,6 +602,9 @@ def test_bing_unknown_structure_maps_to_parse_error(monkeypatch) -> None:
     res = search_web_topic(query="q", provider="bing_html")
     assert res["error_code"] == "PARSE_ERROR"
     assert res["status"] == "failed"
+    assert res["diagnostics"]["parser_anchor_count"] == 0
+    assert res["diagnostics"]["normalized_result_count"] == 0
+    assert res["diagnostics"]["debug_dump_written"] is False
 
 
 def test_bing_challenge_page_maps_to_provider_blocked(monkeypatch) -> None:
@@ -648,6 +651,7 @@ def test_bing_debug_dump_written_on_parse_error(monkeypatch, tmp_path) -> None:
         query="q", provider="bing_html", debug_dir=tmp_path
     )
     assert res["error_code"] == "PARSE_ERROR"
+    assert res["diagnostics"]["debug_dump_written"] is True
     dump = tmp_path / "search_web_topic_debug.txt"
     assert dump.exists()
     assert dump.stat().st_size <= cap_mod.WEB_TOPIC_DEBUG_MAX_BYTES
@@ -713,6 +717,11 @@ def test_bing_irrelevant_results_map_to_irrelevant_results(
     assert res["search_web_topic"] == []
     assert res["diagnostics"]["relevance_matched"] == 0
     assert res["diagnostics"]["relevance_total"] == 3
+    assert res["diagnostics"]["relevance_required"] == 2
+    assert res["diagnostics"]["relevance_token_count"] > 0
+    assert res["diagnostics"]["parser_anchor_count"] == 3
+    assert res["diagnostics"]["normalized_result_count"] == 3
+    assert res["diagnostics"]["debug_dump_written"] is True
     dump = tmp_path / "search_web_topic_debug.txt"
     assert dump.exists()
     assert "jw.ahu.edu.cn" in dump.read_text(encoding="utf-8", errors="replace")
@@ -756,6 +765,7 @@ def test_bing_relevance_guard_partial_junk_trips(monkeypatch) -> None:
     res = search_web_topic(query="海上清真寺旅游攻略", provider="bing_html")
     assert res["error_code"] == "IRRELEVANT_RESULTS"
     assert res["diagnostics"]["relevance_matched"] == 1
+    assert res["diagnostics"]["debug_dump_written"] is False
 
 
 def test_bing_relevance_guard_skipped_when_query_has_no_tokens(monkeypatch) -> None:

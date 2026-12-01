@@ -34,6 +34,32 @@ export const NODE_STATUS = Object.freeze({
   SKIPPED: "skipped",
 });
 
+const NODE_STATUS_LABELS = Object.freeze({
+  idle: "未开始",
+  running: "执行中",
+  done: "已完成",
+  waiting: "等待人工/网页操作",
+  retrying: "重试中",
+  failed: "失败",
+  skipped: "未参与",
+});
+
+const BUSINESS_OUTCOME_LABELS = Object.freeze({
+  business_failed: "已完成·业务失败",
+  degraded: "已完成·降级",
+  no_results: "已完成·无结果",
+  skipped: "已完成·已跳过",
+});
+
+/** 节点状态展示:业务结果只追加警告,不改变 done 的计数与边投影语义。 */
+export function nodeStatusPresentation(status, outcome) {
+  const base = NODE_STATUS_LABELS[status] || status || "未开始";
+  if (status !== NODE_STATUS.DONE || !Object.hasOwn(BUSINESS_OUTCOME_LABELS, outcome)) {
+    return { label: base, warning: false };
+  }
+  return { label: BUSINESS_OUTCOME_LABELS[outcome], warning: true };
+}
+
 /** 运行状态(与后端 api_workflow._derive_state 同一套映射)。 */
 export const RUN_STATE = Object.freeze({
   NO_EVENTS: "no_events",
@@ -122,6 +148,8 @@ function ensureNode(state, id) {
       durationMs: null,
       durations: [],      // 每次 attempt 的耗时(重试历史,§11.1)
       lastError: null,
+      businessOutcome: null,
+      businessDetail: null,
       waitingKind: null,  // "interrupt" | "web_file_handshake"
       waitingDetail: null,
       resumed: false,
@@ -218,10 +246,14 @@ export function applyEvent(state, event) {
         n.waitingDetail = null;
         n.resumed = false;
         n.lastError = null;
+        n.businessOutcome = null;
+        n.businessDetail = null;
         break;
       case "node.retrying":
         n.status = "retrying";
         n.attempt = Number(event.attempt) || n.attempt + 1;
+        n.businessOutcome = null;
+        n.businessDetail = null;
         break;
       case "node.resumed":
         n.status = "running";
@@ -229,24 +261,36 @@ export function applyEvent(state, event) {
         n.startedAt = at;
         n.waitingKind = null;
         n.waitingDetail = null;
+        n.businessOutcome = null;
+        n.businessDetail = null;
         break;
       case "node.progress":
         n.lastProgress = payload.summary || null;
         break;
-      case "node.succeeded":
+      case "node.succeeded": {
         n.status = "done";
         n.durationMs = Number.isFinite(payload.duration_ms) ? payload.duration_ms : n.durationMs;
         if (Number.isFinite(payload.duration_ms)) n.durations.push(payload.duration_ms);
+        const business = payload.summary?.business_result;
+        n.businessOutcome = business && typeof business.outcome === "string"
+          ? business.outcome
+          : null;
+        n.businessDetail = business && typeof business === "object" ? business : null;
         break;
+      }
       case "node.failed":
         n.status = "failed";
         n.lastError = payload.error || null;
+        n.businessOutcome = null;
+        n.businessDetail = null;
         if (Number.isFinite(payload.duration_ms)) n.durations.push(payload.duration_ms);
         break;
       case "node.waiting_input":
         n.status = "waiting";
         n.waitingKind = payload.waiting_kind || "interrupt";
         n.waitingDetail = payload.detail || null;
+        n.businessOutcome = null;
+        n.businessDetail = null;
         break;
       default:
         break; // 未知 node.*:忽略但不破坏状态
