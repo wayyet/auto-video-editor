@@ -1,0 +1,34 @@
+services:
+  reach-mcp:
+    image: reach-mcp-local:socks
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: reach-mcp
+    ports:
+      - "127.0.0.1:8765:8765"
+    env_file:
+      - .env
+    environment:
+      REACH_MCP_TRANSPORT: http
+      REACH_MCP_HOST: 0.0.0.0
+      REACH_MCP_PORT: "8765"
+      REACH_MCP_ALLOWED_HOSTS: "localhost:8765,127.0.0.1:8765"
+      # 宿主代理：3067 仅绑 127.0.0.1(容器不可达)，1088 绑 0.0.0.0 且为纯 SOCKS 端口
+      # 容器内 httpx 需 socksio(本地镜像已补装)；yt-dlp 原生支持 socks5
+      HTTP_PROXY: "socks5h://host.docker.internal:1088"
+      HTTPS_PROXY: "socks5h://host.docker.internal:1088"
+      NO_PROXY: "localhost,127.0.0.1,reach-mcp,searxng,host.docker.internal"
+      YTDLP_PROXY: "socks5://host.docker.internal:1088"
+    restart: unless-stopped
+    depends_on:
+      - searxng
+
+  searxng:
+    image: searxng/searxng:latest
+    container_name: searxng
+    environment:
+      SEARXNG_BASE_URL: "http://searxng:8080/"
+    volumes:
+      - ./searxng-settings.yml:/etc/searxng/settings.yml:ro
+    restart: unless-stopped

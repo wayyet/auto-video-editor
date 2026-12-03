@@ -34,6 +34,10 @@ drafts/
 # 本机代理工具目录（gost 二进制 + 私网代理日志，不入库）
 .docker-proxy/
 
+# reach-mcp / searxng 容器真实配置（含 secret_key 与可选 API key，只提交 .example）
+docker/reach-mcp/.env
+docker/reach-mcp/searxng-settings.yml
+
 # 节点运行产物（job-{verify,xyz,unknown}/ 下的 manifest/artifacts/checkpoints/logs，本机调试用）
 outputs/
 

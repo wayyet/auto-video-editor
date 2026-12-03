@@ -1,0 +1,24 @@
+# SearxNG 配置样例 —— 复制为 searxng-settings.yml 后按本机环境修改
+# 参考文档: https://docs.searxng.org/admin/settings/
+# 安全提示: secret_key 必须替换为本机随机值, 真实文件不入库(见 .gitignore)
+
+use_default_settings: true
+
+server:
+  # 生成方式: python -c "import secrets; print(secrets.token_hex(16))"
+  secret_key: "REPLACE_WITH_LOCAL_SECRET_KEY"
+  image_proxy: true
+
+# reach-mcp 的 web 源以 format=json 调用 /search, 默认只允许 html, 必须显式放开
+search:
+  formats:
+    - html
+    - json
+
+# 出站搜索走宿主 SOCKS5 代理(google/bing 等直连被墙); NO_PROXY 已覆盖容器内网
+# 1088 = MobaXterm MoTTY SSH 动态转发(绑 0.0.0.0, 容器可达); 需在本机先启动
+outgoing:
+  proxies:
+    all://:
+      - socks5h://host.docker.internal:1088
+  timeout: 8.0
