@@ -89,3 +89,9 @@ out/
 
 # 剪映音乐库本机索引(BGM选曲 20261114 阶段1;含本机缓存路径与 raw_material,严禁入库)
 runtime/jianying_music_library.local.jsonl
+
+# WorkBuddy 本机会话产物(memory/skills 含本机路径与会话记录,与 .zcode/ .agents/ 同性质,不入库)
+.workbuddy/
+
+# pytest 临时目录(测试外溢生成的剪映缓存等,不入库)
+.pytest_tmp/
