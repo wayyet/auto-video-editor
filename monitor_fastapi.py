@@ -29,14 +29,20 @@
 
 from __future__ import annotations
 
+import logging
+import os
+from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
 
+import config
 from web.api_console import router as console_router
 from web.api_workflow import _REPO_ROOT, router
+
+logger = logging.getLogger(__name__)
 
 _WEB_DIR = _REPO_ROOT / "web"
 _MONITOR_HTML = _WEB_DIR / "monitor.html"
@@ -46,11 +52,42 @@ _NODE_MAP_DIR = _WEB_DIR / "node_map"
 _NODE_MAP_HTML = _NODE_MAP_DIR / "node_map.html"
 _STATIC_DIR = _WEB_DIR / "static"
 
+def _log_storage_root() -> None:
+    """启动日志输出最终解析的存储根(第十一期 §4.7)。
+
+    ``CONSOLE_OUTPUTS_ROOT`` 未显式配置时默认跟随代码副本;生产环境这会让
+    历史任务随副本迁移而"消失"。这里只做明确告警(不阻断启动),并把最终值
+    打进日志,便于现场核对。
+    """
+    root = Path(config.CONSOLE_OUTPUTS_ROOT).resolve()
+    key = getattr(config, "CONSOLE_STORAGE_ROOT_KEY", "console_primary")
+    logger.info(
+        "[history] storage_root_key=%s path=%s catalog=%s",
+        key, root, getattr(config, "HISTORY_CATALOG_ENABLED", True),
+    )
+    if (
+        os.environ.get("APP_ENV", "").strip().lower() == "production"
+        and not os.environ.get("CONSOLE_OUTPUTS_ROOT", "").strip()
+    ):
+        logger.error(
+            "[history] 生产环境未显式配置 CONSOLE_OUTPUTS_ROOT,当前使用代码副本内默认路径 %s;"
+            "代码目录迁移会导致历史文件索引失效,请改为持久化绝对路径",
+            root,
+        )
+
+
+@asynccontextmanager
+async def _lifespan(_app: FastAPI):
+    _log_storage_root()
+    yield
+
+
 app = FastAPI(
     title="auto-video-editor workflow monitor",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
+    lifespan=_lifespan,
 )
 
 

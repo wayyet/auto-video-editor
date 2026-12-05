@@ -306,6 +306,163 @@ CREATE INDEX IF NOT EXISTS idx_workflow_chat_links_thread
 
 
 # ---------------------------------------------------------------------------
+# 006 — 统一历史目录(第十一期:数据库统一历史记录架构)
+# ---------------------------------------------------------------------------
+# 设计见 docs/第十一期开发/auto-video-editor_数据库统一历史记录架构设计与迁移执行计划_20261204.md §4.3/§7.2。
+#
+# 边界:
+# - 只新增 5 张历史目录表与索引,**不改** workflow_runs / workflow_run_events /
+#   chat_sessions / workflow_chat_links,**不碰** LangGraph Saver 四表。
+# - 历史任务是否存在以本组表为准;事件表与 Checkpoint 表继续保存运行细节,
+#   通过原始 thread_id 精确关联,不复制事件行或 Checkpoint blob。
+# - thread_id 允许 ``\x<hex>``:历史存量 Checkpoint 里存在 psycopg bytes 字面量
+#   (如 ``\x766964656f2d303031``),它们是原表真实主键;为了保持可关联,
+#   历史目录必须原样登记,不能解码成新 ID。普通 ID 仍限制在 1-128 安全字符。
+_HISTORY_THREAD_ID_CHECK = (
+    "CHECK (thread_id ~ '^(?:[A-Za-z0-9_.:-]{1,128}|\\\\x[0-9a-fA-F]{2,255})$')"
+)
+
+_HISTORY_RUNS_SQL = f"""
+CREATE TABLE IF NOT EXISTS workflow_history_runs (
+    thread_id              TEXT PRIMARY KEY
+                           {_HISTORY_THREAD_ID_CHECK},
+    run_kind               TEXT NOT NULL DEFAULT 'unknown'
+                           CHECK (run_kind IN ('console','workflow_only','legacy_orphan','unknown')),
+    status                 TEXT NOT NULL DEFAULT 'unknown'
+                           CHECK (status IN (
+                               'prepared','starting','running','waiting_human',
+                               'completed','failed','cancelled','need_input',
+                               'budget_exhausted','stalled','crashed','suspended',
+                               'orphaned','unknown'
+                           )),
+    source_status          TEXT,
+    controller             TEXT,
+    agent                  TEXT,
+    worker_backend         TEXT,
+    llm_backend            TEXT,
+    created_at             TIMESTAMPTZ,
+    created_at_source      TEXT,
+    started_at             TIMESTAMPTZ,
+    finished_at            TIMESTAMPTZ,
+    updated_at             TIMESTAMPTZ NOT NULL DEFAULT now(),
+    video_count            INTEGER NOT NULL DEFAULT 0 CHECK (video_count >= 0),
+    metadata_completeness  TEXT NOT NULL DEFAULT 'partial'
+                           CHECK (metadata_completeness IN (
+                               'complete','partial','event_only',
+                               'checkpoint_only','workflow_only'
+                           )),
+    storage_root_key       TEXT,
+    task_relpath           TEXT,
+    record_json            JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    initial_state_json     JSONB,
+    metadata_json          JSONB NOT NULL DEFAULT '{{}}'::jsonb,
+    first_seen_at          TIMESTAMPTZ NOT NULL DEFAULT now(),
+    imported_at            TIMESTAMPTZ,
+    deleted_at             TIMESTAMPTZ
+);
+"""
+
+_HISTORY_RUNS_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_workflow_history_runs_created
+    ON workflow_history_runs (created_at DESC, thread_id DESC)
+    WHERE deleted_at IS NULL;
+CREATE INDEX IF NOT EXISTS idx_workflow_history_runs_status
+    ON workflow_history_runs (status, updated_at DESC)
+    WHERE deleted_at IS NULL;
+"""
+
+_HISTORY_ARTIFACTS_SQL = """
+CREATE TABLE IF NOT EXISTS workflow_history_artifacts (
+    id               BIGSERIAL PRIMARY KEY,
+    thread_id        TEXT NOT NULL
+                     REFERENCES workflow_history_runs(thread_id) ON DELETE RESTRICT,
+    storage_root_key TEXT NOT NULL,
+    relative_path    TEXT NOT NULL,
+    artifact_type    TEXT NOT NULL,
+    original_name    TEXT,
+    size_bytes       BIGINT CHECK (size_bytes IS NULL OR size_bytes >= 0),
+    sha256           TEXT,
+    is_present       BOOLEAN NOT NULL DEFAULT TRUE,
+    metadata_json    JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at       TIMESTAMPTZ,
+    updated_at       TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (thread_id, storage_root_key, relative_path)
+);
+"""
+
+_HISTORY_ARTIFACTS_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_workflow_history_artifacts_thread
+    ON workflow_history_artifacts (thread_id);
+"""
+
+_HISTORY_SOURCES_SQL = """
+CREATE TABLE IF NOT EXISTS workflow_history_sources (
+    id             BIGSERIAL PRIMARY KEY,
+    thread_id      TEXT NOT NULL
+                   REFERENCES workflow_history_runs(thread_id) ON DELETE RESTRICT,
+    source_type    TEXT NOT NULL
+                   CHECK (source_type IN (
+                       'console_run_json','output_directory','workflow_runs',
+                       'workflow_run_events','langgraph_checkpoint','manual'
+                   )),
+    source_key     TEXT NOT NULL,
+    source_payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+    content_hash   TEXT,
+    first_seen_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    last_seen_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (source_type, source_key)
+);
+"""
+
+_HISTORY_SOURCES_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_workflow_history_sources_thread
+    ON workflow_history_sources (thread_id);
+"""
+
+_HISTORY_BATCHES_SQL = """
+CREATE TABLE IF NOT EXISTS workflow_history_import_batches (
+    id            BIGSERIAL PRIMARY KEY,
+    status        TEXT NOT NULL DEFAULT 'planned'
+                  CHECK (status IN (
+                      'planned','running','completed',
+                      'completed_with_errors','failed','rolled_back'
+                  )),
+    source_roots  JSONB NOT NULL DEFAULT '[]'::jsonb,
+    mode          TEXT NOT NULL CHECK (mode IN ('dry_run','apply','resume')),
+    started_at    TIMESTAMPTZ NOT NULL DEFAULT now(),
+    finished_at   TIMESTAMPTZ,
+    counts_json   JSONB NOT NULL DEFAULT '{}'::jsonb,
+    error_summary JSONB NOT NULL DEFAULT '[]'::jsonb
+);
+"""
+
+_HISTORY_ITEMS_SQL = """
+CREATE TABLE IF NOT EXISTS workflow_history_import_items (
+    id            BIGSERIAL PRIMARY KEY,
+    batch_id      BIGINT NOT NULL
+                  REFERENCES workflow_history_import_batches(id) ON DELETE RESTRICT,
+    source_type   TEXT NOT NULL,
+    source_key    TEXT NOT NULL,
+    thread_id     TEXT,
+    action        TEXT NOT NULL
+                  CHECK (action IN (
+                      'inserted','updated','skipped','conflict','failed'
+                  )),
+    status        TEXT NOT NULL,
+    content_hash  TEXT,
+    error_message TEXT,
+    processed_at  TIMESTAMPTZ NOT NULL DEFAULT now(),
+    UNIQUE (batch_id, source_type, source_key)
+);
+"""
+
+_HISTORY_ITEMS_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_workflow_history_import_items_batch
+    ON workflow_history_import_items (batch_id, action);
+"""
+
+
+# ---------------------------------------------------------------------------
 # 迁移清单
 # ---------------------------------------------------------------------------
 MIGRATIONS: tuple[Migration, ...] = (
@@ -350,6 +507,21 @@ MIGRATIONS: tuple[Migration, ...] = (
         statements=(
             _WORKFLOW_CHAT_LINKS_SQL,
             _WORKFLOW_CHAT_LINKS_INDEX_SQL,
+        ),
+    ),
+    Migration(
+        version=6,
+        name="create_workflow_history_catalog",
+        statements=(
+            _HISTORY_RUNS_SQL,
+            _HISTORY_RUNS_INDEX_SQL,
+            _HISTORY_ARTIFACTS_SQL,
+            _HISTORY_ARTIFACTS_INDEX_SQL,
+            _HISTORY_SOURCES_SQL,
+            _HISTORY_SOURCES_INDEX_SQL,
+            _HISTORY_BATCHES_SQL,
+            _HISTORY_ITEMS_SQL,
+            _HISTORY_ITEMS_INDEX_SQL,
         ),
     ),
 )

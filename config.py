@@ -921,6 +921,22 @@ CONSOLE_OUTPUTS_ROOT: Path = Path(
     _console_env("CONSOLE_OUTPUTS_ROOT", str(Path(__file__).resolve().parent / "outputs"))
 )
 
+# ---------------------------------------------------------------------------
+# 统一历史目录(第十一期:数据库统一历史记录架构)
+# ---------------------------------------------------------------------------
+# 开关:关闭时历史列表/详情回退旧文件系统路径(仅用于测试与紧急回退,
+# §11.3 回滚原则)。生产默认开启;开启后 PostgreSQL 是任务存在性的唯一权威。
+HISTORY_CATALOG_ENABLED: bool = _console_env_bool("HISTORY_CATALOG_ENABLED", True)
+
+#: 主逻辑存储根 key(数据库中 artifact 的 storage_root_key)。
+CONSOLE_STORAGE_ROOT_KEY: str = (
+    _console_env("CONSOLE_STORAGE_ROOT_KEY", "console_primary").strip() or "console_primary"
+)
+
+#: 额外旧存储根(key=path,JSON 对象)。用于历史导入时把旧绝对路径映射到
+#: 逻辑根;生产路径解析只接受本字典 + 主根,绝不接受客户端传任意绝对路径。
+CONSOLE_STORAGE_ROOTS_JSON: str = _console_env("CONSOLE_STORAGE_ROOTS_JSON", "")
+
 #: 单次上传视频数量上限
 CONSOLE_MAX_VIDEOS: int = _console_env_int("CONSOLE_MAX_VIDEOS", 10)
 

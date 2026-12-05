@@ -83,6 +83,31 @@ def test_workflow_runs_ddl_present() -> None:
     assert "idx_workflow_runs_status_updated" in sql
 
 
+def test_workflow_history_catalog_ddl_present() -> None:
+    """第十一期:迁移 006 建 5 张历史目录表,且不改旧表 / Saver 表。"""
+    sql = _all_sql()
+    assert "create_workflow_history_catalog" in " ".join(m.name for m in MIGRATIONS)
+    for table in (
+        "workflow_history_runs",
+        "workflow_history_artifacts",
+        "workflow_history_sources",
+        "workflow_history_import_batches",
+        "workflow_history_import_items",
+    ):
+        assert f"CREATE TABLE IF NOT EXISTS {table}" in sql
+    # 状态 / 完整性 / run_kind 约束
+    assert "'prepared','starting','running','waiting_human'" in sql
+    assert "'complete','partial','event_only'" in sql
+    assert "'console','workflow_only','legacy_orphan','unknown'" in sql
+    # 幂等唯一键与索引
+    assert "UNIQUE (thread_id, storage_root_key, relative_path)" in sql
+    assert "UNIQUE (source_type, source_key)" in sql
+    assert "UNIQUE (batch_id, source_type, source_key)" in sql
+    assert "idx_workflow_history_runs_created" in sql
+    # 存量 \x<hex> 线程 ID 必须可登记(否则 15 个历史 Checkpoint 线程无法关联)
+    assert r"\\x[0-9a-fA-F]{2,255}" in sql
+
+
 def test_migrations_do_not_touch_langgraph_saver_tables() -> None:
     """分工边界:应用迁移**不碰** saver 的 4 张表(方案 §2.1)。"""
     sql = _all_sql()

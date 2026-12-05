@@ -161,6 +161,23 @@ def prepare_run(
             "initial_state_path": str(state_path.resolve()),
         }
         _write_run_json(task_dir, record)
+        # 第十一期:先登记数据库主记录 + 文件索引,再允许启动 worker。
+        # 失败即回滚本次新建目录 —— 不允许"任务已启动但数据库没有主记录"。
+        from web import history_service
+
+        if history_service.catalog_enabled():
+            try:
+                history_service.register_new_run(
+                    record=record,
+                    task_dir=task_dir,
+                    files=files,
+                    initial_state=state,
+                    outputs_root=root,
+                )
+            except Exception as e:  # noqa: BLE001 — fail-closed,交给 API 映射 503
+                raise ConsoleLaunchError(
+                    f"历史目录登记失败,拒绝启动工作流: {e}", status_code=503
+                ) from e
         return {
             "thread_id": thread_id,
             "task_dir": task_dir,
@@ -364,7 +381,7 @@ def _prune_active_procs() -> None:
             else:
                 _finalize_attempt_on_exit(tid, proc.poll())
             if timed_out and not is_gate:
-                _mark_record(
+                marked = _mark_record(
                     _task_dir_for(tid),
                     {
                         "status": "failed",
@@ -372,6 +389,8 @@ def _prune_active_procs() -> None:
                         "failed_at": _now_iso(),
                     },
                 )
+                if marked:
+                    _history_sync(marked)
 
 
 #: CLI 退出码 → 恢复尝试结果(与 scripts/resume_workflow.py 退出码表对齐;
@@ -430,6 +449,7 @@ def _finalize_attempt_on_exit(thread_id: str, exit_code: int | None) -> None:
         _write_run_json(task_dir, record)
     except Exception:  # noqa: BLE001
         return
+    _history_sync(record)
 
 
 #: 服务重启对账节流(秒;time.monotonic 基准)—— reap_now 随每次查询触发,
@@ -527,6 +547,7 @@ def reconcile_stale_starting(
                 _write_run_json(child, record)
             except Exception:
                 continue
+            _history_sync(record)
             converged.append(child.name)
             continue
         if _pid_alive(record.get("pid")) is True:
@@ -567,6 +588,7 @@ def reconcile_stale_starting(
             _write_run_json(child, record)
         except Exception:  # noqa: BLE001 — 单条收敛失败不影响其他任务
             continue
+        _history_sync(record)
     return converged
 
 
@@ -675,7 +697,7 @@ def start_run(
     from agent_gate.web_controller import start_run as start_gate_run
 
     try:
-        return start_gate_run(
+        record = start_gate_run(
             Path(task_dir),
             agent=agent,
             popen=popen,
@@ -684,6 +706,8 @@ def start_run(
         )
     except GateControlError as e:
         raise ConsoleLaunchError(str(e), status_code=e.status_code) from e
+    _history_sync(record)
+    return record
 
 
 # ---------------------------------------------------------------------------
@@ -692,6 +716,11 @@ def start_run(
 
 def _task_dir_for(thread_id: str, outputs_root: Path | None = None) -> Path:
     """thread_id → 任务目录(thread_id 已过正则;再 resolve 归属校验防穿越)。"""
+    if outputs_root is None:
+        from web import history_service
+
+        if history_service.catalog_enabled():
+            return history_service.task_dir_for_thread(thread_id)
     root = (
         Path(outputs_root) if outputs_root is not None else Path(config.CONSOLE_OUTPUTS_ROOT)
     )
@@ -700,6 +729,79 @@ def _task_dir_for(thread_id: str, outputs_root: Path | None = None) -> Path:
     if not candidate.is_relative_to(root_resolved):
         raise ConsoleLaunchError(f"任务目录越界: {thread_id}", status_code=400)
     return candidate
+
+
+def _history_sync(record: dict[str, Any], *, error: str | None = None) -> None:
+    """把生命周期状态投影到历史主表(尽力而为;失败只记日志)。"""
+    try:
+        from web import history_service
+
+        if not history_service.catalog_enabled():
+            return
+        thread_id = str(record.get("thread_id") or "")
+        if not thread_id:
+            return
+        status = str(record.get("status") or "unknown")
+        finished = record.get("finished_at") or record.get("cancelled_at")
+        history_service.sync_status(
+            thread_id,
+            status,
+            record=record,
+            error=error or record.get("error"),
+            finished_at=str(finished) if finished else None,
+        )
+    except Exception:  # noqa: BLE001 — 投影失败不回滚主流程
+        pass
+
+
+def _load_record_and_dir(
+    thread_id: str, *, outputs_root: Path | None = None
+) -> tuple[dict[str, Any], Path]:
+    """读取任务主记录 + 目录(DB 优先;关闭历史目录时回退 console_run.json)。
+
+    Raises:
+        ConsoleLaunchError: 404(不存在)/ 500(记录损坏)/ 503(历史库不可用)
+    """
+    from web import history_service
+
+    if outputs_root is None and history_service.catalog_enabled():
+        try:
+            detail = history_service.get_run_detail(thread_id)
+        except history_service.HistoryStoreUnavailable as e:
+            raise ConsoleLaunchError(
+                f"历史数据库暂时不可用,请检查 PostgreSQL 连接: {e}", status_code=503
+            ) from e
+        if detail is None:
+            raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
+        return dict(detail["record"]), Path(detail["task_dir"])
+
+    task_dir = _task_dir_for(thread_id, outputs_root)
+    record_path = console_run_json_path(task_dir)
+    if not record_path.exists():
+        raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
+    try:
+        record = json.loads(record_path.read_text(encoding="utf-8"))
+    except Exception as e:  # noqa: BLE001
+        raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
+    return record, task_dir
+
+
+def ensure_run_exists(thread_id: str, *, outputs_root: Path | None = None) -> None:
+    """任务存在性判断(DB 主记录优先;不存在 404,库不可用 503)。"""
+    _load_record_and_dir(thread_id, outputs_root=outputs_root)
+
+
+def run_storage_root(thread_id: str, *, outputs_root: Path | None = None) -> Path:
+    """任务所属存储根(日志/交付读取用;不信任客户端路径)。"""
+    if outputs_root is not None:
+        return Path(outputs_root).resolve()
+    from web import history_service
+
+    if history_service.catalog_enabled():
+        root = history_service.resolve_storage_root(thread_id)
+        if root is not None:
+            return root
+    return Path(config.CONSOLE_OUTPUTS_ROOT).resolve()
 
 
 def _mark_record(task_dir: Path, updates: dict[str, Any]) -> dict[str, Any]:
@@ -860,14 +962,50 @@ def reconcile_run_state(record: dict[str, Any], thread_id: str) -> str:
 
 
 def list_console_runs(
+    *, limit: int = 50, outputs_root: Path | None = None, cursor: str | None = None
+) -> list[dict[str, Any]]:
+    """历史列表(第十一期:数据库历史目录为唯一主查询源)。
+
+    - 生产(``HISTORY_CATALOG_ENABLED``):只查 PostgreSQL,不扫描 ``outputs/``;
+    - 测试/回退:回退旧目录扫描实现,行为保持不变。
+    """
+    from web import history_service
+
+    if outputs_root is None and history_service.catalog_enabled():
+        try:
+            page = history_service.list_runs_page(limit=limit, cursor=cursor)
+        except history_service.HistoryStoreUnavailable as e:
+            raise ConsoleLaunchError(
+                f"历史数据库暂时不可用,请检查 PostgreSQL 连接: {e}", status_code=503
+            ) from e
+        return list(page["runs"])
+    return _legacy_list_console_runs(limit=limit, outputs_root=outputs_root)
+
+
+def list_console_runs_page(
+    *, limit: int = 50, cursor: str | None = None
+) -> dict[str, Any]:
+    """历史列表分页载荷 ``{runs, page}``(API 用;含 has_more / next_cursor)。"""
+    from web import history_service
+
+    if not history_service.catalog_enabled():
+        runs = _legacy_list_console_runs(limit=limit)
+        return {
+            "runs": runs,
+            "page": {"limit": limit, "has_more": False, "next_cursor": None},
+        }
+    try:
+        return history_service.list_runs_page(limit=limit, cursor=cursor)
+    except history_service.HistoryStoreUnavailable as e:
+        raise ConsoleLaunchError(
+            f"历史数据库暂时不可用,请检查 PostgreSQL 连接: {e}", status_code=503
+        ) from e
+
+
+def _legacy_list_console_runs(
     *, limit: int = 50, outputs_root: Path | None = None
 ) -> list[dict[str, Any]]:
-    """扫描任务目录生成历史列表(阶段 5;只读,不修改任何记录)。
-
-    - 目录名必须匹配 ``console-<12hex>`` 且含 console_run.json,其余跳过;
-    - 单条记录损坏只跳过该条,不影响整体列表;
-    - 按 created_at 降序,``limit`` 截断。
-    """
+    """旧文件系统列表实现(仅在关闭历史目录时使用;回滚路径)。"""
     root = (
         Path(outputs_root) if outputs_root is not None else Path(config.CONSOLE_OUTPUTS_ROOT)
     )
@@ -933,20 +1071,35 @@ def get_console_run(
 ) -> dict[str, Any]:
     """单条详情(record + 调和态 + 初始参数);不存在 → 404。"""
     validate_thread_id(thread_id)
-    task_dir = _task_dir_for(thread_id, outputs_root)
-    record_path = console_run_json_path(task_dir)
-    if not record_path.exists():
-        raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except Exception as e:  # noqa: BLE001
-        raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
-    result = {
+    from web import history_service
+
+    history_meta: dict[str, Any] | None = None
+    if outputs_root is None and history_service.catalog_enabled():
+        try:
+            detail = history_service.get_run_detail(thread_id)
+        except history_service.HistoryStoreUnavailable as e:
+            raise ConsoleLaunchError(
+                f"历史数据库暂时不可用,请检查 PostgreSQL 连接: {e}", status_code=503
+            ) from e
+        if detail is None:
+            raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
+        record = dict(detail["record"])
+        task_dir = Path(detail["task_dir"])
+        state = str(detail["state"])
+        initial_state = detail["initial_state"]
+        history_meta = detail.get("history")
+    else:
+        record, task_dir = _load_record_and_dir(thread_id, outputs_root=outputs_root)
+        state = reconcile_run_state(record, thread_id)
+        initial_state = _read_initial_state(task_dir, record)
+    result: dict[str, Any] = {
         "record": record,
         "task_dir": str(task_dir),
-        "state": reconcile_run_state(record, thread_id),
-        "initial_state": _read_initial_state(task_dir, record),
+        "state": state,
+        "initial_state": initial_state,
     }
+    if history_meta is not None:
+        result["history"] = history_meta
     if record.get("controller") == "agent_gate":
         from agent_gate.web_controller import public_record, status_payload
 
@@ -1557,16 +1710,22 @@ def get_ai_content_details(
     - 纯只读:不调 reap_now、不写任何文件、不触发节点。
     """
     validate_thread_id(thread_id)
-    task_dir = _task_dir_for(thread_id, outputs_root)
-    record_path = console_run_json_path(task_dir)
-    if not record_path.exists():
-        raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except Exception as e:  # noqa: BLE001
-        raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
+    from web import history_service
 
-    task_state = reconcile_run_state(record, thread_id)
+    if outputs_root is None and history_service.catalog_enabled():
+        try:
+            detail = history_service.get_run_detail(thread_id)
+        except history_service.HistoryStoreUnavailable as e:
+            raise ConsoleLaunchError(
+                f"历史数据库暂时不可用,请检查 PostgreSQL 连接: {e}", status_code=503
+            ) from e
+        if detail is None:
+            raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
+        task_dir = Path(detail["task_dir"])
+        task_state = str(detail["state"])
+    else:
+        record, task_dir = _load_record_and_dir(thread_id, outputs_root=outputs_root)
+        task_state = reconcile_run_state(record, thread_id)
 
     # checkpoint 字幕键:读取失败只降级字幕区,不影响三个磁盘 artifact 区
     checkpoint_error: str | None = None
@@ -1671,14 +1830,7 @@ def resume_run(
     check_pg = pg_check if pg_check is not None else _check_postgres
     guard = draft_guard if draft_guard is not None else _resume_draft_guard
     validate_thread_id(thread_id)
-    task_dir = _task_dir_for(thread_id)
-    record_path = console_run_json_path(task_dir)
-    if not record_path.exists():
-        raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except Exception as e:  # noqa: BLE001
-        raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
+    record, task_dir = _load_record_and_dir(thread_id)
 
     if record.get("controller") == "agent_gate":
         from agent_gate.web_controller import GateControlError
@@ -1691,7 +1843,7 @@ def resume_run(
                 status_code=409,
             )
         try:
-            return resume_gate_run(
+            result = resume_gate_run(
                 thread_id,
                 checkpoint=checkpoint,
                 value=value,
@@ -1702,6 +1854,8 @@ def resume_run(
             )
         except GateControlError as e:
             raise ConsoleLaunchError(str(e), status_code=e.status_code) from e
+        _history_sync(result)
+        return result
 
     state = reconcile_run_state(record, thread_id)
     # 2026-11-17:failed 也放行 —— 失败节点重试(CLI --continue 续跑,无挂起
@@ -1801,6 +1955,7 @@ def resume_run(
         record["resumes"] = resumes
         record["status"] = "starting"  # 运行继续;终态由事件库调和给出
         _write_run_json(task_dir, record)
+        _history_sync(record)
         with _ACTIVE_LOCK:
             _ACTIVE_PROCS[thread_id] = proc
             _STARTED_AT[thread_id] = time.monotonic()
@@ -1846,20 +2001,14 @@ def attach_run(
     from agent_gate.web_controller import attach_run as attach_gate_run
     from agent_gate.web_controller import qa_recheck_active
 
-    record_path = console_run_json_path(_task_dir_for(thread_id))
-    if not record_path.exists():
-        raise ConsoleLaunchError(f"任务不存在:{thread_id}", status_code=404)
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError) as e:
-        raise ConsoleLaunchError(f"运行记录损坏:{e}", status_code=500) from e
+    record, _task_dir = _load_record_and_dir(thread_id)
     if qa_recheck_active(record):
         raise ConsoleLaunchError(
             f"任务 {thread_id} 仍有 QA 复检子进程在运行，暂不可接管",
             status_code=409,
         )
     try:
-        return attach_gate_run(
+        result = attach_gate_run(
             thread_id,
             popen=popen,
             pg_check=pg_check,
@@ -1868,6 +2017,8 @@ def attach_run(
         )
     except GateControlError as e:
         raise ConsoleLaunchError(str(e), status_code=e.status_code) from e
+    _history_sync(result)
+    return result
 
 
 def cancel_run(
@@ -1882,21 +2033,16 @@ def cancel_run(
         ConsoleLaunchError: 404(任务不存在)/ 409(不在册或已退出)。
     """
     validate_thread_id(thread_id)
-    task_dir = _task_dir_for(thread_id)
-    record_path = console_run_json_path(task_dir)
-    if not record_path.exists():
-        raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except Exception as e:
-        raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
+    record, task_dir = _load_record_and_dir(thread_id)
     if record.get("controller") == "agent_gate":
         from agent_gate.web_controller import GateControlError, request_cancel
 
         try:
-            return request_cancel(thread_id, terminate=terminate)
+            result = request_cancel(thread_id, terminate=terminate)
         except GateControlError as e:
             raise ConsoleLaunchError(str(e), status_code=e.status_code) from e
+        _history_sync(result)
+        return result
     kill = terminate if terminate is not None else _terminate_process_tree
     with _ACTIVE_LOCK:
         if thread_id in _CLAIMED_TIDS:
@@ -1923,6 +2069,7 @@ def cancel_run(
     )
     if not record:
         raise ConsoleLaunchError("取消成功但运行记录更新失败", status_code=500)
+    _history_sync(record)
     return record
 
 
@@ -1947,14 +2094,7 @@ def delete_run(thread_id: str) -> dict[str, Any]:
             / 500(目录删除失败,如被播放器/同步盘占用)。
     """
     validate_thread_id(thread_id)
-    task_dir = _task_dir_for(thread_id)
-    record_path = console_run_json_path(task_dir)
-    if not record_path.exists():
-        raise ConsoleLaunchError(f"任务不存在: {thread_id}", status_code=404)
-    try:
-        record = json.loads(record_path.read_text(encoding="utf-8"))
-    except Exception as e:  # noqa: BLE001
-        raise ConsoleLaunchError(f"运行记录损坏: {e}", status_code=500) from e
+    record, task_dir = _load_record_and_dir(thread_id)
     if record.get("controller") == "agent_gate":
         from agent_gate.web_controller import qa_recheck_active
 
@@ -1993,11 +2133,27 @@ def delete_run(thread_id: str) -> dict[str, Any]:
     except Exception:  # noqa: BLE001 — 事件清理尽力而为,不阻断目录删除
         events_deleted = None
     try:
-        shutil.rmtree(task_dir)
+        if task_dir.exists():
+            shutil.rmtree(task_dir)
     except OSError as e:
         raise ConsoleLaunchError(
             f"任务目录删除失败({e});目录可能被占用(播放器/同步盘/杀毒),"
             "请关闭相关程序后重试",
             status_code=500,
         ) from e
-    return {"thread_id": thread_id, "state": state, "events_deleted": events_deleted}
+    history_deleted: bool | None = None
+    try:
+        from web import history_service
+
+        if history_service.catalog_enabled():
+            history_deleted = history_service.soft_delete_run(thread_id)
+    except Exception:  # noqa: BLE001 — 软删除尽力而为,目录已删
+        history_deleted = False
+    result: dict[str, Any] = {
+        "thread_id": thread_id,
+        "state": state,
+        "events_deleted": events_deleted,
+    }
+    if history_deleted is not None:
+        result["history_soft_deleted"] = history_deleted
+    return result

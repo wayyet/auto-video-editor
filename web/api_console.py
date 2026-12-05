@@ -367,6 +367,9 @@ def create_run(
         )
     except ConsoleUploadError as e:
         raise HTTPException(status_code=e.status_code, detail=str(e)) from e
+    except ConsoleLaunchError as e:
+        # 第十一期:历史目录登记失败 → 503(fail-closed,不启动 worker)
+        raise _launch_error(e) from e
 
     # --- 启动子进程(阶段 2;失败保留任务目录供排障,不伪成功) ---
     try:
@@ -400,22 +403,47 @@ def _upload_error(e: ConsoleUploadError) -> HTTPException:
     return HTTPException(status_code=e.status_code, detail=str(e))
 
 
+def _history_unavailable(e: Exception) -> JSONResponse:
+    """历史库不可用:503 + 明确错误码(禁止伪装成空列表)。"""
+    return JSONResponse(
+        status_code=503,
+        content={
+            "ok": False,
+            "error": {
+                "code": "history_store_unavailable",
+                "message": f"历史数据库暂时不可用,请检查 PostgreSQL 连接: {e}",
+            },
+        },
+    )
+
+
 @router.get("/runs")
-def list_runs(request: Request, limit: int = 50) -> dict:
-    """历史列表(阶段 5):扫描任务目录 + 状态调和;顺带触发超时收割。"""
+def list_runs(request: Request, limit: int = 50, cursor: str | None = None):
+    """历史列表(第十一期):只读 PostgreSQL 历史目录,不再扫描 outputs/。
+
+    刷新页面不触发进程收割 / 目录扫描;数据库不可用返回 503,不回退空列表。
+    """
     _verify_same_origin(request)
-    console_service.reap_now()
-    return {"ok": True, "runs": console_service.list_console_runs(limit=limit)}
+    try:
+        page = console_service.list_console_runs_page(limit=limit, cursor=cursor)
+    except ConsoleLaunchError as e:
+        if e.status_code == 503:
+            return _history_unavailable(e)
+        raise _launch_error(e) from e
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e)) from e
+    return {"ok": True, **page}
 
 
 @router.get("/runs/{thread_id}")
-def run_detail(request: Request, thread_id: str) -> dict:
-    """单条详情(record + 调和态);不存在 404。"""
+def run_detail(request: Request, thread_id: str):
+    """单条详情(record + 调和态);不存在 404;历史库不可用 503。"""
     _verify_same_origin(request)
-    console_service.reap_now()
     try:
         data = console_service.get_console_run(thread_id)
     except ConsoleLaunchError as e:
+        if e.status_code == 503:
+            return _history_unavailable(e)
         raise _launch_error(e) from e
     except ConsoleUploadError as e:
         raise _upload_error(e) from e
@@ -428,33 +456,44 @@ def run_logs(
     thread_id: str,
     source: str = "drive",
     tail: int = 200,
-) -> dict:
-    """安全 tail 当前运行的固定日志文件。"""
+):
+    """安全 tail 当前运行的固定日志文件(任务存在性以数据库主记录为准)。"""
     _verify_same_origin(request)
-    console_service.reap_now()
     try:
         validate_thread_id(thread_id)
-        if not (Path(config.CONSOLE_OUTPUTS_ROOT) / thread_id / "console_run.json").is_file():
-            raise HTTPException(status_code=404, detail=f"任务不存在:{thread_id}")
+        console_service.ensure_run_exists(thread_id)
         from web.console_observability import read_run_log
 
-        return read_run_log(thread_id, source=source, tail=tail)
+        return read_run_log(
+            thread_id,
+            source=source,
+            tail=tail,
+            outputs_root=console_service.run_storage_root(thread_id),
+        )
+    except ConsoleLaunchError as e:
+        if e.status_code == 503:
+            return _history_unavailable(e)
+        raise _launch_error(e) from e
     except (ValueError, ConsoleUploadError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
 
 @router.get("/runs/{thread_id}/delivery")
-def run_delivery(request: Request, thread_id: str) -> dict:
-    """只读交付 QA/导出快照；不提供下载、导出或导出重试。"""
+def run_delivery(request: Request, thread_id: str):
+    """只读交付 QA/导出快照(任务存在性以数据库主记录为准)。"""
     _verify_same_origin(request)
-    console_service.reap_now()
     try:
         validate_thread_id(thread_id)
-        if not (Path(config.CONSOLE_OUTPUTS_ROOT) / thread_id / "console_run.json").is_file():
-            raise HTTPException(status_code=404, detail=f"任务不存在:{thread_id}")
+        console_service.ensure_run_exists(thread_id)
         from web.console_observability import delivery_snapshot
 
-        return delivery_snapshot(thread_id)
+        return delivery_snapshot(
+            thread_id, outputs_root=console_service.run_storage_root(thread_id)
+        )
+    except ConsoleLaunchError as e:
+        if e.status_code == 503:
+            return _history_unavailable(e)
+        raise _launch_error(e) from e
     except (ValueError, ConsoleUploadError) as e:
         raise HTTPException(status_code=400, detail=str(e)) from e
 
@@ -508,7 +547,6 @@ async def run_gates(request: Request, thread_id: str) -> dict:
     是 Proactor,async psycopg 不兼容 —— 与 resume_workflow 修复同款纪律)。
     """
     _verify_same_origin(request)
-    console_service.reap_now()
     try:
         validate_thread_id(thread_id)
         gates = await run_in_threadpool(_fetch_gate_views_sync, thread_id)

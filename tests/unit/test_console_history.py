@@ -89,10 +89,10 @@ class TestListConsoleRuns:
 
     def test_sorted_by_created_at_desc_and_limit(self, prepared):
         _, root = prepared
-        # 另造两个任务目录,created_at 用未来日期保证确定性排序(新 → 旧)
+        # 另造两个任务目录,created_at 用远期日期保证确定性排序(新 → 旧)
         for tid, created in [
-            ("console-000000000001", "2026-12-02T00:00:00+00:00"),
-            ("console-000000000002", "2026-12-01T00:00:00+00:00"),
+            ("console-000000000001", "2099-12-02T00:00:00+00:00"),
+            ("console-000000000002", "2099-12-01T00:00:00+00:00"),
         ]:
             d = root / tid
             d.mkdir()

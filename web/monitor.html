@@ -206,6 +206,10 @@
     let csrfToken = null;
     let resumeGuidanceShown = false;
     let historyRows = [];
+    let historyState = "loading";   // loading | empty | loaded | error
+    let historyError = "";
+    let historyCursor = null;
+    let historyHasMore = false;
     let NODE_NAMES = {};  // node_id -> 中文显示名(与节点图视图同一事实源;未收录回退英文 id)
     let NODE_ORDER = new Map();  // node_id -> 执行顺序序号(1-based;由主图 schema 计算,与节点图视图同规则)
 
@@ -367,20 +371,82 @@
         "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
       }[c]));
     }
-    async function loadHistory() {
+    async function loadHistory(append) {
+      if (!append) {
+        historyState = "loading";
+        historyError = "";
+        renderHistory();
+      }
       try {
-        const r = await fetch(`${CONSOLE_API_PATHS.listRuns}?limit=50`, { headers: { Accept: "application/json" } });
-        if (!r.ok) return;
-        const data = await r.json();
-        historyRows = Array.isArray(data.runs) ? data.runs : [];
-      } catch (e) { return; }
+        const params = new URLSearchParams({ limit: "50" });
+        if (append && historyCursor) params.set("cursor", historyCursor);
+        const r = await fetch(`${CONSOLE_API_PATHS.listRuns}?${params.toString()}`, {
+          headers: { Accept: "application/json" },
+        });
+        const data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          // 503/500 必须显式报错,绝不伪装成"暂无任务"(第十一期)
+          const detail = (data && data.error && data.error.message)
+            || (data && data.detail) || `HTTP ${r.status}`;
+          historyState = "error";
+          historyError = String(detail);
+          if (!append) historyRows = [];
+          renderHistory();
+          return;
+        }
+        const rows = Array.isArray(data.runs) ? data.runs : [];
+        historyRows = append ? historyRows.concat(rows) : rows;
+        const page = data.page || {};
+        historyCursor = page.next_cursor || null;
+        historyHasMore = !!page.has_more && !!historyCursor;
+        historyState = historyRows.length ? "loaded" : "empty";
+        historyError = "";
+      } catch (e) {
+        historyState = "error";
+        historyError = `网络错误:${e && e.message ? e.message : e}`;
+        if (!append) historyRows = [];
+      }
       renderHistory();
     }
+    function historyBadge(row) {
+      const parts = [];
+      if (row.metadata_completeness && row.metadata_completeness !== "complete") {
+        const label = {
+          partial: "元数据不完整", event_only: "仅事件记录",
+          checkpoint_only: "仅 Checkpoint", workflow_only: "仅运行台账",
+        }[row.metadata_completeness] || row.metadata_completeness;
+        parts.push(label);
+      }
+      if (row.artifact_health === "partial") parts.push("文件缺失");
+      return parts.length ? ` <span class="hint">[${escapeHtml(parts.join(" / "))}]</span>` : "";
+    }
     function renderHistory() {
+      if (historyState === "loading") {
+        historyBody.innerHTML = `<tr><td colspan="4" class="hint">正在加载历史任务…</td></tr>`;
+        return;
+      }
+      if (historyState === "error") {
+        historyBody.innerHTML = "";
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.className = "hint";
+        td.textContent = `历史数据加载失败:${historyError}`;
+        const retry = document.createElement("button");
+        retry.className = "btn";
+        retry.style.marginLeft = "8px";
+        retry.textContent = "重试";
+        retry.addEventListener("click", () => loadHistory(false));
+        td.appendChild(retry);
+        tr.appendChild(td);
+        historyBody.appendChild(tr);
+        return;
+      }
       const rows = filterHistoryRows(historyRows, historySearch.value);
       historyBody.innerHTML = "";
       if (!rows.length) {
-        historyBody.innerHTML = `<tr><td colspan="4" class="hint">${historyRows.length ? "无匹配任务" : "暂无任务"}</td></tr>`;
+        const text = historyRows.length ? "无匹配任务" : "暂无任务(数据库查询成功)";
+        historyBody.innerHTML = `<tr><td colspan="4" class="hint">${text}</td></tr>`;
         return;
       }
       for (const row of rows) {
@@ -388,11 +454,13 @@
         const isLive = !!source && row.thread_id === liveThreadId;
         if (isLive) tr.classList.add("live-row");
         const label = HISTORY_STATE_LABEL[row.state] || row.state || "—";
-        const created = typeof row.created_at === "string" ? row.created_at.replace("T", " ").slice(0, 19) : "—";
+        const created = typeof row.created_at === "string"
+          ? row.created_at.replace("T", " ").slice(0, 19)
+          : "创建时间未知";
         tr.innerHTML =
           `<td>${escapeHtml(row.thread_id || "—")}</td>` +
           `<td>${escapeHtml(created)}</td>` +
-          `<td>${escapeHtml(label)}</td>`;
+          `<td>${escapeHtml(label)}${historyBadge(row)}</td>`;
         const tdOp = document.createElement("td");
         const actions = [];
         const mkBtn = (text, fn) => {
@@ -455,9 +523,22 @@
         tr.appendChild(tdOp);
         historyBody.appendChild(tr);
       }
+      if (historyHasMore) {
+        const tr = document.createElement("tr");
+        const td = document.createElement("td");
+        td.colSpan = 4;
+        td.className = "hint";
+        const more = document.createElement("button");
+        more.className = "btn";
+        more.textContent = "加载更多";
+        more.addEventListener("click", () => loadHistory(true));
+        td.appendChild(more);
+        tr.appendChild(td);
+        historyBody.appendChild(tr);
+      }
     }
     historySearch.addEventListener("input", renderHistory);
-    btnHistoryRefresh.addEventListener("click", loadHistory);
+    btnHistoryRefresh.addEventListener("click", () => loadHistory(false));
 
     // ------------------------------------------------------------------
     // 清除可再生缓存(维护入口;服务端有冷却限流与活跃任务 409)

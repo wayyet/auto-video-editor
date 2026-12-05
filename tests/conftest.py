@@ -19,6 +19,11 @@ if str(ROOT) not in sys.path:
 # 开启(monkeypatch config 或设 JY_DRAFT_PUBLISH_ENABLED=1)。
 os.environ.setdefault("JY_DRAFT_PUBLISH_ENABLED", "0")
 
+# 第十一期:单元测试默认关闭数据库历史目录(测试全部用 tmp_path 假 FS,
+# 不允许连生产库)。需要真实 PG 的集成用例自行 monkeypatch
+# ``config.HISTORY_CATALOG_ENABLED = True``。
+os.environ.setdefault("HISTORY_CATALOG_ENABLED", "0")
+
 
 @pytest.fixture(autouse=True)
 def _hermetic_anim_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
