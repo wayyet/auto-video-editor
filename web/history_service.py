@@ -40,6 +40,7 @@ __all__ = [
     "primary_root_key",
     "record_for_row",
     "register_new_run",
+    "resolve_recorded_path",
     "resolve_storage_root",
     "run_exists",
     "soft_delete_run",
@@ -51,7 +52,9 @@ __all__ = [
 
 #: 与 console_uploads 同规则的 thread 形状(历史导入的存量 ID 也在此范围)
 _THREAD_ID_RE = re.compile(r"^[A-Za-z0-9_.:\-]{1,128}$")
-_HEX_THREAD_RE = re.compile(r"^\\x[0-9a-fA-F]{2,512}$")
+# P3-01:上限与迁移 006 DDL 的 ``\\x[0-9a-fA-F]{2,255}`` 一致(512 hex chars
+# = 256 bytes 会超过 DDL 的 255 hex,应用层放行却被数据库拒绝)。
+_HEX_THREAD_RE = re.compile(r"^\\x[0-9a-fA-F]{2,255}$")
 
 #: 终态:事件不再覆盖(避免"取消后又因旧 node 事件显示 running")
 _TERMINAL_STATUSES = frozenset({"completed", "failed", "cancelled"})
@@ -136,11 +139,71 @@ def _safe_relative(value: Any, *, allow_empty: bool = False) -> str:
 
 
 def _root_for_key(key: str | None) -> Path:
+    """按 root key 解析 allowlist 内的根路径。
+
+    P0-04:明确区分"key 缺失"与"key 无效":
+    - 空 key(旧数据未登记 root):按受控兼容规则回退主根(旧 console 记录本来
+      就没有 storage_root_key,不能因此让历史记录整体消失);
+    - 非空但不在 allowlist 的 key:fail-closed 抛 HistoryPathError,禁止静默
+      回退主根把旧任务误解析到当前根下的同名目录。
+    """
     roots = storage_roots()
-    root = roots.get(str(key or "")) or roots.get(primary_root_key())
+    raw = str(key or "").strip()
+    if not raw:
+        root = roots.get(primary_root_key())
+        if root is None:
+            raise HistoryStoreUnavailable("未配置任何历史存储根")
+        return Path(root).resolve()
+    root = roots.get(raw)
     if root is None:
-        raise HistoryStoreUnavailable("未配置任何历史存储根")
+        raise HistoryPathError(
+            f"未知存储根 key: {raw!r}(不在 CONSOLE_STORAGE_ROOTS allowlist 中)"
+        )
     return Path(root).resolve()
+
+
+def resolve_recorded_path(
+    *,
+    root_key: str | None,
+    task_dir: Path,
+    recorded_path: Any,
+    allow_absolute_fallback: bool = True,
+) -> Path | None:
+    """把记录里的 ``initial_state_path`` 安全解析为可读文件。
+
+    P0-04:只接受两类路径——
+    1. 任务目录内的相对路径(``task_dir/<rel>``);
+    2. 已登记 root 下、经"旧根前缀 → root key + relative path"映射的绝对路径。
+    记录中指向 allowlist 之外的绝对路径一律拒绝,不得原样 ``Path(raw)`` 读取。
+    """
+    task_dir = Path(task_dir).resolve()
+    direct = (task_dir / "initial_state.json").resolve()
+    if direct.is_file() and direct.is_relative_to(task_dir):
+        return direct
+    raw = str(recorded_path or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw)
+    # 相对路径:必须在任务目录内
+    if not candidate.is_absolute():
+        resolved = (task_dir / candidate).resolve()
+        if allow_absolute_fallback and resolved.is_relative_to(task_dir) and resolved.is_file():
+            return resolved
+        return None
+    # 绝对路径:必须能映射到 allowlist 中的某个已登记根
+    resolved = candidate.resolve()
+    for key, root in storage_roots().items():
+        try:
+            root_resolved = Path(root).resolve()
+            if resolved.is_relative_to(root_resolved):
+                # 命中已登记根;仅当它落在本任务目录内才返回,防止跨任务读取
+                if resolved.is_relative_to(task_dir) and resolved.is_file():
+                    return resolved
+                return None
+        except OSError:
+            continue
+    logger.warning("[history] 拒绝读取 allowlist 外的绝对路径: %s", raw)
+    return None
 
 
 def task_dir_for_row(row: dict[str, Any]) -> Path:
@@ -268,6 +331,10 @@ def build_list_row(row: dict[str, Any]) -> dict[str, Any]:
         "artifact_health": artifact_health(row),
         "created_at_source": row.get("created_at_source"),
         "has_more_evidence": bool(row.get("last_event_type")),
+        # P1-01:事件推导状态 + 进程存活分离,列表也能标注"存活未知"
+        "liveness": _liveness(row),
+        "state_source": "last_event" if row.get("last_event_type") else "database",
+        "last_event_type": row.get("last_event_type"),
     }
 
 
@@ -304,18 +371,101 @@ def _parse_dt(value: Any) -> Any:
         return None
 
 
-def _read_initial_state_from_disk(task_dir: Path, record: dict[str, Any]) -> dict[str, Any] | None:
-    candidates = [Path(task_dir) / "initial_state.json"]
-    raw = str(record.get("initial_state_path") or "")
-    if raw:
-        candidates.append(Path(raw))
-    for path in candidates:
+def _read_initial_state_from_disk(
+    task_dir: Path,
+    record: dict[str, Any],
+    *,
+    root_key: str | None = None,
+) -> dict[str, Any] | None:
+    """从磁盘读 initial_state;路径经 allowlist 校验(P0-04)。"""
+    path = resolve_recorded_path(
+        root_key=root_key,
+        task_dir=task_dir,
+        recorded_path=record.get("initial_state_path"),
+    )
+    if path is None:
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _detail_artifacts(row: dict[str, Any], task_dir: Path) -> list[dict[str, Any]]:
+    """详情 artifact 列表(P0-05):结构化字段 + 实时 stat 健康状态(P2-01)。"""
+    out: list[dict[str, Any]] = []
+    try:
+        rows = repo.list_history_artifacts(str(row.get("thread_id") or ""))
+    except HistoryStoreUnavailable:
+        return out
+    for art in rows:
+        rel = str(art.get("relative_path") or "")
+        # 用 root allowlist 解析,不信任库里的绝对路径
         try:
-            if path.is_file():
-                return json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            continue
-    return None
+            root = _root_for_key(art.get("storage_root_key") or row.get("storage_root_key"))
+            resolved = (root / _safe_relative(rel)).resolve()
+            available = resolved.is_relative_to(root) and resolved.is_file()
+            size_now = resolved.stat().st_size if available else None
+        except (HistoryPathError, OSError, HistoryStoreUnavailable):
+            resolved = None
+            available = False
+            size_now = None
+        meta = art.get("metadata_json") if isinstance(art.get("metadata_json"), dict) else {}
+        out.append(
+            {
+                "artifact_type": art.get("artifact_type"),
+                "relative_path": rel,
+                "original_name": art.get("original_name"),
+                "size_bytes": size_now if size_now is not None else art.get("size_bytes"),
+                "is_present": bool(art.get("is_present")),
+                "available": available,
+                "resolved": str(resolved) if (resolved and available) else None,
+                "sha256": art.get("sha256"),
+                "hash_status": meta.get("hash_status"),
+                "checked_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                "metadata_json": meta,
+            }
+        )
+    return out
+
+
+def _liveness(row: dict[str, Any]) -> str:
+    """P1-01:事件表没有可靠心跳/PID 证据时一律 unknown。
+
+    workflow_state(事件/DB 投影派生)与 liveness(进程存活)是两个维度;
+    ``controller.started`` 只说明曾发生启动事件,不能证明进程当前存活。
+    """
+    meta = row.get("metadata_json") if isinstance(row.get("metadata_json"), dict) else {}
+    if meta.get("liveness") in ("alive", "dead"):
+        return str(meta["liveness"])
+    return "unknown"
+
+
+def _record_origin(row: dict[str, Any]) -> str:
+    meta = row.get("metadata_json") if isinstance(row.get("metadata_json"), dict) else {}
+    origin = str(meta.get("import_origin") or "")
+    if origin in ("filesystem", "database"):
+        return "database_import"
+    if meta.get("registered_by") == "console_create":
+        return "console_create"
+    return "unknown"
+
+
+def _missing_fields(row: dict[str, Any], initial_state: Any) -> list[str]:
+    meta = row.get("metadata_json") if isinstance(row.get("metadata_json"), dict) else {}
+    missing: list[str] = []
+    targets = (initial_state or {}).get("storyline_targets") if isinstance(initial_state, dict) else None
+    if not (targets or {}).get("user_request") and not (targets or {}).get("script_request"):
+        missing.append("prompt")
+    if not isinstance(initial_state, dict):
+        missing.append("initial_state")
+    if not int(row.get("video_count") or 0):
+        missing.append("videos")
+    if not row.get("controller"):
+        missing.append("controller")
+    if meta.get("delivery_evidence") is False:
+        missing.append("delivery")
+    return missing
 
 
 def get_run_detail(thread_id: str) -> dict[str, Any] | None:
@@ -324,24 +474,61 @@ def get_run_detail(thread_id: str) -> dict[str, Any] | None:
     if row is None:
         return None
     record = record_for_row(row)
-    task_dir = task_dir_for_row(row)
-    initial_state = _read_initial_state_from_disk(task_dir, record)
+    # P0-04:路径损坏不应让整条历史消失 —— 降级为空目录 + missing 标记
+    try:
+        task_dir = task_dir_for_row(row)
+        path_error = None
+    except HistoryPathError as e:
+        logger.error("[history] 任务 %s 存储路径损坏,降级展示: %s", thread_id, e)
+        task_dir = Path(config.CONSOLE_OUTPUTS_ROOT).resolve() / thread_id
+        path_error = str(e)
+    initial_state = _read_initial_state_from_disk(
+        task_dir, record, root_key=row.get("storage_root_key")
+    )
     if initial_state is None and isinstance(row.get("initial_state_json"), dict):
         initial_state = row["initial_state_json"]
+
+    artifacts = _detail_artifacts(row, task_dir)
+    # P1-03:Agent 从可信 record 字段优先,缺失时从最新事件 summary 投影兜底
+    agent = record.get("agent") or row.get("agent")
+    agent_source = "record" if agent else None
+    last_payload = row.get("last_event_payload")
+    if not agent and isinstance(last_payload, dict):
+        summary = last_payload.get("summary")
+        if isinstance(summary, dict) and summary.get("agent"):
+            agent = str(summary["agent"])
+            agent_source = "event_summary"
+    if agent:
+        record["agent"] = agent
+
+    liveness = _liveness(row)
+    history = {
+        "run_kind": row.get("run_kind"),
+        "metadata_completeness": row.get("metadata_completeness"),
+        "artifact_health": artifact_health(row),
+        "created_at_source": row.get("created_at_source"),
+        "storage_root_key": row.get("storage_root_key"),
+        "task_relpath": row.get("task_relpath"),
+        "imported_at": row.get("imported_at"),
+        # P1-01 / P1-03 / P2-05
+        "record_origin": _record_origin(row),
+        "state_source": "last_event" if row.get("last_event_type") else "database",
+        "last_event_type": row.get("last_event_type"),
+        "last_event_at": row.get("last_event_at"),
+        "workflow_state": resolve_state(row),
+        "liveness": liveness,
+        "agent_source": agent_source,
+        "missing_fields": _missing_fields(row, initial_state),
+    }
+    if path_error:
+        history["path_error"] = path_error
     return {
         "record": record,
         "task_dir": str(task_dir),
         "state": resolve_state(row),
         "initial_state": initial_state,
-        "history": {
-            "run_kind": row.get("run_kind"),
-            "metadata_completeness": row.get("metadata_completeness"),
-            "artifact_health": artifact_health(row),
-            "created_at_source": row.get("created_at_source"),
-            "storage_root_key": row.get("storage_root_key"),
-            "task_relpath": row.get("task_relpath"),
-            "imported_at": row.get("imported_at"),
-        },
+        "artifacts": artifacts,
+        "history": history,
     }
 
 
@@ -374,29 +561,27 @@ def register_new_run(
 
     created_at = _parse_dt(record.get("created_at"))
     status = str(record.get("status") or "prepared")
-    repo.create_history_run(
-        {
-            "thread_id": thread_id,
-            "run_kind": "console",
-            "status": status,
-            "source_status": status,
-            "controller": record.get("controller") or "agent_gate",
-            "agent": record.get("agent"),
-            "worker_backend": record.get("worker_backend"),
-            "llm_backend": record.get("llm_backend"),
-            "created_at": created_at,
-            "created_at_source": "console_record" if created_at else "unknown",
-            "updated_at": None,
-            "video_count": len(files or []),
-            "metadata_completeness": "complete",
-            "storage_root_key": root_key,
-            "task_relpath": task_rel,
-            "record_json": record,
-            "initial_state_json": initial_state,
-            "metadata_json": {"registered_by": "console_create", "storage_root": str(root)},
-            "imported_at": None,
-        }
-    )
+    run = {
+        "thread_id": thread_id,
+        "run_kind": "console",
+        "status": status,
+        "source_status": status,
+        "controller": record.get("controller") or "agent_gate",
+        "agent": record.get("agent"),
+        "worker_backend": record.get("worker_backend"),
+        "llm_backend": record.get("llm_backend"),
+        "created_at": created_at,
+        "created_at_source": "console_record" if created_at else "unknown",
+        "updated_at": None,
+        "video_count": len(files or []),
+        "metadata_completeness": "complete",
+        "storage_root_key": root_key,
+        "task_relpath": task_rel,
+        "record_json": record,
+        "initial_state_json": initial_state,
+        "metadata_json": {"registered_by": "console_create", "storage_root": str(root)},
+        "imported_at": None,
+    }
 
     artifacts: list[dict[str, Any]] = []
     for item in files or []:
@@ -412,6 +597,7 @@ def register_new_run(
                 "original_name": item.get("original_name"),
                 "size_bytes": item.get("bytes"),
                 "is_present": Path(item.get("path")).is_file(),
+                "metadata_json": {"hash_status": "not_requested"},
             }
         )
     state_path = Path(task_dir) / "initial_state.json"
@@ -424,23 +610,25 @@ def register_new_run(
                     "artifact_type": "initial_state",
                     "size_bytes": state_path.stat().st_size,
                     "is_present": True,
+                    "metadata_json": {"hash_status": "not_requested"},
                 }
             )
         except OSError:
             pass
-    repo.replace_history_artifacts(thread_id, root_key, artifacts)
-    repo.record_history_source(
-        thread_id,
-        "console_run_json",
-        f"primary:{thread_id}/console_run.json",
-        payload={"schema_version": record.get("schema_version"), "status": status},
-    )
-    repo.record_history_source(
-        thread_id,
-        "output_directory",
-        f"{root_key}:{task_rel}",
-        payload={"storage_root_key": root_key, "task_relpath": task_rel},
-    )
+    sources = [
+        {
+            "source_type": "console_run_json",
+            "source_key": f"primary:{thread_id}/console_run.json",
+            "payload": {"schema_version": record.get("schema_version"), "status": status},
+        },
+        {
+            "source_type": "output_directory",
+            "source_key": f"{root_key}:{task_rel}",
+            "payload": {"storage_root_key": root_key, "task_relpath": task_rel},
+        },
+    ]
+    # P0-03:主表 + artifact + source 单事务登记,失败整批回滚
+    repo.register_history_bundle(run=run, artifacts=artifacts, sources=sources)
 
 
 def sync_status(
@@ -482,8 +670,35 @@ def sync_status(
         logger.error("[history] 状态投影失败 thread=%s status=%s: %s", thread_id, status, e)
 
 
+def reconcile_status_projections(limit: int = 200) -> dict[str, int]:
+    """P1-05:可重试的状态投影对账。
+
+    事件表是运行事实来源;``sync_status()`` best-effort 失败后主表状态可能落后。
+    本函数单独对账(不在列表 GET 中调用),按最新事件对齐主表状态并统计成功/失败,
+    失败项留可观测计数而不吞掉。
+    """
+    if not catalog_enabled():
+        return {"checked": 0, "aligned": 0, "failed": 0}
+    return repo.reconcile_status_from_events(limit=limit)
+
+
 def soft_delete_run(thread_id: str) -> bool:
     return repo.soft_delete_history_run(thread_id)
+
+
+def begin_delete(thread_id: str) -> bool:
+    """P1-09:删除前先写墓碑,返回是否有效地进入/续做 deleting。"""
+    return repo.begin_delete_run(thread_id)
+
+
+def finish_delete(thread_id: str, *, status: str, error: str | None = None) -> None:
+    """P1-09:标记清理结果(cleanup_completed / cleanup_failed)。"""
+    repo.finish_delete_run(thread_id, status=status, error=error)
+
+
+def history_catalog_ready() -> bool:
+    """P2-07:迁移 006 五张表全部就绪(供部署健康检查调用)。"""
+    return repo.history_schema_ready()
 
 
 # ---------------------------------------------------------------------------

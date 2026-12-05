@@ -39,8 +39,12 @@ __all__ = [
     "ScanRoot",
     "apply_plan",
     "build_plan",
+    "build_fingerprint",
     "build_report_markdown",
+    "canonical_source_roots",
     "classify_artifact",
+    "verify_resume_fingerprint",
+    "validate_source_roots_against_runtime",
     "scan_db_threads",
     "scan_source_root",
 ]
@@ -74,6 +78,9 @@ class PlanItem:
     source_type: str = "output_directory"
     source_key: str = ""
     origin: str = "filesystem"        # filesystem / database
+    # P0-01:逐来源幂等 —— 只写入"尚未登记"的来源;已登记且哈希一致的来源跳过。
+    pending_sources: list[dict[str, Any]] = field(default_factory=list)
+    new_sources: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -90,6 +97,10 @@ class PlanItem:
             "created_at": self.run.get("created_at"),
             "artifact_count": len(self.artifacts),
             "sources": [f"{s['source_type']}:{s['source_key']}" for s in self.sources],
+            "new_sources": self.new_sources,
+            "pending_sources": [
+                f"{s['source_type']}:{s['source_key']}" for s in self.pending_sources
+            ],
         }
 
 
@@ -214,8 +225,15 @@ def _scan_artifacts(
             except OSError:
                 continue
             sha = None
-            if verify_hash and st.st_size <= MAX_HASH_BYTES:
+            # P2-02:hash 状态三态 —— verified / skipped_too_large / not_requested;
+            # 未计算 hash 绝不能被当成"内容相同"。
+            if not verify_hash:
+                hash_status = "not_requested"
+            elif st.st_size > MAX_HASH_BYTES:
+                hash_status = "skipped_too_large"
+            else:
                 sha = _sha256_file(path)
+                hash_status = "verified" if sha else "error"
             artifacts.append(
                 {
                     "storage_root_key": root_key,
@@ -226,7 +244,7 @@ def _scan_artifacts(
                     "sha256": sha,
                     "is_present": True,
                     "created_at": _mtime_iso(st),
-                    "metadata_json": {"source": "filesystem_scan"},
+                    "metadata_json": {"source": "filesystem_scan", "hash_status": hash_status},
                 }
             )
     except OSError as e:
@@ -234,18 +252,23 @@ def _scan_artifacts(
     return artifacts, truncated, error
 
 
-def _read_initial_state(task_dir: Path, record: dict[str, Any]) -> dict[str, Any] | None:
-    candidates = [task_dir / "initial_state.json"]
-    raw = str(record.get("initial_state_path") or "")
-    if raw:
-        candidates.append(Path(raw))
-    for path in candidates:
-        try:
-            if path.is_file() and path.stat().st_size <= MAX_STATE_BYTES:
-                doc = json.loads(path.read_text(encoding="utf-8"))
-                return doc if isinstance(doc, dict) else None
-        except (OSError, ValueError):
-            continue
+def _read_initial_state(
+    task_dir: Path, record: dict[str, Any], *, root_key: str | None = None
+) -> dict[str, Any] | None:
+    """P0-04:与详情服务共用同一 allowlist 路径解析器,拒绝越界绝对路径。"""
+    path = history_service.resolve_recorded_path(
+        root_key=root_key,
+        task_dir=task_dir,
+        recorded_path=record.get("initial_state_path"),
+    )
+    if path is None:
+        return None
+    try:
+        if path.stat().st_size <= MAX_STATE_BYTES:
+            doc = json.loads(path.read_text(encoding="utf-8"))
+            return doc if isinstance(doc, dict) else None
+    except (OSError, ValueError):
+        pass
     return None
 
 
@@ -272,10 +295,18 @@ def _scan_task(
     content_hash = _sha256_bytes(raw) if raw is not None else None
     errors = [e for e in (record_error, scan_error) if e]
 
+    # P1-04:先算 initial_state 与视频数,再据此判定完整性(不能因 JSON 合法就 complete)
+    initial_state = _read_initial_state(task_dir, record or {}, root_key=root_key)
+    video_count = _video_count(record or {}, artifacts)
+
     if record is not None:
         status = str(record.get("status") or "unknown")
         created_at = record.get("created_at")
-        completeness = "complete"
+        # 完整 = 主记录 + 初始参数 + 输入视频索引;缺任一关键证据降级 partial
+        if initial_state is None or video_count == 0 or truncated or scan_error:
+            completeness = "partial"
+        else:
+            completeness = "complete"
         run_kind = "console"
         source_type = "console_run_json"
         source_key = f"{root_key}:{task_dir.name}/console_run.json"
@@ -301,12 +332,20 @@ def _scan_task(
         "import_origin": "filesystem",
         "record_present": record is not None,
         "artifacts_truncated": truncated,
+        # P1-04:扫描失败/截断必须显式记录,禁止把部分清单当成完整清单
+        "inventory_incomplete": bool(truncated or scan_error),
     }
     if record_error:
         metadata["record_error"] = record_error
         errors.append(record_error)
     if not record_path.is_file():
         metadata["missing_reason"] = "console_run.json 不存在(孤儿目录)"
+    # P2-02:hash 未请求/大文件跳过要显式区分,不能把 None 当成"内容相同"
+    if verify_hash:
+        hashed = sum(1 for a in artifacts if a.get("sha256"))
+        metadata["hash_status"] = "verified" if hashed == len(artifacts) and artifacts else "partial"
+    else:
+        metadata["hash_status"] = "not_requested"
 
     run = {
         "thread_id": thread_id,
@@ -319,12 +358,12 @@ def _scan_task(
         "llm_backend": llm_backend,
         "created_at": created_at,
         "created_at_source": created_at_source,
-        "video_count": _video_count(record or {}, artifacts),
+        "video_count": video_count,
         "metadata_completeness": completeness,
         "storage_root_key": root_key,
         "task_relpath": task_dir.relative_to(root).as_posix(),
         "record_json": record or {"thread_id": thread_id, "status": "unknown", "files": []},
-        "initial_state_json": _read_initial_state(task_dir, record or {}),
+        "initial_state_json": initial_state,
         "metadata_json": metadata,
         "imported_at": history_service.utc_now_iso(),
     }
@@ -442,7 +481,8 @@ def scan_db_threads(uri: str | None = None) -> dict[str, dict[str, Any]]:
                 "SELECT thread_id, count(*), min(occurred_at), max(occurred_at) "
                 "FROM workflow_run_events GROUP BY thread_id"
             )
-            for tid, count, first_at, last_at in cur.fetchall():
+            event_rows = list(cur.fetchall())
+            for tid, count, first_at, last_at in event_rows:
                 entry = _entry(tid)
                 if entry is None:
                     continue
@@ -450,6 +490,37 @@ def scan_db_threads(uri: str | None = None) -> dict[str, dict[str, Any]]:
                     "count": int(count or 0),
                     "first_occurred_at": _iso(first_at),
                     "last_occurred_at": _iso(last_at),
+                }
+            # P1-03:最新事件摘要投影(agent/attempt_id/run_id),只取 summary 中的
+            # 安全字段,不复制整条 payload。原始事件仍留在 workflow_run_events。
+            for tid, _count, _first, last_at in event_rows:
+                entry = _entry(tid)
+                if entry is None:
+                    continue
+                cur.execute(
+                    "SELECT event_type, occurred_at, payload FROM workflow_run_events "
+                    "WHERE thread_id = %s ORDER BY id DESC LIMIT 1",
+                    (_text(tid),),
+                )
+                latest = cur.fetchone()
+                if not latest:
+                    continue
+                ev_type, ev_at, payload = latest
+                data = payload if isinstance(payload, dict) else {}
+                if isinstance(data.get("summary"), dict):
+                    summary = data["summary"]
+                elif data:
+                    summary = data
+                else:
+                    summary = {}
+                safe_summary: dict[str, Any] = {}
+                for key in ("agent", "attempt_id", "run_id", "outcome"):
+                    if key in summary and summary[key] is not None:
+                        safe_summary[key] = _text(summary[key])
+                entry["events"]["latest"] = {
+                    "event_type": _text(ev_type),
+                    "occurred_at": _iso(ev_at),
+                    "summary": safe_summary,
                 }
             cur.execute(
                 "SELECT thread_id, count(*) FROM checkpoints GROUP BY thread_id"
@@ -488,30 +559,41 @@ def _db_only_item(tid: str, summary: dict[str, Any]) -> PlanItem:
         completeness, run_kind = "checkpoint_only", "workflow_only"
         source_type = "langgraph_checkpoint"
         source_key = f"langgraph_checkpoint:{tid}"
+    # P1-03:Agent 允许来自事件摘要,但必须带来源标记(不伪装成原始 record 字段)
+    latest = events.get("latest") or {}
+    latest_summary = latest.get("summary") or {}
+    event_agent = latest_summary.get("agent")
+    record_json: dict[str, Any] = {
+        "thread_id": tid,
+        "status": status,
+        "video_name": workflow_run.get("video_name"),
+    }
+    run_meta: dict[str, Any] = {
+        "import_origin": "database",
+        "workflow_run": workflow_run or None,
+        "events": events or None,
+        "checkpoints": checkpoints or None,
+    }
+    if event_agent and not workflow_run.get("agent"):
+        record_json["agent"] = str(event_agent)
+        record_json["agent_source"] = "event_summary"
+        run_meta["agent_source"] = "event_summary"
+
     run = {
         "thread_id": tid,
         "run_kind": run_kind,
         "status": status,
         "source_status": str(workflow_run.get("status") or "unknown"),
         "controller": None,
-        "agent": None,
+        "agent": workflow_run.get("agent") or (str(event_agent) if event_agent else None),
         "created_at": created_at,
         "created_at_source": "first_event" if created_at else "unknown",
         "video_count": 0,
         "metadata_completeness": completeness,
         "storage_root_key": None,
         "task_relpath": None,
-        "record_json": {
-            "thread_id": tid,
-            "status": status,
-            "video_name": workflow_run.get("video_name"),
-        },
-        "metadata_json": {
-            "import_origin": "database",
-            "workflow_run": workflow_run or None,
-            "events": events or None,
-            "checkpoints": checkpoints or None,
-        },
+        "record_json": record_json,
+        "metadata_json": run_meta,
         "imported_at": history_service.utc_now_iso(),
     }
     sources = [
@@ -569,6 +651,97 @@ def _db_only_item(tid: str, summary: dict[str, Any]) -> PlanItem:
 
 
 # ---------------------------------------------------------------------------
+# 批次 fingerprint 与来源根对齐(P1-06 / P1-07)
+# ---------------------------------------------------------------------------
+IMPORTER_VERSION = "history-importer-2"
+
+
+def canonical_source_roots(roots: Iterable[ScanRoot]) -> list[dict[str, str]]:
+    """规范化来源根(key + resolve 后绝对路径),fingerprint 与 dry-run 校验共用。"""
+    out: list[dict[str, str]] = []
+    for r in roots:
+        try:
+            path = str(Path(r.path).resolve())
+        except OSError:
+            path = str(r.path)
+        out.append({"key": str(r.key), "path": path})
+    return sorted(out, key=lambda d: d["key"])
+
+
+def _fingerprint_str(value: Any) -> str:
+    return _sha256_bytes(str(value).encode("utf-8"))
+
+
+def build_fingerprint(
+    roots: Iterable[ScanRoot],
+    *,
+    db_uri: str | None,
+    include_db_threads: bool,
+    verify_hash: bool,
+) -> dict[str, Any]:
+    """构造批次 fingerprint。db 标识用脱敏 hash,不落原始连接串。"""
+    canonical = canonical_source_roots(roots)
+    params = {
+        "importer_version": IMPORTER_VERSION,
+        "include_db_threads": bool(include_db_threads),
+        "verify_hash": bool(verify_hash),
+    }
+    from db.postgres_config import resolve_postgres_target
+    try:
+        target_uri = db_uri or resolve_postgres_target().uri
+    except Exception:  # noqa: BLE001 — 配置缺失时只影响指纹,不阻断 dry-run
+        target_uri = ""
+    return {
+        "source_roots_canonical": canonical,
+        "db_fingerprint": _fingerprint_str(target_uri),
+        "params_fingerprint": _fingerprint_str(json.dumps(params, sort_keys=True)),
+    }
+
+
+def verify_resume_fingerprint(batch_id: int, fingerprint: dict[str, Any]) -> None:
+    """P1-07:续跑批次的配置必须与当前计划完全一致,否则拒绝。"""
+    batch = repo.get_import_batch(batch_id)
+    if batch is None:
+        raise ValueError(f"批次不存在: {batch_id}")
+    old_roots = batch.get("source_roots_canonical")
+    if not isinstance(old_roots, list) or not old_roots:
+        raise ValueError(
+            f"批次 {batch_id} 未冻结来源根 fingerprint(旧批次/未迁移 007),拒绝续跑"
+        )
+    if old_roots != fingerprint["source_roots_canonical"]:
+        raise ValueError("续跑来源根与批次不一致,拒绝(请新建批次而非续跑)")
+    if batch.get("db_fingerprint") and batch["db_fingerprint"] != fingerprint["db_fingerprint"]:
+        raise ValueError("续跑目标数据库与批次不一致,拒绝")
+    if batch.get("params_fingerprint") and batch["params_fingerprint"] != fingerprint["params_fingerprint"]:
+        raise ValueError("续跑导入参数/版本与批次不一致,拒绝")
+
+
+def validate_source_roots_against_runtime(roots: Iterable[ScanRoot], strict: bool = False) -> list[str]:
+    """P1-06:校验每个 ScanRoot.key 在运行时 allowlist 中且路径一致。
+
+    Returns:
+        问题描述清单(空 = 全部一致)。``strict=True`` 时存在不一致抛 ValueError。
+    """
+    runtime = history_service.storage_roots()
+    problems: list[str] = []
+    for r in roots:
+        configured = runtime.get(str(r.key))
+        if configured is None:
+            problems.append(f"来源根 key {r.key!r} 未在运行时 allowlist 配置")
+            continue
+        try:
+            if Path(configured).resolve() != Path(r.path).resolve():
+                problems.append(
+                    f"来源根 {r.key!r} 路径与运行时不一致:扫描={r.path},运行时={configured}"
+                )
+        except OSError:
+            problems.append(f"来源根 {r.key!r} 路径无法规范化")
+    if strict and problems:
+        raise ValueError("来源根与运行时 allowlist 不一致: " + "; ".join(problems))
+    return problems
+
+
+# ---------------------------------------------------------------------------
 # 计划
 # ---------------------------------------------------------------------------
 def _existing_index() -> dict[tuple[str, str], dict[str, Any]]:
@@ -589,22 +762,35 @@ def _is_processed(item: PlanItem, existing: dict[tuple[str, str], dict[str, Any]
     return False
 
 
-def _any_source_exists(
-    item: PlanItem, existing: dict[tuple[str, str], dict[str, Any]]
-) -> tuple[bool, bool]:
-    """返回 (任一来源存在, 所有已存在来源哈希一致)。"""
-    found = False
-    same_hash = True
+def _classify_sources(
+    item: PlanItem,
+    existing: dict[tuple[str, str], dict[str, Any]],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """P0-01:逐来源独立比较。
+
+    Returns:
+        (待写入来源, 已存在且一致的来源, 是否存在哈希冲突)。
+        只有新哈希与旧哈希**都已计算且不同**才算冲突;任一侧为 None 视为
+        无法比对,按"内容未证明变化"处理(避免把未启用 --verify-hash 的
+        event/checkpoint 汇总误判为冲突)。
+    """
+    pending: list[dict[str, Any]] = []
+    already: list[dict[str, Any]] = []
+    conflict = False
     for src in item.sources:
-        row = existing.get((str(src["source_type"]), str(src["source_key"])))
-        if not row:
+        key = (str(src.get("source_type") or ""), str(src.get("source_key") or ""))
+        row = existing.get(key)
+        if row is None:
+            pending.append(src)
             continue
-        found = True
         old_hash = row.get("content_hash")
         new_hash = src.get("content_hash")
         if new_hash and old_hash and new_hash != old_hash:
-            same_hash = False
-    return found, same_hash
+            conflict = True
+            pending.append(src)  # 保留以便审计,但 action 会置 conflict
+        else:
+            already.append(src)
+    return pending, already, conflict
 
 
 def _decide_action(
@@ -612,17 +798,27 @@ def _decide_action(
     existing: dict[tuple[str, str], dict[str, Any]],
     known_threads: set[str],
 ) -> None:
-    found, same_hash = _any_source_exists(item, existing)
-    if found and not same_hash:
+    """P0-01:按来源细化动作。
+
+    - 任一来源哈希冲突 ⇒ conflict(整条不写,人工裁定);
+    - 所有来源都已登记 ⇒ skipped(真正无需写入);
+    - 部分来源已登记 ⇒ updated,**补齐缺失来源**与 artifacts(即使主表已存在
+      也只是受控补充字段),绝不再整体跳过;
+    - 无来源已登记但主表存在 ⇒ updated;否则 inserted。
+    """
+    pending, already, conflict = _classify_sources(item, existing)
+    item.pending_sources = pending
+    item.new_sources = len(pending)
+    if conflict:
         item.action = "conflict"
         item.status = "conflict"
         item.error = "来源内容哈希与已登记记录不一致;默认不覆盖,需人工确认"
         return
-    if found:
+    if not pending:
         item.action = "skipped"
         item.status = "skipped"
         return
-    if item.thread_id in known_threads:
+    if item.thread_id in known_threads or already:
         item.action = "updated"
         item.status = "planned"
         return
@@ -699,13 +895,23 @@ def build_plan(
 # 执行
 # ---------------------------------------------------------------------------
 def _apply_item(item: PlanItem, batch_id: int) -> None:
+    """应用单条导入项(P0-01 逐来源 + P0-03 单事务)。
+
+    - skipped/conflict:只记审计;
+    - updated/inserted:在一个事务里做主表补齐/新增 + artifact 替换 + 只写
+      **待登记的来源**(已存在来源不动),失败整条回滚。
+    """
     existing_run = repo.get_history_run(item.thread_id, include_deleted=True)
     run = dict(item.run)
+    update_fields: dict[str, Any] | None = None
     if item.action == "updated" and existing_run is not None:
-        fields = {
+        update_fields = {
             "record_json": run.get("record_json"),
             "initial_state_json": run.get("initial_state_json"),
-            "metadata_json": {**(existing_run.get("metadata_json") or {}), **(run.get("metadata_json") or {})},
+            "metadata_json": {
+                **(existing_run.get("metadata_json") or {}),
+                **(run.get("metadata_json") or {}),
+            },
             "storage_root_key": run.get("storage_root_key") or existing_run.get("storage_root_key"),
             "task_relpath": run.get("task_relpath") or existing_run.get("task_relpath"),
             "video_count": max(
@@ -715,58 +921,35 @@ def _apply_item(item: PlanItem, batch_id: int) -> None:
             or existing_run.get("metadata_completeness"),
         }
         if str(existing_run.get("status") or "unknown") == "unknown" and run.get("status"):
-            fields["status"] = run["status"]
-            fields["source_status"] = run.get("source_status")
+            update_fields["status"] = run["status"]
+            update_fields["source_status"] = run.get("source_status")
         if not existing_run.get("created_at") and run.get("created_at"):
-            fields["created_at"] = run["created_at"]
-            fields["created_at_source"] = run.get("created_at_source")
-        repo.update_history_run(item.thread_id, fields)
+            update_fields["created_at"] = run["created_at"]
+            update_fields["created_at_source"] = run.get("created_at_source")
     elif item.action == "inserted":
-        created = repo.create_history_run(run)
-        if not created:
-            # 并发/重复:降级为受控更新(不覆盖已存在状态)
-            repo.update_history_run(
-                item.thread_id,
-                {
-                    "record_json": run.get("record_json"),
-                    "metadata_json": run.get("metadata_json"),
-                    "storage_root_key": run.get("storage_root_key"),
-                    "task_relpath": run.get("task_relpath"),
-                },
-            )
-    elif item.action in ("skipped", "conflict"):
-        repo.record_import_item(
-            batch_id,
-            source_type=item.source_type,
-            source_key=item.source_key,
-            thread_id=item.thread_id,
-            action=item.action,
-            status=item.status,
-            content_hash=item.content_hash,
-            error_message=item.error,
-        )
-        return
+        # 单事务 upsert:已存在则受控 COALESCE 更新(upsert_history_bundle 语义)
+        update_fields = None
 
-    if item.artifacts:
-        root_key = str(item.run.get("storage_root_key") or history_service.primary_root_key())
-        repo.replace_history_artifacts(item.thread_id, root_key, item.artifacts)
-    for src in item.sources:
-        repo.record_history_source(
-            item.thread_id,
-            str(src["source_type"]),
-            str(src["source_key"]),
-            payload=src.get("payload") or {},
-            content_hash=src.get("content_hash"),
-        )
-    repo.record_import_item(
-        batch_id,
-        source_type=item.source_type,
-        source_key=item.source_key,
+    # P0-01:只登记尚未存在的来源;inventory_only / 旧调用路径下 pending 为空
+    # 时回退为全部来源(由 _decide_action 填充,这里做兼容兜底)。
+    sources = item.pending_sources if item.pending_sources else item.sources
+    root_key = str(
+        item.run.get("storage_root_key") or history_service.primary_root_key()
+    )
+    repo.apply_history_import_item(
         thread_id=item.thread_id,
         action=item.action,
-        status="done",
+        run=run if item.action == "inserted" else None,
+        update_fields=update_fields,
+        artifacts=item.artifacts,
+        artifact_root_key=root_key,
+        sources=sources,
+        batch_id=batch_id,
+        source_type=item.source_type,
+        source_key=item.source_key,
         content_hash=item.content_hash,
         error_message=item.error,
+        item_status="done",
     )
 
 
@@ -775,12 +958,18 @@ def apply_plan(
     *,
     batch_id: int | None = None,
     resume: bool = False,
+    fingerprint: dict[str, Any] | None = None,
 ) -> tuple[int, dict[str, int]]:
     """执行计划;返回 (batch_id, 实际动作计数)。"""
+    fp = fingerprint or {}
+    if resume and batch_id is not None:
+        # P1-07:续跑前强制校验 fingerprint,不一致拒绝
+        verify_resume_fingerprint(batch_id, fp)
     batch = repo.create_import_batch(
         plan.source_roots,
         "resume" if resume else "apply",
         batch_id=batch_id,
+        fingerprint=None if resume else fp,
     )
     processed: set[tuple[str, str]] = set()
     if resume:

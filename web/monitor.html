@@ -418,6 +418,8 @@
         parts.push(label);
       }
       if (row.artifact_health === "partial") parts.push("文件缺失");
+      // P1-01:事件推导状态与进程存活分离,列表也标注存活未知
+      if (row.liveness === "unknown" && row.state === "running") parts.push("运行状态未确认");
       return parts.length ? ` <span class="hint">[${escapeHtml(parts.join(" / "))}]</span>` : "";
     }
     function renderHistory() {

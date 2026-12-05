@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import signal
@@ -43,6 +44,8 @@ from web.console_state import build_initial_state, new_thread_id, write_initial_
 #: 允许经创建台启动的 LLM 后端(与 run_workflow.py --llm-backend choices 对齐;
 #: gate 后端需要 mailbox,归 agent_gate CLI/MCP 管,不进创建台)
 CONSOLE_LAUNCH_BACKENDS: tuple[str, ...] = ("stub", "claude-cli", "mcode-cli", "qoder-cli")
+
+logger = logging.getLogger(__name__)
 
 
 def _now_iso() -> str:
@@ -2125,35 +2128,70 @@ def delete_run(thread_id: str) -> dict[str, Any]:
             raise ConsoleLaunchError(
                 f"任务 {thread_id} 仍有本实例管理的活跃进程,拒绝删除", status_code=409,
             )
+    # P1-09:删除状态机 —— 先在 DB 事务里写墓碑(deleting),再清理不可逆资源。
+    # 禁止"先删文件/事件,最后软删主记录失败"导致主记录仍显示但文件已不存在。
+    from web import history_service
+
+    history_delete_started = False
+    if history_service.catalog_enabled():
+        try:
+            history_delete_started = history_service.begin_delete(thread_id)
+        except Exception as e:  # noqa: BLE001 — 墓碑写不进去就拒绝删除(fail-closed)
+            raise ConsoleLaunchError(
+                f"无法写入删除墓碑,拒绝继续删除: {e}", status_code=503,
+            ) from e
+
     events_deleted: int | None = None
+    cleanup_error: str | None = None
     try:
         from monitoring.workflow_event_store import delete_thread_events
 
         events_deleted = delete_thread_events(thread_id)
-    except Exception:  # noqa: BLE001 — 事件清理尽力而为,不阻断目录删除
-        events_deleted = None
+    except Exception as e:  # noqa: BLE001 — 事件清理尽力而为,记录到墓碑
+        logger.warning("删除任务 %s 事件清理失败: %s", thread_id, e)
+        cleanup_error = str(e)
     try:
         if task_dir.exists():
             shutil.rmtree(task_dir)
     except OSError as e:
+        cleanup_error = str(e)
+        # 墓碑已写:标记 cleanup_failed(可重试),不伪装成删除成功
+        if history_delete_started:
+            try:
+                history_service.finish_delete(
+                    thread_id, status="cleanup_failed", error=cleanup_error,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("写入 cleanup_failed 墓碑失败")
         raise ConsoleLaunchError(
             f"任务目录删除失败({e});目录可能被占用(播放器/同步盘/杀毒),"
             "请关闭相关程序后重试",
             status_code=500,
         ) from e
-    history_deleted: bool | None = None
-    try:
-        from web import history_service
 
-        if history_service.catalog_enabled():
+    # 清理成功:标记完成(兼容旧软删除语义)
+    if history_delete_started:
+        try:
+            history_service.finish_delete(thread_id, status="cleanup_completed")
+        except Exception:  # noqa: BLE001
+            logger.exception("写入 cleanup_completed 墓碑失败")
+    history_deleted: bool | None = None
+    if history_service.catalog_enabled():
+        try:
             history_deleted = history_service.soft_delete_run(thread_id)
-    except Exception:  # noqa: BLE001 — 软删除尽力而为,目录已删
-        history_deleted = False
+        except Exception:  # noqa: BLE001
+            history_deleted = False
     result: dict[str, Any] = {
         "thread_id": thread_id,
         "state": state,
         "events_deleted": events_deleted,
     }
+    # P1-09:仅在真正走了墓碑流程时暴露 delete_state,避免为关闭历史目录的
+    # 旧调用方凭空多返回一个键(保持返回契约向后兼容)。
+    if history_delete_started:
+        result["delete_state"] = "cleanup_completed"
+    if cleanup_error:
+        result["cleanup_warning"] = cleanup_error
     if history_deleted is not None:
         result["history_soft_deleted"] = history_deleted
     return result

@@ -182,6 +182,18 @@ def _sticker_library_ready(template_path: str | os.PathLike[str] | None = None) 
     return all(is_19_digit_resource_id(v) for v in keyword_map.values())
 
 
+def _history_catalog_ready_safe() -> bool:
+    """P2-07:历史目录 schema 就绪;DB 不可达/未迁移一律 False,不抛异常。"""
+    from web import history_service
+
+    if not history_service.catalog_enabled():
+        return False
+    try:
+        return history_service.history_catalog_ready()
+    except Exception:  # noqa: BLE001 — 健康检查不得因 DB 抖动 500
+        return False
+
+
 @router.get("/config")
 def console_config(request: Request) -> dict:
     """前端表单限制与默认值(只读;不含 LLM 后端、路径等敏感项)。"""
@@ -223,6 +235,9 @@ def console_config(request: Request) -> dict:
         # 贴纸模板库是否已实机回填真实 resource_id;false 时前端禁用贴纸复选框,
         # 且创建接口对 require_stickers=true 直接 400(避免跑完整链才死在交付 QA)
         "stickers_ready": _sticker_library_ready(),
+        # P2-07:历史目录 schema 就绪检查(迁移 006/007 是否已应用)。
+        # DB 不可达时返回 False,不阻塞配置接口本身。
+        "history_catalog_ready": _history_catalog_ready_safe(),
     }
 
 

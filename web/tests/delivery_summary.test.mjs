@@ -238,3 +238,20 @@ test("reduceDeliveryCard:assembly.qc 归并不改入参(纯函数)", () => {
   reduceDeliveryCard(state, { event: "assembly.qc", qc_status: "pass" });
   assert.equal(JSON.stringify(state), snapshot);
 });
+
+test("P1-08:not_recorded 状态不被无关事件覆盖,相关事件仍可更新", () => {
+  // event-only 历史:交付行标注"未记录",SSE 重放 controller.started 等无关事件
+  // 不得把它们重新渲染成 pending。
+  const state = cardState();
+  for (const key of Object.keys(state)) {
+    state[key] = { state: "not_recorded", note: "无交付事件/产物证据", issues: [] };
+  }
+  const noise = reduceDeliveryCard(state, { event: "unknown.event" });
+  for (const key of Object.keys(state)) {
+    assert.equal((noise && noise[key] ? noise[key] : state[key]).state, "not_recorded");
+  }
+  // 真实交付事件到来时,该行正常从 not_recorded 收敛为 ok
+  const next = reduceDeliveryCard(state, { event: "draft.generated", draft_dir: "draft_x" });
+  assert.equal(next.draft_generated.state, "ok");
+  assert.equal(next.final_export.state, "not_recorded");
+});

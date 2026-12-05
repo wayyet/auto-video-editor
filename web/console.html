@@ -228,6 +228,7 @@
       <h2>本次工作流</h2>
       <div id="threadLine">Thread ID:—</div>
       <div id="runMeta">执行状态:尚未启动</div>
+      <div id="historyBanner" class="hint" style="display:none; margin:6px 0; padding:6px 8px; border-left:3px solid var(--chip-wait-text, #d99); background:rgba(217,153,153,.08)"></div>
       <div id="agentLine" class="hint" style="display:none"></div>
       <div id="controlMeta" class="hint" style="display:none"></div>
       <div id="counts"></div>
@@ -325,6 +326,7 @@
     const btnResumeRun = $("btnResumeRun");
     const progressWrap = $("progressWrap"), progressBar = $("progressBar"), progressText = $("progressText");
     const threadLine = $("threadLine"), videoSummary = $("videoSummary"), agentLine = $("agentLine");
+    const historyBanner = $("historyBanner");
     const controlMeta = $("controlMeta");
     const btnCancel = $("btnCancel"), btnAttach = $("btnAttach");
     const btnQaRecheck = $("btnQaRecheck");
@@ -348,6 +350,7 @@
     let csrfToken = null;
     let resumeGuidanceShown = false;
     let currentRecord = null;
+    let currentDetail = null;  // 详情载荷(含 history/artifacts),查看模式只读展示
     let gateStatus = null;
     let gateConfig = null;
 
@@ -452,13 +455,19 @@
           if (!r.ok) throw new Error(`HTTP ${r.status}`);
           const detail = await r.json();
           currentRecord = (detail && detail.record) || null;
+          currentDetail = detail;
           gateStatus = (detail && detail.gate) || null;
+          // P1-03:Agent 来源标注 —— 事件推断的 agent asco 记录,不可冒充原始字段
+          const historyInfo = (detail && detail.history) || {};
           agent = (currentRecord && (currentRecord.agent || LEGACY_BACKEND_TO_AGENT[currentRecord.llm_backend])) || null;
           // 先等服务端限制/下拉选项就绪,再回填任务原始设置
           await configReady;
           applyViewFormState(detail);
+          renderHistoryBanner(detail, historyInfo);
+          renderDeliveryFromHistory(historyInfo);
           renderControlMeta();
-          refreshDeliverySnapshot();
+          // 只有存在可验证 controller 时才刷新交付快照;event-only 无交付证据
+          if (historyInfo.metadata_completeness !== "event_only") refreshDeliverySnapshot();
           // P0-06(2026-11-18):展示最近一次恢复尝试的审计终态(如有)——
           // attempt_id/退出码/结果与 resumes[] 审计、CLI 日志一一对应。
           const resumes = (detail && detail.record && detail.record.resumes) || [];
@@ -527,7 +536,48 @@
         fileErrors.appendChild(li);
       }
     }
-    // 查看模式:任务原始设置回填(record.files + initial_state.storyline_targets)
+    // P1-02 / P1-01:历史完整性横幅 —— 明确区分"只有事件证据"与真实参数
+    function renderHistoryBanner(detail, info) {
+      if (!historyBanner) return;
+      const completeness = info && info.metadata_completeness;
+      const isIncomplete = completeness && completeness !== "complete";
+      const missing = (info && Array.isArray(info.missing_fields)) ? info.missing_fields : [];
+      if (!isIncomplete) {
+        historyBanner.style.display = "none";
+        historyBanner.textContent = "";
+        return;
+      }
+      const labels = {
+        event_only: "只有事件记录",
+        checkpoint_only: "只有 Checkpoint 证据",
+        workflow_only: "只有运行台账",
+        partial: "元数据不完整",
+      };
+      const title = labels[completeness] || completeness;
+      const missingText = missing.length ? `;未记录字段:${missing.join("、")}` : "";
+      const state = info.workflow_state || "—";
+      const liveness = info.liveness || "unknown";
+      const liveText = liveness === "unknown" ? "进程存活未知" : (liveness === "alive" ? "进程存活" : "进程已退出");
+      const eventText = info.last_event_type
+        ? `;状态由最近事件「${String(info.last_event_type).replace(/[<>&"]/g, "")}」推导为 ${String(state).replace(/[<>&"]/g, "")}`
+        : "";
+      historyBanner.textContent =
+        `历史数据不完整(${title}):${title === "只有事件记录" ? "未保存原始提示词、视频、剪辑参数和交付文件" : "仅展示已采集字段"}` +
+        `${missingText}${eventText};${liveText}。表单中的默认值不是该任务的历史参数。`;
+      historyBanner.style.display = "";
+    }
+
+    // P1-08:无交付证据时不渲染成 7 项 pending,明确标注"未记录"
+    function renderDeliveryFromHistory(info) {
+      const completeness = info && info.metadata_completeness;
+      if (completeness !== "event_only" && completeness !== "checkpoint_only") return;
+      for (const key of DELIVERY_ROWS) {
+        delivery[key] = { state: "not_recorded", note: "无交付事件/产物证据", issues: [] };
+      }
+      renderDeliveryCard();
+    }
+
+    // 查看模式:任务原始设置回填(record.files / artifacts + initial_state.storyline_targets)
     function ensureSelectOption(sel, value, labels) {
       if (!value) return;
       let exists = false;
@@ -568,15 +618,30 @@
       // 04·Agent（B 操作员；legacy A 只映射展示，不改变历史控制器）
       const agent = record.agent || LEGACY_BACKEND_TO_AGENT[record.llm_backend];
       if (agent) ensureSelectOption(agentSelect, agent);
-      // 02·视频列表(伪条目:无 File 对象、时长未探测显示 —)
-      consoleState.files = (record.files || []).map((f) => {
-        const name = f.original_name || String(f.path || "").split(/[\\/]/).pop() || "—";
+      // 02·视频列表(P0-05):优先用详情 artifacts 中的 input_video;
+      // 缺 artifact 时回退 record.files。只有文件实际可用才标记可打开。
+      const artifacts = (detail && Array.isArray(detail.artifacts)) ? detail.artifacts : [];
+      const videos = artifacts.filter((a) => a && a.artifact_type === "input_video");
+      const rawFiles = videos.length
+        ? videos.map((a) => ({
+            name: a.original_name || String(a.relative_path || "").split(/[\\/]/).pop() || "—",
+            bytes: a.size_bytes,
+            available: !!a.available,
+          }))
+        : (record.files || []).map((f) => ({
+            name: f.original_name || String(f.path || "").split(/[\\/]/).pop() || "—",
+            bytes: f.bytes,
+            available: true,
+          }));
+      consoleState.files = rawFiles.map((f) => {
+        const name = f.name;
         return {
           name,
           size: Number(f.bytes) || 0,
           ext: (name.match(/\.[^.]+$/) || [])[0] || "",
           durationMs: null,
           file: null,
+          available: f.available !== false,
         };
       });
       renderAll();
@@ -720,10 +785,16 @@
       countsEl.textContent = Object.keys(monitor.nodes).length
         ? `完成 ${c.done} · 执行中 ${c.running} · 等待 ${c.waiting} · 失败 ${c.failed}` : "";
       // 服务端 capabilities 是权威；legacy A 回退到纯状态门禁。
+      // P1-09:event-only / 无可靠 controller 的历史记录隐藏运行控制按钮。
+      const historyInfo = (currentDetail && currentDetail.history) || {};
+      const noReliableController = VIEW_MODE && (
+        historyInfo.metadata_completeness === "event_only"
+        || (!currentRecord || !currentRecord.controller)
+      );
       const caps = gateStatus && gateStatus.capabilities;
-      const cancelable = !!(liveThreadId && (caps ? caps.cancel : canCancel(st)));
+      const cancelable = !noReliableController && !!(liveThreadId && (caps ? caps.cancel : canCancel(st)));
       btnCancel.style.display = cancelable ? "" : "none";
-      const resumable = !!(liveThreadId && (caps ? (caps.resume || caps.retry) : canResumeOrRetry(st)));
+      const resumable = !noReliableController && !!(liveThreadId && (caps ? (caps.resume || caps.retry) : canResumeOrRetry(st)));
       btnResumeRun.style.display = resumable ? "" : "none";
       if (resumable) {
         const isRetry = st === "failed" || st === "crashed";
@@ -732,7 +803,7 @@
           ? "从最后 checkpoint 续跑,重跑失败的节点(真实重跑,消耗 LLM 调用与时间)"
           : "工作流已暂停在人工关卡;点击打开恢复面板,人工确认后继续运行";
       }
-      const attachable = !!(liveThreadId && (caps ? caps.attach : canAttach(st)));
+      const attachable = !noReliableController && !!(liveThreadId && (caps ? caps.attach : canAttach(st)));
       btnAttach.style.display = attachable ? "" : "none";
       const qaEnabled = !!(liveThreadId && caps && caps.qa_recheck);
       btnQaRecheck.style.display = currentRecord && currentRecord.controller === "agent_gate" ? "" : "none";
@@ -1061,10 +1132,13 @@
       if (state === "ok") return "st done";
       if (state === "fail") return "st failed";
       if (state === "warn") return "st waiting";
-      return "st"; // pending / skip:灰色
+      return "st"; // pending / skip / not_recorded:灰色
     }
     function deliveryChipText(state) {
-      return { pending: "待发生", ok: "成功", warn: "降级", fail: "失败", skip: "跳过" }[state] || state;
+      return {
+        pending: "待发生", ok: "成功", warn: "降级", fail: "失败", skip: "跳过",
+        not_recorded: "未记录",
+      }[state] || state;
     }
     function renderDeliveryCard() {
       if (!deliveryBody) return;

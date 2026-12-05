@@ -463,6 +463,21 @@ CREATE INDEX IF NOT EXISTS idx_workflow_history_import_items_batch
 
 
 # ---------------------------------------------------------------------------
+# 007 — 导入批次 fingerprint(P1-06 / P1-07)
+# ---------------------------------------------------------------------------
+# 迁移 006 已发布,不能改写;007 additive-only 给批次表补三列,用于:
+# - source_roots_canonical:规范化后的来源根(key→path),防 resume 套用错误根;
+# - db_fingerprint:目标库标识(脱敏 hash),防跨库续跑;
+# - params_fingerprint:导入器版本 + 参数(include_db_threads/verify_hash 等)hash。
+# 旧行允许 NULL(resume 时遇到 NULL 一律拒绝,符合"未冻结指纹不得续跑"的纪律)。
+_HISTORY_BATCH_FINGERPRINT_SQL = """
+ALTER TABLE workflow_history_import_batches
+    ADD COLUMN IF NOT EXISTS source_roots_canonical JSONB,
+    ADD COLUMN IF NOT EXISTS db_fingerprint TEXT,
+    ADD COLUMN IF NOT EXISTS params_fingerprint TEXT;
+"""
+
+# ---------------------------------------------------------------------------
 # 迁移清单
 # ---------------------------------------------------------------------------
 MIGRATIONS: tuple[Migration, ...] = (
@@ -523,6 +538,11 @@ MIGRATIONS: tuple[Migration, ...] = (
             _HISTORY_ITEMS_SQL,
             _HISTORY_ITEMS_INDEX_SQL,
         ),
+    ),
+    Migration(
+        version=7,
+        name="add_import_batch_fingerprint",
+        statements=(_HISTORY_BATCH_FINGERPRINT_SQL,),
     ),
 )
 

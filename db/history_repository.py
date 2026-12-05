@@ -45,6 +45,8 @@ __all__ = [
     "COMPLETENESS",
     "create_history_run",
     "upsert_history_run",
+    "register_history_bundle",
+    "apply_history_import_item",
     "update_history_run",
     "update_history_status",
     "get_history_run",
@@ -58,10 +60,14 @@ __all__ = [
     "list_all_sources",
     "existing_thread_ids",
     "create_import_batch",
+    "get_import_batch",
     "finish_import_batch",
     "record_import_item",
     "list_import_items",
     "soft_delete_history_run",
+    "begin_delete_run",
+    "finish_delete_run",
+    "reconcile_status_from_events",
     "history_schema_ready",
     "encode_cursor",
     "decode_cursor",
@@ -158,10 +164,13 @@ def _load_json(value: Any, default: Any) -> Any:
 
 
 def _iso(value: Any) -> Any:
+    # P0-02:保留数据库时间戳的完整精度(含微秒)。keyset 游标依赖本函数序列化
+    # created_at;若截断到秒,同一秒内的多条记录翻页时会互相漏掉。isoformat()
+    # 默认在微秒非零时输出 6 位,与 PG timestamptz 精度一致。
     if isinstance(value, datetime):
         if value.tzinfo is None:
             value = value.replace(tzinfo=timezone.utc)
-        return value.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+        return value.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
     if isinstance(value, date):
         return value.isoformat()
     return value
@@ -210,12 +219,8 @@ def _normalize_run(run: dict[str, Any]) -> dict[str, Any]:
 # ---------------------------------------------------------------------------
 # 主表写入
 # ---------------------------------------------------------------------------
-def upsert_history_run(run: dict[str, Any], *, update: bool = False) -> bool:
-    """插入一条历史主记录;``update=True`` 时按非空新值受控更新。
-
-    Returns:
-        True = 新插入或已更新;False = 已存在且 ``update=False``(跳过)。
-    """
+def _upsert_run_on(cur: psycopg.Cursor, run: dict[str, Any], *, update: bool = False) -> bool:
+    """在给定 cursor 上 upsert 主记录(供单事务 bundle 复用)。不 commit。"""
     data = _normalize_run(run)
     thread_id = str(data.pop("thread_id", "") or "").strip()
     if not thread_id:
@@ -241,14 +246,24 @@ def upsert_history_run(run: dict[str, Any], *, update: bool = False) -> bool:
         f"ON CONFLICT (thread_id) {conflict} "
         "RETURNING (xmax = 0) AS inserted"
     )
-    with _conn() as conn:
-        with conn.cursor() as cur:
-            cur.execute(sql, values)
-            row = cur.fetchone()
-        conn.commit()
+    cur.execute(sql, values)
+    row = cur.fetchone()
     if row is None:
         return False
     return True if update else bool(row[0])
+
+
+def upsert_history_run(run: dict[str, Any], *, update: bool = False) -> bool:
+    """插入一条历史主记录;``update=True`` 时按非空新值受控更新。
+
+    Returns:
+        True = 新插入或已更新;False = 已存在且 ``update=False``(跳过)。
+    """
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            result = _upsert_run_on(cur, run, update=update)
+        conn.commit()
+    return result
 
 
 def create_history_run(run: dict[str, Any]) -> bool:
@@ -256,8 +271,10 @@ def create_history_run(run: dict[str, Any]) -> bool:
     return upsert_history_run(run, update=False)
 
 
-def update_history_run(thread_id: str, fields: dict[str, Any]) -> bool:
-    """按白名单列更新主记录;返回是否命中一行。"""
+def _update_run_on(
+    cur: psycopg.Cursor, thread_id: str, fields: dict[str, Any]
+) -> bool:
+    """在给定 cursor 上按白名单更新主记录。不 commit。"""
     updates = {k: v for k, v in fields.items() if k in _UPDATABLE_COLUMNS}
     if not updates:
         return False
@@ -265,23 +282,33 @@ def update_history_run(thread_id: str, fields: dict[str, Any]) -> bool:
     values: list[Any] = []
     for col, value in updates.items():
         if col in ("record_json", "initial_state_json", "metadata_json"):
-            sets.append(f"{col} = %s::jsonb")
-            values.append(_jsonb(value if value is not None else {}))
+            # P2-04:initial_state_json 的 None = 未采集/不存在,必须写成 SQL NULL;
+            # record_json / metadata_json 的 None 才归一为 {}。
+            if col == "initial_state_json" and value is None:
+                sets.append(f"{col} = NULL")
+            else:
+                sets.append(f"{col} = %s::jsonb")
+                values.append(_jsonb(value if value is not None else {}))
         else:
             sets.append(f"{col} = %s")
             values.append(value)
     sets.append("updated_at = now()")
     values.append(thread_id)
+    cur.execute(
+        f"UPDATE workflow_history_runs SET {', '.join(sets)} "
+        "WHERE thread_id = %s",
+        values,
+    )
+    return bool(cur.rowcount and cur.rowcount > 0)
+
+
+def update_history_run(thread_id: str, fields: dict[str, Any]) -> bool:
+    """按白名单列更新主记录;返回是否命中一行。"""
     with _conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                f"UPDATE workflow_history_runs SET {', '.join(sets)} "
-                "WHERE thread_id = %s",
-                values,
-            )
-            changed = cur.rowcount
+            changed = _update_run_on(cur, thread_id, fields)
         conn.commit()
-    return bool(changed and changed > 0)
+    return changed
 
 
 def update_history_status(
@@ -324,6 +351,43 @@ def soft_delete_history_run(thread_id: str) -> bool:
             changed = cur.rowcount
         conn.commit()
     return bool(changed and changed > 0)
+
+
+def begin_delete_run(thread_id: str) -> bool:
+    """P1-09:删除状态机第一步 —— 在清理不可逆资源前先写墓碑(deleting)。
+
+    幂等:已处于 deleting/deleted 的行返回 True(可续做清理),不存在返回 False。
+    """
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE workflow_history_runs "
+                "SET deleted_at = COALESCE(deleted_at, now()), updated_at = now(), "
+                "    metadata_json = metadata_json || %s::jsonb "
+                "WHERE thread_id = %s "
+                "  AND COALESCE(metadata_json->>'delete_state', '') NOT IN ('deleted','cleanup_completed') "
+                "RETURNING thread_id",
+                (_jsonb({"delete_state": "deleting"}), thread_id),
+            )
+            changed = cur.fetchone() is not None
+        conn.commit()
+    return changed
+
+
+def finish_delete_run(thread_id: str, *, status: str, error: str | None = None) -> None:
+    """P1-09:删除状态机第二步 —— 标记清理完成或失败(可重试)。"""
+    status = status if status in ("cleanup_completed", "cleanup_failed", "deleted") else "cleanup_failed"
+    patch: dict[str, Any] = {"delete_state": status}
+    if error:
+        patch["delete_error"] = str(error)[:1000]
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "UPDATE workflow_history_runs SET metadata_json = metadata_json || %s::jsonb, "
+                "updated_at = now() WHERE thread_id = %s",
+                (_jsonb(patch), thread_id),
+            )
+        conn.commit()
 
 
 # ---------------------------------------------------------------------------
@@ -420,9 +484,13 @@ def list_history_runs(
         c_created = decoded["created_at"]
         c_tid = decoded["thread_id"]
         if c_created:
+            # P0-02:排序是 created_at DESC NULLS LAST。非 NULL 游标翻到最后一条
+            # 非 NULL 行时,必须还能继续读到 created_at IS NULL 的尾部段。原实现
+            # 只比较 < 游标时间,把 NULL 段整体漏掉。
             where.append(
                 "(r.created_at < %s::timestamptz OR "
-                "(r.created_at = %s::timestamptz AND r.thread_id < %s))"
+                "(r.created_at = %s::timestamptz AND r.thread_id < %s) OR "
+                "r.created_at IS NULL)"
             )
             params.extend([c_created, c_created, c_tid])
         else:
@@ -452,11 +520,7 @@ def list_history_runs(
 # ---------------------------------------------------------------------------
 # Artifact 索引
 # ---------------------------------------------------------------------------
-def upsert_history_artifacts(thread_id: str, artifacts: Iterable[dict[str, Any]]) -> int:
-    """批量 upsert 文件索引(唯一键 ``thread,root,relative_path``)。返回处理条数。"""
-    items = list(artifacts)
-    if not items:
-        return 0
+def _artifact_rows(thread_id: str, items: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
     rows: list[tuple[Any, ...]] = []
     for art in items:
         rows.append(
@@ -473,26 +537,64 @@ def upsert_history_artifacts(thread_id: str, artifacts: Iterable[dict[str, Any]]
                 art.get("created_at"),
             )
         )
+    return rows
+
+
+def _upsert_artifacts_on(
+    cur: psycopg.Cursor, thread_id: str, items: list[dict[str, Any]]
+) -> int:
+    """在给定 cursor 上批量 upsert 文件索引。不 commit。"""
+    if not items:
+        return 0
+    cur.executemany(
+        "INSERT INTO workflow_history_artifacts "
+        "(thread_id, storage_root_key, relative_path, artifact_type, "
+        " original_name, size_bytes, sha256, is_present, metadata_json, created_at) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s) "
+        "ON CONFLICT (thread_id, storage_root_key, relative_path) DO UPDATE SET "
+        "  artifact_type = EXCLUDED.artifact_type, "
+        "  original_name = EXCLUDED.original_name, "
+        "  size_bytes = EXCLUDED.size_bytes, "
+        "  sha256 = COALESCE(EXCLUDED.sha256, workflow_history_artifacts.sha256), "
+        "  is_present = EXCLUDED.is_present, "
+        "  metadata_json = workflow_history_artifacts.metadata_json || EXCLUDED.metadata_json, "
+        "  created_at = COALESCE(EXCLUDED.created_at, workflow_history_artifacts.created_at), "
+        "  updated_at = now()",
+        _artifact_rows(thread_id, items),
+    )
+    return len(items)
+
+
+def _mark_absent_artifacts_on(
+    cur: psycopg.Cursor, thread_id: str, storage_root_key: str, items: list[dict[str, Any]]
+) -> None:
+    """把该 root 下未出现在本次清单的旧 artifact 标记为缺失。不 commit。"""
+    keep = {str(a.get("relative_path") or "").replace("\\", "/") for a in items}
+    if keep:
+        cur.execute(
+            "UPDATE workflow_history_artifacts SET is_present = FALSE, updated_at = now() "
+            "WHERE thread_id = %s AND storage_root_key = %s "
+            "AND NOT (relative_path = ANY(%s)) AND is_present = TRUE",
+            (thread_id, storage_root_key, sorted(keep)),
+        )
+    else:
+        cur.execute(
+            "UPDATE workflow_history_artifacts SET is_present = FALSE, updated_at = now() "
+            "WHERE thread_id = %s AND storage_root_key = %s AND is_present = TRUE",
+            (thread_id, storage_root_key),
+        )
+
+
+def upsert_history_artifacts(thread_id: str, artifacts: Iterable[dict[str, Any]]) -> int:
+    """批量 upsert 文件索引(唯一键 ``thread,root,relative_path``)。返回处理条数。"""
+    items = list(artifacts)
+    if not items:
+        return 0
     with _conn() as conn:
         with conn.cursor() as cur:
-            cur.executemany(
-                "INSERT INTO workflow_history_artifacts "
-                "(thread_id, storage_root_key, relative_path, artifact_type, "
-                " original_name, size_bytes, sha256, is_present, metadata_json, created_at) "
-                "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s::jsonb, %s) "
-                "ON CONFLICT (thread_id, storage_root_key, relative_path) DO UPDATE SET "
-                "  artifact_type = EXCLUDED.artifact_type, "
-                "  original_name = EXCLUDED.original_name, "
-                "  size_bytes = EXCLUDED.size_bytes, "
-                "  sha256 = COALESCE(EXCLUDED.sha256, workflow_history_artifacts.sha256), "
-                "  is_present = EXCLUDED.is_present, "
-                "  metadata_json = workflow_history_artifacts.metadata_json || EXCLUDED.metadata_json, "
-                "  created_at = COALESCE(EXCLUDED.created_at, workflow_history_artifacts.created_at), "
-                "  updated_at = now()",
-                rows,
-            )
+            count = _upsert_artifacts_on(cur, thread_id, items)
         conn.commit()
-    return len(rows)
+    return count
 
 
 def replace_history_artifacts(
@@ -500,25 +602,16 @@ def replace_history_artifacts(
     storage_root_key: str,
     artifacts: Iterable[dict[str, Any]],
 ) -> int:
-    """用一个来源根的最新清单替换索引:未再出现的旧文件标记 ``is_present=false``。"""
+    """用一个来源根的最新清单替换索引:未再出现的旧文件标记 ``is_present=false``。
+
+    P0-03:upsert 与 absent 标记在同一连接同一事务内完成;任一步失败整批回滚,
+    不会留下"新清单已写入但旧文件仍标存在"的半截状态。
+    """
     items = list(artifacts)
-    count = upsert_history_artifacts(thread_id, items)
-    keep = {str(a.get("relative_path") or "").replace("\\", "/") for a in items}
     with _conn() as conn:
         with conn.cursor() as cur:
-            if keep:
-                cur.execute(
-                    "UPDATE workflow_history_artifacts SET is_present = FALSE, updated_at = now() "
-                    "WHERE thread_id = %s AND storage_root_key = %s "
-                    "AND NOT (relative_path = ANY(%s)) AND is_present = TRUE",
-                    (thread_id, storage_root_key, sorted(keep)),
-                )
-            else:
-                cur.execute(
-                    "UPDATE workflow_history_artifacts SET is_present = FALSE, updated_at = now() "
-                    "WHERE thread_id = %s AND storage_root_key = %s AND is_present = TRUE",
-                    (thread_id, storage_root_key),
-                )
+            count = _upsert_artifacts_on(cur, thread_id, items)
+            _mark_absent_artifacts_on(cur, thread_id, storage_root_key, items)
         conn.commit()
     return count
 
@@ -539,6 +632,178 @@ def list_history_artifacts(thread_id: str) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # 来源登记
 # ---------------------------------------------------------------------------
+def _record_import_item_on(
+    cur: psycopg.Cursor,
+    batch_id: int,
+    *,
+    source_type: str,
+    source_key: str,
+    thread_id: str | None,
+    action: str,
+    status: str,
+    content_hash: str | None = None,
+    error_message: str | None = None,
+) -> None:
+    """在给定 cursor 上写单条导入审计。不 commit。"""
+    action = action if action in (
+        "inserted", "updated", "skipped", "conflict", "failed"
+    ) else "failed"
+    cur.execute(
+        "INSERT INTO workflow_history_import_items "
+        "(batch_id, source_type, source_key, thread_id, action, status, "
+        " content_hash, error_message) "
+        "VALUES (%s, %s, %s, %s, %s, %s, %s, %s) "
+        "ON CONFLICT (batch_id, source_type, source_key) DO UPDATE SET "
+        "  thread_id = EXCLUDED.thread_id, action = EXCLUDED.action, "
+        "  status = EXCLUDED.status, content_hash = EXCLUDED.content_hash, "
+        "  error_message = EXCLUDED.error_message, processed_at = now()",
+        (int(batch_id), source_type, source_key, thread_id, action, status,
+         content_hash, error_message),
+    )
+
+
+def _row_source_tuple(src: dict[str, Any]) -> tuple[str, str, dict[str, Any] | None, str | None]:
+    return (
+        str(src.get("source_type") or ""),
+        str(src.get("source_key") or ""),
+        src.get("payload") if isinstance(src.get("payload"), dict) else {},
+        src.get("content_hash"),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 单事务 bundle API(P0-03)
+# ---------------------------------------------------------------------------
+def register_history_bundle(
+    *,
+    run: dict[str, Any],
+    artifacts: Iterable[dict[str, Any]] = (),
+    sources: Iterable[dict[str, Any]] = (),
+) -> None:
+    """单事务登记新任务:主记录 + artifact + source 一次提交。
+
+    P0-03:替换 history_service.register_new_run 里"主表 commit → artifact commit →
+    source commit"的多次独立提交。任一步失败 ⇒ 整批回滚,不留"已登记主表但无
+    文件索引"的半条任务。调用方仍负责文件目录的 saga 回滚。
+    """
+    with _conn() as conn:
+        try:
+            with conn.cursor() as cur:
+                _upsert_run_on(cur, run, update=False)
+                thread_id = str(run.get("thread_id") or "").strip()
+                arts = list(artifacts)
+                if arts:
+                    root_key = str(
+                        arts[0].get("storage_root_key")
+                        or run.get("storage_root_key")
+                        or "console_primary"
+                    )
+                    _upsert_artifacts_on(cur, thread_id, arts)
+                    _mark_absent_artifacts_on(cur, thread_id, root_key, arts)
+                for src in sources:
+                    stype, skey, payload, shash = _row_source_tuple(src)
+                    if stype and skey:
+                        _record_source_on(
+                            cur, thread_id, stype, skey,
+                            payload=payload, content_hash=shash,
+                        )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def apply_history_import_item(
+    *,
+    thread_id: str,
+    action: str,
+    run: dict[str, Any] | None,
+    update_fields: dict[str, Any] | None,
+    artifacts: Iterable[dict[str, Any]] = (),
+    artifact_root_key: str | None,
+    sources: Iterable[dict[str, Any]] = (),
+    batch_id: int | None,
+    source_type: str,
+    source_key: str,
+    content_hash: str | None,
+    error_message: str | None,
+    item_status: str = "done",
+) -> None:
+    """单事务落一条导入项:主表(新增/补齐) + artifact + source + 审计一次提交。
+
+    P0-03:替换 history_importer._apply_item 的多段独立提交。单条失败则该 thread
+    本次全部 DB 改动回滚,批次可继续处理其它 thread。
+    """
+    if action in ("skipped", "conflict"):
+        if batch_id is not None:
+            with _conn() as conn:
+                with conn.cursor() as cur:
+                    _record_import_item_on(
+                        cur, batch_id, source_type=source_type, source_key=source_key,
+                        thread_id=thread_id, action=action, status=item_status,
+                        content_hash=content_hash, error_message=error_message,
+                    )
+                conn.commit()
+        return
+    with _conn() as conn:
+        try:
+            with conn.cursor() as cur:
+                if update_fields:
+                    _update_run_on(cur, thread_id, update_fields)
+                elif run is not None:
+                    created = _upsert_run_on(cur, run, update=True)
+                    if not created and batch_id is None:
+                        pass  # 并发更新场景:upsert 已做受控 COALESCE 更新
+                arts = list(artifacts)
+                if arts:
+                    root_key = str(
+                        artifact_root_key
+                        or arts[0].get("storage_root_key")
+                        or "console_primary"
+                    )
+                    _upsert_artifacts_on(cur, thread_id, arts)
+                    _mark_absent_artifacts_on(cur, thread_id, root_key, arts)
+                for src in sources:
+                    stype, skey, payload, shash = _row_source_tuple(src)
+                    if stype and skey:
+                        _record_source_on(
+                            cur, thread_id, stype, skey,
+                            payload=payload, content_hash=shash,
+                        )
+                if batch_id is not None:
+                    _record_import_item_on(
+                        cur, batch_id, source_type=source_type, source_key=source_key,
+                        thread_id=thread_id, action=action, status=item_status,
+                        content_hash=content_hash, error_message=error_message,
+                    )
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def _record_source_on(
+    cur: psycopg.Cursor,
+    thread_id: str,
+    source_type: str,
+    source_key: str,
+    *,
+    payload: dict[str, Any] | None = None,
+    content_hash: str | None = None,
+) -> None:
+    """在给定 cursor 上登记来源证据。不 commit。"""
+    cur.execute(
+        "INSERT INTO workflow_history_sources "
+        "(thread_id, source_type, source_key, source_payload, content_hash) "
+        "VALUES (%s, %s, %s, %s::jsonb, %s) "
+        "ON CONFLICT (source_type, source_key) DO UPDATE SET "
+        "  source_payload = EXCLUDED.source_payload, "
+        "  content_hash = COALESCE(EXCLUDED.content_hash, workflow_history_sources.content_hash), "
+        "  last_seen_at = now()",
+        (thread_id, source_type, source_key, _jsonb(payload or {}), content_hash),
+    )
+
+
 def record_history_source(
     thread_id: str,
     source_type: str,
@@ -550,15 +815,9 @@ def record_history_source(
     """登记来源证据;同一 ``(source_type, source_key)`` 幂等更新。"""
     with _conn() as conn:
         with conn.cursor() as cur:
-            cur.execute(
-                "INSERT INTO workflow_history_sources "
-                "(thread_id, source_type, source_key, source_payload, content_hash) "
-                "VALUES (%s, %s, %s, %s::jsonb, %s) "
-                "ON CONFLICT (source_type, source_key) DO UPDATE SET "
-                "  source_payload = EXCLUDED.source_payload, "
-                "  content_hash = COALESCE(EXCLUDED.content_hash, workflow_history_sources.content_hash), "
-                "  last_seen_at = now()",
-                (thread_id, source_type, source_key, _jsonb(payload or {}), content_hash),
+            _record_source_on(
+                cur, thread_id, source_type, source_key,
+                payload=payload, content_hash=content_hash,
             )
         conn.commit()
 
@@ -622,8 +881,10 @@ def create_import_batch(
     mode: str,
     *,
     batch_id: int | None = None,
+    fingerprint: dict[str, Any] | None = None,
 ) -> int:
     mode = mode if mode in ("dry_run", "apply", "resume") else "dry_run"
+    fp = fingerprint or {}
     with _conn() as conn:
         with conn.cursor() as cur:
             if batch_id is not None:
@@ -640,13 +901,34 @@ def create_import_batch(
                 conn.commit()
                 return int(row[0])
             cur.execute(
-                "INSERT INTO workflow_history_import_batches (status, source_roots, mode) "
-                "VALUES ('running', %s::jsonb, %s) RETURNING id",
-                (_jsonb(source_roots), mode),
+                "INSERT INTO workflow_history_import_batches "
+                "(status, source_roots, mode, source_roots_canonical, "
+                " db_fingerprint, params_fingerprint) "
+                "VALUES ('running', %s::jsonb, %s, %s::jsonb, %s, %s) RETURNING id",
+                (
+                    _jsonb(source_roots), mode,
+                    _jsonb(fp.get("source_roots_canonical") or []),
+                    fp.get("db_fingerprint"), fp.get("params_fingerprint"),
+                ),
             )
             new_id = int(cur.fetchone()[0])
         conn.commit()
     return new_id
+
+
+def get_import_batch(batch_id: int) -> dict[str, Any] | None:
+    """取批次元数据(含 fingerprint),供 --resume 校验。"""
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT id, status, mode, source_roots, source_roots_canonical, "
+                "db_fingerprint, params_fingerprint, started_at, finished_at "
+                "FROM workflow_history_import_batches WHERE id = %s",
+                (int(batch_id),),
+            )
+            cols = [d.name for d in cur.description]
+            row = cur.fetchone()
+    return _row_dict(row, cols) if row else None
 
 
 def finish_import_batch(
@@ -719,10 +1001,77 @@ def list_import_items(batch_id: int) -> list[dict[str, Any]]:
 # ---------------------------------------------------------------------------
 # 可用性
 # ---------------------------------------------------------------------------
+def reconcile_status_from_events(limit: int = 200) -> dict[str, int]:
+    """P1-05:按最新事件对齐主表状态投影(可重试,不误写终态)。
+
+    只处理"主表非终态且与最新事件派生状态不一致"的行;终态(completed/failed/
+    cancelled)一旦落库不再被事件回写。失败行计数返回,供可观测重试。
+    """
+    stats = {"checked": 0, "aligned": 0, "failed": 0}
+    with _conn() as conn:
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "SELECT r.thread_id, r.status, e.event_type, e.payload "
+                    "FROM workflow_history_runs r "
+                    "JOIN LATERAL ("
+                    "  SELECT event_type, payload FROM workflow_run_events e2 "
+                    "  WHERE e2.thread_id = r.thread_id ORDER BY e2.id DESC LIMIT 1"
+                    ") e ON TRUE "
+                    "WHERE r.deleted_at IS NULL AND r.status NOT IN ('completed','failed','cancelled') "
+                    "ORDER BY r.updated_at ASC LIMIT %s",
+                    (max(1, min(int(limit), 1000)),),
+                )
+                rows = cur.fetchall()
+                stats["checked"] = len(rows)
+                for thread_id, status, event_type, payload in rows:
+                    try:
+                        data = payload if isinstance(payload, dict) else _load_json(payload, {})
+                        summary = data.get("summary") if isinstance(data, dict) else {}
+                        # 终态事件 → 对齐主表;非终态事件不改 DB 状态(运行态由事件表表达)
+                        target = None
+                        if event_type == "run.completed":
+                            target = "completed"
+                        elif event_type == "run.failed":
+                            target = "failed"
+                        elif event_type == "run.cancelled":
+                            target = "cancelled"
+                        elif event_type == "controller.finished" and isinstance(summary, dict):
+                            outcome_map = {
+                                "done": "completed", "failed": "failed", "crashed": "crashed",
+                                "cancelled": "cancelled", "budget": "budget_exhausted",
+                                "stalled": "stalled", "need_input": "need_input",
+                            }
+                            target = outcome_map.get(str(summary.get("outcome") or ""))
+                        # 主表行已被 WHERE 限制为非终态;target 合法且不同则对齐。
+                        if target and target in STATUSES and status != target:
+                            cur.execute(
+                                "UPDATE workflow_history_runs SET status = %s, "
+                                "updated_at = now() WHERE thread_id = %s",
+                                (target, thread_id),
+                            )
+                            stats["aligned"] += 1
+                    except Exception:  # noqa: BLE001 — 单行失败不中断对账
+                        stats["failed"] += 1
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+    return stats
+
+
 def history_schema_ready() -> bool:
     """历史目录表是否已迁移(只读探测;数据库不可达时抛 503 语义)。"""
     with _conn() as conn:
         with conn.cursor() as cur:
-            cur.execute("SELECT to_regclass('public.workflow_history_runs')")
-            row = cur.fetchone()
-    return bool(row and row[0])
+            cur.execute(
+                "SELECT count(*) FROM information_schema.tables "
+                "WHERE table_schema = 'public' AND table_name = ANY(%s)",
+                ([
+                    "workflow_history_runs", "workflow_history_artifacts",
+                    "workflow_history_sources", "workflow_history_import_batches",
+                    "workflow_history_import_items",
+                ],),
+            )
+            count = int(cur.fetchone()[0])
+    return count == 5

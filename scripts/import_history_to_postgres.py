@@ -110,6 +110,27 @@ def main(argv: list[str] | None = None) -> int:
         exists = "OK" if Path(root.path).is_dir() else "缺失/不可读"
         print(f"  - {root.key} = {root.path} [{exists}]")
 
+    # P1-06:apply 前强制校验来源根 key/path 与运行时 allowlist 一致;
+    # dry-run 只报告不一致(不阻断盘点),apply/resume 则 fail-closed。
+    try:
+        root_problems = history_importer.validate_source_roots_against_runtime(
+            roots, strict=bool(args.apply)
+        )
+        if root_problems:
+            for problem in root_problems:
+                print(f"[来源根告警] {problem}", file=sys.stderr)
+    except ValueError as e:
+        print(f"\n[FAIL-CLOSED] 来源根校验失败: {e}", file=sys.stderr)
+        return 2
+
+    # P1-07:冻结 fingerprint(来源根 + 目标库 + 参数),新建批次写入,续跑校验
+    fingerprint = history_importer.build_fingerprint(
+        roots,
+        db_uri=args.db_uri,
+        include_db_threads=args.include_db_threads,
+        verify_hash=args.verify_hash,
+    )
+
     try:
         plan, scan_errors = history_importer.build_plan(
             roots,
@@ -137,9 +158,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.apply:
         try:
             batch_id, counts = history_importer.apply_plan(
-                plan, batch_id=args.batch_id, resume=args.resume
+                plan, batch_id=args.batch_id, resume=args.resume,
+                fingerprint=fingerprint,
             )
         except HistoryStoreUnavailable as e:
+            print(f"\n[FAIL-CLOSED] {e}", file=sys.stderr)
+            return 2
+        except ValueError as e:  # P1-07:resume fingerprint 不一致
             print(f"\n[FAIL-CLOSED] {e}", file=sys.stderr)
             return 2
         print(f"\n写入完成,批次 ID = {batch_id}")
@@ -151,6 +176,8 @@ def main(argv: list[str] | None = None) -> int:
     payload["mode"] = "apply" if args.apply else "dry_run"
     payload["counts"] = counts
     payload["scan_errors"] = scan_errors
+    payload["fingerprint"] = fingerprint
+    payload["source_root_problems"] = root_problems
     markdown = history_importer.build_report_markdown(
         plan, counts=counts, batch_id=batch_id
     )

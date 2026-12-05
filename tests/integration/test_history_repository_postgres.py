@@ -136,3 +136,101 @@ def test_batch_and_items(history_uri):
     items = repo.list_import_items(batch)
     assert len(items) == 1
     assert items[0]["action"] == "inserted"
+
+
+def test_microsecond_cursor_no_gaps(history_uri):
+    """P0-02:同一秒内微秒不同的多条记录翻页无重复无遗漏。"""
+    base = "2026-12-02T03:04:05."
+    for index in range(6):
+        created = f"{base}{index:06d}+00:00"
+        repo.create_history_run(_run(f"console-0000000001{index:02d}", created_at=created))
+    seen: list[str] = []
+    cursor = None
+    for _ in range(10):
+        rows, more, cursor = repo.list_history_runs(limit=2, cursor=cursor)
+        seen.extend(r["thread_id"] for r in rows)
+        if not more:
+            break
+    assert len(seen) == len(set(seen)) == 6
+    # 微秒倒序
+    assert seen == [f"console-0000000001{i:02d}" for i in reversed(range(6))]
+
+
+def test_null_created_at_reachable_across_pages(history_uri):
+    """P0-02:非 NULL 页翻完后仍能到达 created_at IS NULL 的尾部段。"""
+    for index in range(3):
+        repo.create_history_run(
+            _run(f"console-0000000002{index:02d}", created_at=f"2026-12-03T00:00:0{index}+00:00")
+        )
+    for index in range(2):
+        repo.create_history_run(_run(f"console-0000000003{index:02d}", created_at=None))
+    seen: list[str] = []
+    cursor = None
+    for _ in range(10):
+        rows, more, cursor = repo.list_history_runs(limit=2, cursor=cursor)
+        seen.extend(r["thread_id"] for r in rows)
+        if not more:
+            break
+    assert len(seen) == len(set(seen)) == 5
+    # 两条 NULL 记录都在结果里
+    assert "console-000000000300" in seen and "console-000000000301" in seen
+
+
+def test_replace_artifacts_is_atomic(history_uri, monkeypatch):
+    """P0-03:absent 标记失败时整次替换回滚,不留下半截索引。"""
+    tid = "console-000000000040"
+    repo.create_history_run(_run(tid))
+    repo.replace_history_artifacts(
+        tid, "console_primary",
+        [{"storage_root_key": "console_primary", "relative_path": "inputs/a.mp4",
+          "artifact_type": "input_video", "size_bytes": 1}],
+    )
+    real = repo._mark_absent_artifacts_on
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("inject failure at absent marking")
+
+    monkeypatch.setattr(repo, "_mark_absent_artifacts_on", boom)
+    try:
+        repo.replace_history_artifacts(
+            tid, "console_primary",
+            [{"storage_root_key": "console_primary", "relative_path": "inputs/b.mp4",
+              "artifact_type": "input_video", "size_bytes": 2}],
+        )
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected injected failure")
+    finally:
+        monkeypatch.setattr(repo, "_mark_absent_artifacts_on", real)
+    arts = repo.list_history_artifacts(tid)
+    rels = [a["relative_path"] for a in arts]
+    # b.mp4 的 upsert 应回滚,不存在;b 之外仍只有 a.mp4
+    assert "inputs/b.mp4" not in rels
+    assert "inputs/a.mp4" in rels
+
+
+def test_register_history_bundle_atomic(history_uri, monkeypatch):
+    """P0-03:bundle 任一表写失败时主记录不残留。"""
+    tid = "console-000000000041"
+    real = repo._record_source_on
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("inject failure at source")
+
+    monkeypatch.setattr(repo, "_record_source_on", boom)
+    try:
+        repo.register_history_bundle(
+            run=_run(tid),
+            artifacts=[{"storage_root_key": "console_primary", "relative_path": "inputs/a.mp4",
+                        "artifact_type": "input_video"}],
+            sources=[{"source_type": "console_run_json", "source_key": f"primary:{tid}"}],
+        )
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected injected failure")
+    finally:
+        monkeypatch.setattr(repo, "_record_source_on", real)
+    assert repo.get_history_run(tid) is None
+    assert repo.list_history_artifacts(tid) == []

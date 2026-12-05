@@ -95,6 +95,22 @@ class TestScanSourceRoot:
         assert items[0].run["run_kind"] == "legacy_orphan"
         assert "record_error" in items[0].run["metadata_json"]
 
+    def test_missing_initial_state_is_partial(self, tmp_path):
+        """P1-04:console_run.json 合法但缺 initial_state → partial,不得标 complete。"""
+        task = tmp_path / "console-eeeeeeeeeeee"
+        task.mkdir(parents=True)
+        (task / "inputs").mkdir()
+        (task / "inputs" / "0001.mp4").write_bytes(b"abc")
+        (task / "console_run.json").write_text(
+            json.dumps({
+                "thread_id": "console-eeeeeeeeeeee", "status": "prepared",
+                "files": [{"path": "inputs/0001.mp4", "bytes": 3}],
+            }),
+            encoding="utf-8",
+        )
+        items, _ = hi.scan_source_root(ScanRoot("console_primary", tmp_path))
+        assert items[0].run["metadata_completeness"] == "partial"
+
     def test_missing_root_reports_error(self, tmp_path):
         items, errors = hi.scan_source_root(ScanRoot("console_primary", tmp_path / "nope"))
         assert items == []
@@ -123,19 +139,43 @@ class TestPlan:
         assert plan.items[0].action == "conflict"
         assert "哈希" in (plan.items[0].error or "")
 
-    def test_skipped_when_same_hash(self, tmp_path, monkeypatch):
+    def test_skipped_only_when_all_sources_exist_same_hash(self, tmp_path, monkeypatch):
+        """P0-01:所有来源都已登记且哈希一致才整体 skipped。"""
         _write_record(tmp_path / "console-aaaaaaaaaaaa", thread_id="console-aaaaaaaaaaaa")
         items, _ = hi.scan_source_root(ScanRoot("console_primary", tmp_path))
         item = items[0]
         existing = {
-            (item.source_type, item.source_key): {
+            (str(s["source_type"]), str(s["source_key"])): {
+                "thread_id": item.thread_id, "content_hash": item.content_hash,
+            }
+            for s in item.sources
+        }
+        monkeypatch.setattr(hi, "_existing_index", lambda: existing)
+        monkeypatch.setattr(hi.repo, "existing_thread_ids", lambda **k: {item.thread_id})
+        plan, _ = hi.build_plan([ScanRoot("console_primary", tmp_path)])
+        assert plan.items[0].action == "skipped"
+        assert plan.items[0].new_sources == 0
+
+    def test_partial_source_is_updated_not_skipped(self, tmp_path, monkeypatch):
+        """P0-01:仅部分来源已登记 → updated 并补齐缺失来源,不得整体 skip。"""
+        _write_record(tmp_path / "console-aaaaaaaaaaaa", thread_id="console-aaaaaaaaaaaa")
+        items, _ = hi.scan_source_root(ScanRoot("console_primary", tmp_path))
+        item = items[0]
+        # 只登记第一个来源(console_run_json),output_directory 缺失
+        first = item.sources[0]
+        existing = {
+            (str(first["source_type"]), str(first["source_key"])): {
                 "thread_id": item.thread_id, "content_hash": item.content_hash,
             }
         }
         monkeypatch.setattr(hi, "_existing_index", lambda: existing)
         monkeypatch.setattr(hi.repo, "existing_thread_ids", lambda **k: {item.thread_id})
         plan, _ = hi.build_plan([ScanRoot("console_primary", tmp_path)])
-        assert plan.items[0].action == "skipped"
+        planned = plan.items[0]
+        assert planned.action == "updated"
+        assert planned.new_sources == 1
+        # 待写入来源正好是缺失的那个 output_directory
+        assert planned.pending_sources[0]["source_type"] == "output_directory"
 
     def test_updated_when_run_exists_but_source_missing(self, tmp_path, monkeypatch):
         _write_record(tmp_path / "console-aaaaaaaaaaaa", thread_id="console-aaaaaaaaaaaa")
@@ -170,3 +210,20 @@ class TestDbOnlyItem:
         assert item.thread_id == tid
         assert item.run["metadata_completeness"] == "checkpoint_only"
         assert item.run["created_at"] is None
+
+    def test_agent_projected_from_event_summary(self):
+        """P1-03:record 无 agent 时,从 latest event summary 投影并标注来源。"""
+        item = hi._db_only_item("console-ffffffffffff", {
+            "events": {
+                "count": 1,
+                "first_occurred_at": "2026-12-04T05:37:28Z",
+                "latest": {
+                    "event_type": "controller.started",
+                    "occurred_at": "2026-12-04T05:37:28Z",
+                    "summary": {"agent": "qoder", "attempt_id": "4ad9bc40c443"},
+                },
+            },
+        })
+        assert item.run["agent"] == "qoder"
+        assert item.run["record_json"]["agent_source"] == "event_summary"
+        assert item.run["metadata_json"]["agent_source"] == "event_summary"
