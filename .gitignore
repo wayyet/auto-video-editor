@@ -99,3 +99,6 @@ runtime/jianying_music_library.local.jsonl
 # 第十一期:数据库备份与历史导入报告(含现场数据/路径,仅留本机审计,不入库)
 backups/
 reports/
+
+# pytest 运行日志(含本机绝对路径,不入库)
+.pytest_*.log
