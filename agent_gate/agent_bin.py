@@ -37,11 +37,21 @@ WELL_KNOWN_DIRS: dict[str, tuple[str, ...]] = {
 }
 
 #: ffmpeg 没有统一的安装位置,列几种常见摆法(支持 ``*`` 通配)。
+#: 2026-12-06:补 ``~/Downloads/*/.../ffmpeg/*/bin`` —— 本机 ffmpeg 随项目
+#: 放在 ``Downloads/<项目组>/<项目>/ffmpeg/<版本>/bin``,旧的 ``~/ffmpeg/*/bin``
+#: 完全覆盖不到,导致 ``resolve_executable`` 返回 None、worker PATH 没补,
+#: 全量单测出现 20 FAILED + 3 ERROR(全是 ffprobe/ffmpeg 找不到)。
+#: 用有限深度 ``*`` 而不是 ``**``:后者递归 Downloads 要 11s,前者 <1ms。
+_FFMPEG_DIRS: tuple[str, ...] = (
+    "C:/ffmpeg/*/bin", "C:/ffmpeg/bin", "C:/Program Files/ffmpeg/bin",
+    "~/ffmpeg/*/bin", "~/ffmpeg/bin",
+    "~/Downloads/*/ffmpeg/*/bin",
+    "~/Downloads/*/*/ffmpeg/*/bin",
+    "~/Downloads/*/*/*/ffmpeg/*/bin",
+)
 GLOBAL_DIRS: dict[str, tuple[str, ...]] = {
-    "ffmpeg": ("C:/ffmpeg/*/bin", "C:/ffmpeg/bin", "C:/Program Files/ffmpeg/bin",
-               "~/ffmpeg/*/bin", "~/ffmpeg/bin"),
-    "ffprobe": ("C:/ffmpeg/*/bin", "C:/ffmpeg/bin", "C:/Program Files/ffmpeg/bin",
-                "~/ffmpeg/*/bin", "~/ffmpeg/bin"),
+    "ffmpeg": _FFMPEG_DIRS,
+    "ffprobe": _FFMPEG_DIRS,
 }
 
 #: 工具名 → 操作员可用的环境变量。设了就以它为准。

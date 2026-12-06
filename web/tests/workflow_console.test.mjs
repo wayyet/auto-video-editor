@@ -12,7 +12,7 @@ import assert from "node:assert/strict";
 
 import {
   CONSOLE_API_PATHS, CONSOLE_AGENTS, DEFAULT_LIMITS, HISTORY_STATE_LABEL, acceptCreated, addFiles,
-  applyEvent, beginUpload, buildCreateFormData, canAttach, canCancel, canDelete, canResume, canResumeOrRetry, canSubmit,
+  applyEvent, beginUpload, buildCreateFormData, canAttach, canCancel, canDelete, canResume, canResumeOrRetry, canStart, canSubmit,
   createConsoleState, createMonitorState, failSubmission, filterHistoryRows, formatAttemptEntry,
   formatBytes, formatDuration, friendlyError, historyActions, makeFileEntry,
   parseResumeValue, removeFile, updateProgress, validateNewFiles, validateParams,
@@ -328,15 +328,27 @@ test("canDelete 状态门禁(仅终态 + prepared;与服务端 DELETABLE_STATES 
   }
 });
 
+test("canStart:prepared 与可重试 failed 才允许同 Thread 启动", () => {
+  assert.equal(canStart("prepared"), true);
+  assert.equal(canStart("prepared", { retryable: false }), true); // prepared 不看 retryable
+  assert.equal(canStart("failed"), true);
+  assert.equal(canStart("failed", { retryable: true }), true);
+  assert.equal(canStart("failed", { retryable: false }), false);
+  for (const s of ["starting", "running", "waiting_human", "completed", "cancelled", "orphaned", "unknown"]) {
+    assert.equal(canStart(s), false, s);
+  }
+});
+
 test("canAttach / historyActions 按状态给操作提示", () => {
   for (const state of ["orphaned", "budget_exhausted", "stalled"]) assert.equal(canAttach(state), true);
   for (const state of ["running", "failed", "crashed", "completed"]) assert.equal(canAttach(state), false);
-  assert.deepEqual(historyActions({ state: "waiting_human" }), { resume: true, cancel: false, attach: false, delete: false });
-  assert.deepEqual(historyActions({ state: "running" }), { resume: false, cancel: true, attach: false, delete: false });
-  assert.deepEqual(historyActions({ state: "orphaned" }), { resume: false, cancel: false, attach: true, delete: false });
-  assert.deepEqual(historyActions({ state: "completed" }), { resume: false, cancel: false, attach: false, delete: true });
-  assert.deepEqual(historyActions({ state: "prepared" }), { resume: false, cancel: false, attach: false, delete: true });
-  assert.deepEqual(historyActions(null), { resume: false, cancel: false, attach: false, delete: false });
+  assert.deepEqual(historyActions({ state: "waiting_human" }), { start: false, resume: true, cancel: false, attach: false, delete: false });
+  assert.deepEqual(historyActions({ state: "running" }), { start: false, resume: false, cancel: true, attach: false, delete: false });
+  assert.deepEqual(historyActions({ state: "orphaned" }), { start: false, resume: false, cancel: false, attach: true, delete: false });
+  assert.deepEqual(historyActions({ state: "completed" }), { start: false, resume: false, cancel: false, attach: false, delete: true });
+  assert.deepEqual(historyActions({ state: "prepared" }), { start: true, resume: false, cancel: false, attach: false, delete: true });
+  assert.deepEqual(historyActions({ state: "failed", retryable: false }), { start: false, resume: false, cancel: false, attach: false, delete: true });
+  assert.deepEqual(historyActions(null), { start: false, resume: false, cancel: false, attach: false, delete: false });
 });
 
 test("filterHistoryRows:空查询原样返回;按 thread_id/状态/中文词/时间过滤", () => {

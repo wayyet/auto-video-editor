@@ -2,7 +2,7 @@
 # auto-video-editor 一键停止(生产全栈)
 #
 # 与 start_production.ps1 对称 —— 把启动时拉起的进程 / 容器按逆序停掉:
-#   Phase 1  python run_workflow.py + agent_gate worker
+#   Phase 1  python run_workflow.py + agent_gate worker/drive
 #   Phase 2  只读监控服务 monitor_fastapi(按 PID 文件 kill + 命令行兜底)
 #            (2026-11-04 阶段5:7860 从 OpenStoryline Web 换为 monitor_fastapi:app)
 #   Phase 3  edb-postgres16 容器 (复用 scripts\stop_postgres.ps1)
@@ -71,7 +71,7 @@ function Write-Plan {
 
 if ($WhatIf) {
     Write-Plan '[WhatIf] 不会执行任何修改,以下为计划:' 'Yellow'
-    Write-Plan '  Phase 1:kill python run_workflow.py (--production) + agent_gate worker'
+    Write-Plan '  Phase 1:kill python run_workflow.py (--production) + agent_gate worker/drive'
     Write-Plan '  Phase 2:Stop-Process 只读监控服务 monitor_fastapi (按 PID 文件 + 命令行兜底)'
     Write-Plan '         (PID 文件标记 reused=true 时 → 复用进程保留不动,只提示手动处理)'
     if ($RemoveContainers) {
@@ -132,10 +132,13 @@ Write-Phase ''
 Write-Phase "Phase 1:停止 Python 工作流进程" 'Cyan'
 
 try {
-    # 本项目自产的 python 进程有两类,都要停:
+    # 本项目自产的 python 进程有三类,都要停:
     #   a) run_workflow.py --production   —— 端到端工作流主进程
     #   b) -m agent_gate worker           —— agent_gate 后台 worker
-    #      (agent_gate CLI 没有 stop 子命令,只能按进程停;`start` 拉起的后台 worker
+    #   c) -m agent_gate drive            —— 控制台任务的 drive 控制器
+    #      (2026-12-07 实测:只匹配 worker 时,drive 会存活并在服务重启后
+    #       自动 run.resumed 派生新 worker,形成与新服务并行的双驱动)
+    #      (agent_gate CLI 没有 stop 子命令,只能按进程停;`start` 拉起的后台进程
     #       若不杀会一直占着线程与 outputs 目录)
     $procs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" `
         -ErrorAction SilentlyContinue |
@@ -143,11 +146,11 @@ try {
             $_.CommandLine -and
             (
                 (($_.CommandLine -match 'run_workflow\.py') -and ($_.CommandLine -match '--production')) -or
-                ($_.CommandLine -match '-m\s+agent_gate\s+worker')
+                ($_.CommandLine -match '-m\s+agent_gate\s+(worker|drive)\b')
             )
         }
     if (-not $procs -or $procs.Count -eq 0) {
-        Write-PhaseWarn "未发现 run_workflow.py 进程(可能未启动 / 已完成)"
+        Write-PhaseWarn "未发现 run_workflow.py / agent_gate(worker|drive) 进程(可能未启动 / 已完成)"
     } else {
         foreach ($p in $procs) {
             $cl = if ($p.CommandLine) { $p.CommandLine } else { '' }

@@ -195,6 +195,7 @@
       </div>
       <div style="display:flex; gap:8px; flex-wrap:wrap; align-items:flex-start">
         <button class="btn primary" id="btnCreate">创建并运行工作流</button>
+        <button class="btn" id="btnStart" style="display:none" title="启动已就绪但尚未开始的任务;启动前预检失败会记录原因,修复后可同 Thread 重试">启动任务</button>
         <button class="btn" id="btnResumeRun" style="display:none" title="继续当前工作流:等待人工关卡时打开恢复面板;节点失败时从 checkpoint 重试失败节点">继续运行</button>
       </div>
       <div id="formMeta">链路 B · Agent Gate：创建后自动订阅执行事件;提示词不会进入监控事件日志。</div>
@@ -291,12 +292,15 @@
       validateNewFiles, addFiles, removeFile, validateParams, hasErrors, canSubmit,
       createConsoleState, beginUpload, updateProgress, acceptCreated, failSubmission,
       buildCreateFormData, friendlyError, formatBytes, formatDuration, DEFAULT_LIMITS,
-      canCancel, canResumeOrRetry, canAttach, parseResumeValue, eventFromSse, formatAttemptEntry,
+      canCancel, canResumeOrRetry, canAttach, canStart, parseResumeValue, eventFromSse, formatAttemptEntry,
       LEGACY_BACKEND_TO_AGENT,
     } from "/static/workflow_console.mjs";
     import {
       progressSummaryOf, reduceDeliveryCard, summaryFromQaReport, summaryFromExport,
     } from "/static/delivery_summary.mjs";
+    import {
+      resolveViewPrompt,
+    } from "/static/console_view_form.mjs";
 
     const EVENT_TYPES = [
       "snapshot", "store_error",
@@ -322,7 +326,7 @@
     const durationInput = $("durationInput"), ratioSelect = $("ratioSelect"), langSelect = $("langSelect");
     const speedInput = $("speedInput");
     const agentSelect = $("agentSelect");
-    const btnCreate = $("btnCreate"), formMeta = $("formMeta");
+    const btnCreate = $("btnCreate"), btnStart = $("btnStart"), formMeta = $("formMeta");
     const btnResumeRun = $("btnResumeRun");
     const progressWrap = $("progressWrap"), progressBar = $("progressBar"), progressText = $("progressText");
     const threadLine = $("threadLine"), videoSummary = $("videoSummary"), agentLine = $("agentLine");
@@ -594,12 +598,17 @@
     function applyViewFormState(detail) {
       const record = (detail && detail.record) || {};
       const targets = (detail && detail.initial_state && detail.initial_state.storyline_targets) || {};
-      // 01·提示词(user_request 与 script_request 同源,任一即可)
-      const prompt = targets.user_request || targets.script_request || "";
-      if (prompt) {
-        promptInput.value = prompt;
-        renderPromptCount();
+      // 01·提示词(P1-03 / §4.4):有可信历史值才回填 value;缺失时保持空,
+      // 并把 placeholder 替换为明确的「未保存原始提示词」,不让模板伪装历史值。
+      // 此函数只在查看模式调用,不触碰新建模式的模板体验。
+      const promptView = resolveViewPrompt(detail);
+      if (!promptView.missing) {
+        promptInput.value = promptView.value;
+      } else {
+        promptInput.value = "";
+        promptInput.placeholder = promptView.placeholder || promptInput.placeholder;
       }
+      renderPromptCount();
       // 03·剪辑参数
       if (targets.target_duration_ms) {
         durationInput.value = String(Math.round(Number(targets.target_duration_ms) / 1000));
@@ -717,7 +726,10 @@
     function renderSubmitControls() {
       const params = readParams();
       const busy = consoleState.phase === "uploading";
-      // 查看模式下创建按钮永久禁用(附着的是已有运行,不允许重复创建)
+      // 查看模式:创建按钮直接隐藏(而不是保留看似可点的蓝色主按钮)
+      // —— disabled 属性、视觉样式与提示语三者必须一致(第十三期 Phase 3)。
+      btnCreate.style.display = VIEW_MODE ? "none" : "";
+      btnCreate.title = VIEW_MODE ? "查看模式下不可创建新任务" : "";
       btnCreate.disabled = VIEW_MODE || busy || !canSubmit(consoleState, params, limits);
       progressWrap.classList.toggle("active", busy);
       if (!busy) renderProgress();
@@ -764,6 +776,15 @@
         `单会话超时:${currentRecord.budgets?.session_timeout_s ?? "—"}s`,
         `停止原因:${result.message || result.outcome || "—"}`,
       ];
+      // 第十三期 Phase 4:启动失败阶段与重试资格直接可见,不再靠文件反推。
+      if (currentRecord.error_phase) {
+        parts.unshift(
+          `启动阶段:${currentRecord.error_phase}`,
+          `错误码:${currentRecord.error_code || "—"}`,
+          `可重试:${currentRecord.retryable === false ? "否" : "是"}`,
+          `原因:${String(currentRecord.error || "").slice(0, 200)}`,
+        );
+      }
       controlMeta.textContent = parts.join(" · ");
       controlMeta.style.display = "";
       logBox.style.display = "";
@@ -794,7 +815,10 @@
       const caps = gateStatus && gateStatus.capabilities;
       const cancelable = !noReliableController && !!(liveThreadId && (caps ? caps.cancel : canCancel(st)));
       btnCancel.style.display = cancelable ? "" : "none";
-      const resumable = !noReliableController && !!(liveThreadId && (caps ? (caps.resume || caps.retry) : canResumeOrRetry(st)));
+      // 第十三期 Phase 3:启动前失败没有 checkpoint,不展示 checkpoint 恢复按钮。
+      const startFailure = !!(currentRecord && currentRecord.error_phase);
+      const resumable = !noReliableController && !startFailure
+        && !!(liveThreadId && (caps ? (caps.resume || caps.retry) : canResumeOrRetry(st)));
       btnResumeRun.style.display = resumable ? "" : "none";
       if (resumable) {
         const isRetry = st === "failed" || st === "crashed";
@@ -802,6 +826,20 @@
         btnResumeRun.title = isRetry
           ? "从最后 checkpoint 续跑,重跑失败的节点(真实重跑,消耗 LLM 调用与时间)"
           : "工作流已暂停在人工关卡;点击打开恢复面板,人工确认后继续运行";
+      }
+      // 同 Thread 启动入口:prepared / 可重试 failed。服务端 capabilities 是权威。
+      const startable = !noReliableController && !!liveThreadId && (
+        caps ? !!caps.start : canStart(st, currentRecord || {})
+      );
+      btnStart.style.display = startable ? "" : "none";
+      if (startable) {
+        const isRetry = st === "failed";
+        btnStart.textContent = isRetry ? "重试启动" : "启动任务";
+        btnStart.title = isRetry
+          ? `上次启动失败于 ${String(currentRecord?.error_phase || "未知阶段")}`
+            + `(${String(currentRecord?.error_code || "—")}):${String(currentRecord?.error || "").slice(0, 160)}。`
+            + "修复后点击以同一 Thread 重试,不会重新上传素材。"
+          : "素材与初始状态已就绪;点击启动 Agent Gate worker(不重新上传素材)。";
       }
       const attachable = !noReliableController && !!(liveThreadId && (caps ? caps.attach : canAttach(st)));
       btnAttach.style.display = attachable ? "" : "none";
@@ -1391,6 +1429,40 @@
         resumeErr.textContent = err && err.message ? err.message : "恢复提交失败";
       } finally {
         btnResume.disabled = false;
+      }
+    });
+
+    // ------------------------------------------------------------------
+    // 第十三期 Phase 3:同 Thread 启动/重试。prepared 与可重试 failed 均可,
+    // 不重新上传素材、不新建 Thread;服务端仍做状态门禁与并发保护。
+    // ------------------------------------------------------------------
+    btnStart.addEventListener("click", async () => {
+      const tid = liveThreadId;
+      if (!tid) return;
+      const st = monitor.run.state;
+      if (!(st === "prepared" || (st === "failed" && currentRecord?.retryable !== false))) return;
+      const reason = st === "failed"
+        ? `上次启动失败于 ${currentRecord?.error_phase || "未知阶段"}:${currentRecord?.error || "未知原因"}\n`
+        : "";
+      if (!window.confirm(`${reason}确认以同一 Thread 启动 ${tid}?不会重新上传素材。`)) return;
+      btnStart.disabled = true;
+      try {
+        const body = {};
+        // 查看模式下 agentSelect 被禁用,沿用服务端配置/记录中的 Agent。
+        if (!VIEW_MODE && agentSelect.value) body.agent = agentSelect.value;
+        const resp = await postJson(CONSOLE_API_PATHS.startRun(tid), body);
+        runMeta.textContent = `执行状态:启动已受理${resp?.attempt_id ? `(attempt=${resp.attempt_id})` : ""},等待执行事件…`;
+        monitor.run.state = "starting";
+        setChip("starting", resp?.attempt_id || "");
+        if (!source || source.readyState === 2) {
+          subscribeToThread(tid, null, currentRecord?.agent, currentRecord?.controller);
+        }
+        refreshRunDetail();
+      } catch (err) {
+        runMeta.textContent = `执行状态:启动提交失败 —— ${err?.message || ""}`;
+        refreshRunDetail();
+      } finally {
+        btnStart.disabled = false;
       }
     });
 

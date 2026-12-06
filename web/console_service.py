@@ -204,12 +204,17 @@ __all__ = [
     "console_run_json_path",
     "get_console_run",
     "list_console_runs",
+    "START_PHASES",
+    "emit_start_event",
+    "mark_start_failed",
     "prepare_run",
     "qa_recheck_run",
     "reconcile_run_state",
     "reconcile_stale_starting",
     "reap_now",
     "resume_run",
+    "stale_start_report",
+    "start_existing_run",
     "start_run",
 ]
 
@@ -713,6 +718,203 @@ def start_run(
     return record
 
 
+def start_existing_run(thread_id: str, *, agent: str | None = None) -> dict:
+    """启动已有的 ``prepared`` / 可重试 ``failed`` 任务(第十三期 Phase 3)。
+
+    与 :func:`prepare_run` + :func:`start_run` 的「创建并运行」分离:
+    不新建 Thread、不重写素材,只按现有任务目录发起一次新的 start attempt。
+    状态门禁以服务端记录为准,前端能力判断仅供参考。
+
+    ``resume`` 只处理 checkpoint 恢复,``attach`` 只连接已有 worker —— 两者
+    都不能替代本入口。
+    """
+    record, task_dir = _load_record_and_dir(thread_id)
+    state = reconcile_run_state(record, thread_id)
+    allowed = state == "prepared" or (
+        state == "failed" and record.get("retryable", True) is True
+    )
+    if not allowed:
+        reason = str(record.get("error") or "").strip()
+        suffix = f": {reason[:200]}" if reason else ""
+        raise ConsoleLaunchError(
+            f"任务 {thread_id} 状态为 {state!r},不可启动{suffix}", status_code=409
+        )
+    return start_run(task_dir, agent=agent)
+
+
+# ---------------------------------------------------------------------------
+# 第十三期 Phase 2/4:启动阶段追踪与统一失败收敛
+# ---------------------------------------------------------------------------
+
+#: 一次启动尝试的合法阶段(与验收矩阵一一对应;只增不改,旧值保留)
+START_PHASES: tuple[str, ...] = (
+    "start_requested",
+    "pg_check",
+    "agent_resolve",
+    "initial_state_validate",
+    "operator_prepare",
+    "launcher_validate",
+    "argv_resolve",
+    "log_open",
+    "spawn",
+    "state_persist",
+    "worker_ack",
+)
+
+_START_ERROR_CODES: dict[int, str] = {
+    400: "invalid_request",
+    409: "conflict",
+    500: "internal_error",
+    503: "service_unavailable",
+}
+
+
+def start_error_code(exc: BaseException, *, phase: str) -> str:
+    """HTTP 状态 → 稳定错误码;不把异常类名/堆栈回传浏览器。"""
+    status = int(getattr(exc, "status_code", 500) or 500)
+    return _START_ERROR_CODES.get(status, "internal_error")
+
+
+def emit_start_event(
+    thread_id: str,
+    event_type: str,
+    payload: dict[str, Any],
+    *,
+    run_id: str | None = None,
+) -> bool:
+    """追加启动阶段事件(事件是审计事实;写入失败只告警,不改变控制状态)。"""
+    try:
+        from monitoring.workflow_event_store import append_event
+        from monitoring.workflow_events import make_event
+
+        append_event(
+            make_event(
+                event_type,
+                thread_id=thread_id,
+                run_id=run_id or thread_id,
+                payload={"summary": payload},
+            )
+        )
+        return True
+    except Exception as e:  # noqa: BLE001 — 观测失败不能回滚控制面
+        logger.warning(
+            "[start] 事件写入失败 thread=%s event=%s: %s", thread_id, event_type, e
+        )
+        return False
+
+
+def history_service_sync_status(*args: Any, **kwargs: Any) -> bool:
+    """延迟导入包装(便于单测 monkeypatch,避免模块级循环依赖)。"""
+    from web import history_service
+
+    return bool(history_service.sync_status(*args, **kwargs))
+
+
+def mark_start_failed(
+    *,
+    thread_id: str,
+    task_dir: Path,
+    attempt_id: str,
+    phase: str,
+    error: BaseException,
+    record: dict[str, Any] | None = None,
+    retryable: bool = True,
+) -> dict[str, Any]:
+    """启动链路任一步失败的**唯一**状态收敛入口。
+
+    把 failed/阶段/错误码/attempt_id 写进 JSON(镜像)与 PG(权威),并追加
+    start_failed 事件。二次异常只进日志,绝不覆盖原始启动异常。
+    幂等:同一 attempt_id 已记录为失败时不再重复写事件/attempt。
+
+    Returns:
+        ``json_ok`` / ``pg_ok`` / ``event_ok`` 三方写入结果。``pg_ok=False``
+        时必须显式标记 ``history_sync_failed``,不得谎报失败已收敛。
+    """
+    task_dir = Path(task_dir)
+    if record is None:
+        try:
+            record = json.loads(console_run_json_path(task_dir).read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 — 记录损坏时仍需尽量写 PG
+            record = {"thread_id": thread_id, "controller": "agent_gate"}
+    record = dict(record)
+    message = str(error)[:2000]
+
+    attempts = list(record.get("attempts") or [])
+    already = any(
+        isinstance(a, dict)
+        and str(a.get("attempt_id")) == attempt_id
+        and a.get("result") == "failed_preflight"
+        for a in attempts
+    )
+    if not already:
+        attempts.append(
+            {
+                "attempt_id": attempt_id,
+                "mode": "start",
+                "at": _now_iso(),
+                "result": "failed_preflight",
+                "phase": phase,
+            }
+        )
+        record["attempts"] = attempts
+
+    record.update(
+        {
+            "status": "failed",
+            "error": message,
+            "error_code": start_error_code(error, phase=phase),
+            "error_phase": phase,
+            "retryable": bool(retryable),
+            "failed_at": _now_iso(),
+            "last_attempt_id": attempt_id,
+        }
+    )
+
+    json_ok = True
+    try:
+        _write_run_json(task_dir, record)
+    except Exception as e:  # noqa: BLE001
+        json_ok = False
+        logger.error("[start] 失败状态写 JSON 失败 thread=%s: %s", thread_id, e)
+
+    pg_ok = history_service_sync_status(
+        thread_id,
+        "failed",
+        record=record,
+        error=message,
+        allowed_statuses=("prepared", "starting", "failed"),
+    )
+    if not pg_ok:
+        record["history_sync_failed"] = True
+        logger.error(
+            "[start] 失败状态投影 PG 未落库 thread=%s phase=%s attempt=%s",
+            thread_id, phase, attempt_id,
+        )
+        try:
+            _write_run_json(task_dir, record)
+        except Exception:  # noqa: BLE001
+            pass
+
+    event_ok = True
+    if not already:
+        event_ok = emit_start_event(
+            thread_id,
+            "start_failed",
+            {
+                "attempt_id": attempt_id,
+                "phase": phase,
+                "error_code": record["error_code"],
+                "retryable": bool(retryable),
+            },
+        )
+    return {
+        "json_ok": json_ok,
+        "pg_ok": pg_ok,
+        "event_ok": event_ok,
+        "record": record,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 阶段 5:历史列表 / 状态调和 / 人工关卡恢复 / 任务取消 / 运行超时
 # ---------------------------------------------------------------------------
@@ -915,6 +1117,55 @@ def _derive_state_of(last_event: Any) -> str:
         return "no_events"
 
 
+def stale_start_report(
+    *, older_than_hours: float = 24.0, outputs_root: Path | None = None
+) -> list[dict[str, Any]]:
+    """只读盘点长期停留在 prepared/starting 的任务(第十三期 Phase 4)。
+
+    不修改任何状态 —— stale 不等于失败:prepared 可能只是尚未点击启动,
+    starting 也可能是长任务。本函数只提供可告警、可人工对账的证据清单,
+    避免"超时就自动重跑"造成重复 worker。
+
+    ``age_hours`` 以 ``console_run.json`` 的最后写入时间为准(未引入新字段,
+    兼容老记录)。
+    """
+    root = Path(outputs_root) if outputs_root is not None else Path(config.CONSOLE_OUTPUTS_ROOT)
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return []
+    cutoff = time.time() - max(0.0, float(older_than_hours)) * 3600.0
+    rows: list[dict[str, Any]] = []
+    for child in entries:
+        if not child.is_dir() or not CONSOLE_THREAD_ID_RE.match(child.name):
+            continue
+        path = console_run_json_path(child)
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        if stat.st_mtime > cutoff:
+            continue
+        try:
+            record = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:  # noqa: BLE001 — 损坏记录跳过
+            continue
+        status = str(record.get("status") or "")
+        if status not in ("prepared", "starting"):
+            continue
+        rows.append(
+            {
+                "thread_id": child.name,
+                "status": status,
+                "age_hours": round((time.time() - stat.st_mtime) / 3600.0, 2),
+                "error_phase": record.get("error_phase"),
+                "last_attempt_id": record.get("last_attempt_id"),
+                "has_pid": bool(record.get("pid")),
+            }
+        )
+    return rows
+
+
 def reconcile_run_state(record: dict[str, Any], thread_id: str) -> str:
     """调和 console_run.json 记录与真实运行态(事件库是事实来源,计划 §9.3)。
 
@@ -1077,6 +1328,9 @@ def get_console_run(
     from web import history_service
 
     history_meta: dict[str, Any] | None = None
+    # P0-05:详情 artifact 列表必须透传给前端,否则创建台视频列表只能走
+    # record.files 回退,event_only/legacy_orphan 记录永远看不到已登记文件。
+    artifacts: list[dict[str, Any]] | None = None
     if outputs_root is None and history_service.catalog_enabled():
         try:
             detail = history_service.get_run_detail(thread_id)
@@ -1091,6 +1345,7 @@ def get_console_run(
         state = str(detail["state"])
         initial_state = detail["initial_state"]
         history_meta = detail.get("history")
+        artifacts = detail.get("artifacts")
     else:
         record, task_dir = _load_record_and_dir(thread_id, outputs_root=outputs_root)
         state = reconcile_run_state(record, thread_id)
@@ -1103,6 +1358,8 @@ def get_console_run(
     }
     if history_meta is not None:
         result["history"] = history_meta
+    if artifacts is not None:
+        result["artifacts"] = artifacts
     if record.get("controller") == "agent_gate":
         from agent_gate.web_controller import public_record, status_payload
 

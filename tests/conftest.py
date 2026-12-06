@@ -25,6 +25,20 @@ os.environ.setdefault("JY_DRAFT_PUBLISH_ENABLED", "0")
 os.environ.setdefault("HISTORY_CATALOG_ENABLED", "0")
 
 
+@pytest.fixture(scope="session", autouse=True)
+def _ffmpeg_on_test_path() -> None:
+    """测试进程补上 ffmpeg/ffprobe 目录(沙箱 PATH 常是精简版,没有这俩)。
+
+    生产侧 ``agent_gate.runner`` 拉 worker 时会 ``augment_path``;单测直接调
+    ``run_proc(["ffmpeg", ...])`` / ``shutil.which("ffprobe")``,没有那层 worker
+    启动,所以必须在这里补。解析入口与生产共用 ``agent_bin``,避免"一处能找到、
+    另一处找不到"。用例内 ``monkeypatch.setenv("PATH", ...)`` 仍可覆盖本注入。
+    """
+    from agent_gate.agent_bin import augment_path
+
+    os.environ["PATH"] = augment_path(os.environ.get("PATH"), ("ffmpeg", "ffprobe"))
+
+
 @pytest.fixture(autouse=True)
 def _hermetic_anim_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
     """入场动画缓存守卫的封闭化(2026-11-19 动画丢失根因修复配套)。

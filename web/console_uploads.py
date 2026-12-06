@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, Callable
 
 import config  # 运行时读 config.CONSOLE_*(可 monkeypatch),不在 import 期固化值
+from agent_gate.agent_bin import resolve_executable  # 与 worker 共用同一个 ffprobe 解析入口
 
 #: 服务端生成的 thread_id 形状(三处既有校验中最严规则的子集,且自带前缀防撞)
 CONSOLE_THREAD_ID_RE = re.compile(r"^console-[0-9a-f]{12}$")
@@ -73,12 +74,17 @@ def probe_video_file(path: Path, *, timeout: float | None = None) -> dict[str, A
     命令形对齐 ``assembly_capabilities.visual_observe.ffprobe_metadata``
     (select_streams v:0),但补上 subprocess 超时(计划 §10.4"ffprobe 超时")。
     任何失败(超时/无视频流/元数据无效)都抛 :class:`ConsoleUploadError`(415)。
+
+    2026-12-06:ffprobe 路径走统一解析入口(环境变量 → PATH → 约定安装目录),
+    不再裸名依赖主进程 PATH —— 本机 ffprobe 装在 ``Downloads/<项目>/ffmpeg/<版本>/bin``,
+    裸名在沙箱/后台服务里必然找不到,上传探测直接 415。
     """
     timeout_s = float(
         timeout if timeout is not None else config.CONSOLE_FFPROBE_TIMEOUT_SEC
     )
+    ffprobe_bin = resolve_executable("ffprobe") or "ffprobe"
     cmd = [
-        "ffprobe", "-v", "error", "-select_streams", "v:0",
+        ffprobe_bin, "-v", "error", "-select_streams", "v:0",
         "-show_entries", "stream=width,height,r_frame_rate:format=duration",
         "-of", "json", str(path),
     ]

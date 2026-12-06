@@ -87,8 +87,13 @@ def test_create_registers_history_then_list_from_db(db_console_env):
 
     detail = client.get(f"/api/console/runs/{tid}")
     assert detail.status_code == 200
-    assert detail.json()["record"]["thread_id"] == tid
-    assert detail.json()["history"]["metadata_completeness"] == "complete"
+    body = detail.json()
+    assert body["record"]["thread_id"] == tid
+    assert body["history"]["metadata_completeness"] == "complete"
+    # P0-05:详情必须把 artifact 列表透传给前端,且任务目录内的文件应实时可用
+    assert "artifacts" in body
+    assert any(a["artifact_type"] == "input_video" for a in body["artifacts"])
+    assert any(a.get("available") for a in body["artifacts"])
 
 
 def test_outputs_removed_history_still_visible(db_console_env):

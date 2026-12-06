@@ -65,6 +65,33 @@ def test_sse_frame_contract_node_tests_pass():
     assert "pass 0" not in output, "SSE 帧契约前端用例一个都没跑:\n" + output[-2000:]
 
 
+CONSOLE_VIEW_FORM_NODE_TEST = REPO_ROOT / "web" / "tests" / "console_view_form.test.mjs"
+
+
+@pytest.mark.skipif(shutil.which("node") is None, reason="本机没有 node,跳过前端单测")
+def test_console_view_form_node_tests_pass():
+    """查看模式 prompt 回填纯逻辑(第 12 期 §4.4)的 Node 单测必须全绿。
+
+    覆盖:真实值回填、user_request/script_request 兼容优先级、event_only
+    缺失时空 value + 缺失 placeholder、placeholder 不计入字数、异常形状降级。
+    """
+    assert CONSOLE_VIEW_FORM_NODE_TEST.exists(), f"前端测试文件不存在: {CONSOLE_VIEW_FORM_NODE_TEST}"
+
+    proc = subprocess.run(
+        ["node", "--test", str(CONSOLE_VIEW_FORM_NODE_TEST)],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=180,
+    )
+
+    output = (proc.stdout or "") + (proc.stderr or "")
+    assert proc.returncode == 0, "查看模式 prompt 回填前端用例失败:\n" + output[-4000:]
+    assert "pass 0" not in output, "查看模式 prompt 回填前端用例一个都没跑:\n" + output[-2000:]
+
+
 AI_CONTENT_NODE_TEST = REPO_ROOT / "web" / "tests" / "ai_content.test.mjs"
 
 

@@ -159,7 +159,12 @@ class TestLaunchGates:
         assert ei.value.status_code == 503
         assert called["popen"] is False
         stored = json.loads(cs.console_run_json_path(Path(prepared["task_dir"])).read_text("utf-8"))
-        assert stored["status"] == "prepared"
+        # 第十三期 Phase 2:预检失败必须收敛为可诊断 failed,不再留无错误的 prepared。
+        assert stored["status"] == "failed"
+        assert stored["error_phase"] == "pg_check"
+        assert stored["error_code"] == "service_unavailable"
+        assert stored["retryable"] is True
+        assert stored["last_attempt_id"]
 
     def test_agent_unconfigured_503(self, prepared, monkeypatch):
         monkeypatch.setattr(config, "CONSOLE_AGENT_GATE_AGENT", "")

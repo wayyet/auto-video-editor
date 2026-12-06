@@ -351,6 +351,7 @@ foreach ($name in @(
     'APP_ENV',                   # 统一环境标识(B-T4);本脚本钉 production,resolver 据此拒绝测试库变量
     'AGENT_GATE_CKPT_BACKEND',   # agent_gate checkpoint 后端;本脚本钉 postgres(显式声明,防残留非法值)
     'CONSOLE_LLM_BACKEND',       # legacy A / B 默认操作员映射;未设时下方默认钉 mcode-cli
+    'CONSOLE_OUTPUTS_ROOT',      # 第十一期历史目录权威根:生产钉为仓库内 outputs(用户 2026-12-06 确认),显式注入避免隐式默认漂移
     'CONSOLE_AGENT_GATE_AGENT',  # 创建台链路 B 操作员(claude/mcode/qoder)
     'CONSOLE_AGENT_GATE_MODEL',
     'CONSOLE_AGENT_GATE_GRAPH_FACTORY',
@@ -388,6 +389,12 @@ Remove-Item Env:AGENT_GATE_POSTGRES_URI -ErrorAction SilentlyContinue
 $env:APP_ENV = 'production'
 # C-T1:钉住 checkpoint 后端为 postgres(显式声明,防残留的空值/非法值)。
 $env:AGENT_GATE_CKPT_BACKEND = 'postgres'
+# 第十一期历史目录权威根(用户 2026-12-06 确认:任务文件就在本仓库 outputs,不搬仓库外):
+# 显式钉为 $RepoRoot\outputs,与 config.py 默认及导入批次 1/2/3 的 console_primary
+# fingerprint 完全一致。调用方残留的外部路径会覆盖 config 默认导致历史文件错位,
+# 故生产启动时无条件钉死,结束时由 finally(envBackup)还原。动态推导随仓库搬迁自动跟随。
+$env:CONSOLE_OUTPUTS_ROOT = Join-Path $RepoRoot 'outputs'
+
 # 创建台新运行固定走链路 B。CONSOLE_LLM_BACKEND 仅保留 legacy A 与默认操作员映射；
 # 显式 CONSOLE_AGENT_GATE_AGENT 优先，否则按 *-cli 映射到 claude/mcode/qoder。
 if (-not $env:CONSOLE_LLM_BACKEND) { $env:CONSOLE_LLM_BACKEND = 'mcode-cli' }
@@ -395,6 +402,17 @@ if (-not $env:CONSOLE_AGENT_GATE_AGENT) {
     $gateAgentMap = @{ 'claude-cli' = 'claude'; 'mcode-cli' = 'mcode'; 'qoder-cli' = 'qoder' }
     if ($gateAgentMap.ContainsKey($env:CONSOLE_LLM_BACKEND)) {
         $env:CONSOLE_AGENT_GATE_AGENT = $gateAgentMap[$env:CONSOLE_LLM_BACKEND]
+    }
+}
+# 第十三期 Phase 1:mcode 操作员必须使用加锁配置,否则 _validate_launcher 直接 503
+# (console-cf2d5d005d6a 卡在 prepared 的直接原因)。默认指向用户目录里由
+# `python -m agent_gate mcode-lock --base ... --out ...` 生成的 config.locked.yaml
+# —— 含 base 配置的 API key,绝不入库。调用方显式指定则尊重;文件不存在时保持
+# 空值,由启动预检 fail-closed 给出明确配置错误,不静音降级。
+if (-not $env:CONSOLE_AGENT_GATE_MCODE_CONFIG) {
+    $defaultMcodeLock = Join-Path $env:USERPROFILE '.minimax\config.locked.yaml'
+    if (Test-Path -LiteralPath $defaultMcodeLock -PathType Leaf) {
+        $env:CONSOLE_AGENT_GATE_MCODE_CONFIG = $defaultMcodeLock
     }
 }
 # 中文配音后端门禁(2026-11-09 阶段2,效果缺失修复计划):生产下静音 Stub 不得
@@ -433,8 +451,13 @@ if ($target.Kind -ne 'local-managed') {
     $env:AUTO_VIDEO_EDITOR_PREFLIGHT_SKIP_POSTGRES_START = '1'
     Write-Phase "  AUTO_VIDEO_EDITOR_PREFLIGHT_SKIP_POSTGRES_START=1(外部 Postgres 模式)"
 }
-Write-Phase ("注入环境变量(所有子进程启动之前;脚本结束时还原): POSTGRES_URI = {0}, APP_ENV = {1}, AGENT_GATE_CKPT_BACKEND = {2}, CONSOLE_LLM_BACKEND = {3}, TTS_BACKEND = {4}, STORYLINE_TTS_PROVIDER = {8}, THREAD_ID = {5}, PYTHONIOENCODING = {6}, PYTHONUTF8 = {7}(STORYLINE_MODE 已清除:human 模式已删)" -f $maskedUri, $env:APP_ENV, $env:AGENT_GATE_CKPT_BACKEND, $env:CONSOLE_LLM_BACKEND, $env:TTS_BACKEND, $ThreadId, $env:PYTHONIOENCODING, $env:PYTHONUTF8, $env:STORYLINE_TTS_PROVIDER)
+Write-Phase ("注入环境变量(所有子进程启动之前;脚本结束时还原): POSTGRES_URI = {0}, APP_ENV = {1}, AGENT_GATE_CKPT_BACKEND = {2}, CONSOLE_LLM_BACKEND = {3}, TTS_BACKEND = {4}, STORYLINE_TTS_PROVIDER = {8}, THREAD_ID = {5}, PYTHONIOENCODING = {6}, PYTHONUTF8 = {7}, CONSOLE_OUTPUTS_ROOT = {9}(STORYLINE_MODE 已清除:human 模式已删)" -f $maskedUri, $env:APP_ENV, $env:AGENT_GATE_CKPT_BACKEND, $env:CONSOLE_LLM_BACKEND, $env:TTS_BACKEND, $ThreadId, $env:PYTHONIOENCODING, $env:PYTHONUTF8, $env:STORYLINE_TTS_PROVIDER, $env:CONSOLE_OUTPUTS_ROOT)
 Write-Phase ("Console Gate Agent: {0}" -f $env:CONSOLE_AGENT_GATE_AGENT)
+# 只记录是否配置 + 路径存在性,不输出 lock 文件全文(里面有 API key)。
+$mcodeLockState = if ($env:CONSOLE_AGENT_GATE_MCODE_CONFIG) {
+    "set(file_exists=$(Test-Path -LiteralPath $env:CONSOLE_AGENT_GATE_MCODE_CONFIG -PathType Leaf))"
+} else { "unset" }
+Write-Phase ("Console Gate MCode lock: {0}; require_lock={1}" -f $mcodeLockState, $env:CONSOLE_AGENT_GATE_REQUIRE_MCODE_LOCK)
 
 # ---------------------------------------------------------------
 # 顶部 banner

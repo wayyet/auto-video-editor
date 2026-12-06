@@ -37,6 +37,7 @@ export const CONSOLE_API_PATHS = Object.freeze({
   // 阶段 5:历史 / 详情 / 恢复 / 取消
   listRuns: "/api/console/runs",
   runDetail: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}`,
+  startRun: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/start`,
   resumeRun: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/resume`,
   attachRun: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/attach`,
   cancelRun: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/cancel`,
@@ -392,6 +393,18 @@ export function canCancel(state) {
   return state === "running" || state === "starting";
 }
 
+/**
+ * 第十三期 Phase 3:同 Thread 启动/重试入口。
+ * - prepared:素材已就绪但尚未启动 → 可以启动;
+ * - failed:仅 retryable 为真时允许重试(与后端 status_payload.capabilities.start 一致)。
+ * 与 canResumeOrRetry 分离:后者是 checkpoint 恢复语义,不得混用。
+ */
+export function canStart(state, record) {
+  if (state === "prepared") return true;
+  if (state !== "failed") return false;
+  return !(record && record.retryable === false);
+}
+
 /** drive 已退出但 worker 仍存活，或监督预算/无进展结束后可重新接管。 */
 export function canAttach(state) {
   return state === "orphaned" || state === "budget_exhausted" || state === "stalled";
@@ -492,6 +505,7 @@ export function formatAttemptEntry(entry) {
 export function historyActions(row) {
   const state = row && row.state;
   return {
+    start: canStart(state, row),
     resume: canResume(state),
     cancel: canCancel(state),
     attach: canAttach(state),

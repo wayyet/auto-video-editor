@@ -311,6 +311,36 @@ def update_history_run(thread_id: str, fields: dict[str, Any]) -> bool:
     return changed
 
 
+def update_history_run_conditional(
+    thread_id: str,
+    fields: dict[str, Any],
+    *,
+    allowed_statuses: Sequence[str] = ("prepared", "starting", "failed"),
+) -> bool:
+    """带行锁的状态条件更新(启动状态迁移的唯一并发安全入口)。
+
+    与 :func:`update_history_run` 的区别:在同一事务内先 ``SELECT ... FOR UPDATE``
+    锁定目标行并校验当前 ``status`` 属于 ``allowed_statuses``,不满足直接返回
+    ``False``(调用方据此判定「状态已被其它请求推进,本次操作放弃」),绝不覆盖
+    一个已经进入 running/终态的记录。
+
+    参数仍走 :func:`_update_run_on` 的白名单 + 绑定参数,不接受调用方拼接列名。
+    """
+    with _conn() as conn:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT status FROM workflow_history_runs WHERE thread_id = %s FOR UPDATE",
+                (thread_id,),
+            )
+            row = cur.fetchone()
+            if row is None or str(row[0]) not in set(allowed_statuses):
+                conn.rollback()
+                return False
+            changed = _update_run_on(cur, thread_id, fields)
+        conn.commit()
+    return changed
+
+
 def update_history_status(
     thread_id: str,
     status: str,

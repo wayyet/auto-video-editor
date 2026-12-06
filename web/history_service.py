@@ -22,11 +22,13 @@ import logging
 import re
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import config
+from agent_gate.protocol import STALE_AFTER_S as _GATE_STALE_AFTER_S
 from db import history_repository as repo
 from db.history_repository import HistoryStoreUnavailable
+from runtime.process_identity import process_matches
 
 logger = logging.getLogger(__name__)
 
@@ -70,6 +72,12 @@ _LAST_EVENT_STATE = {
     "node.resumed": "running",
     "node.retrying": "running",
     "node.progress": "running",
+    # 2026-12-07:下面三类同样是"链路正在推进"的证据。缺映射时派生值落到
+    # ``idle``,``resolve_state`` 会回退主表 status,列表就从 running 掉回
+    # ``starting``(实测:最新事件 branch.selected 时状态显示"启动中")。
+    "run.started": "running",
+    "branch.selected": "running",
+    "node.succeeded": "running",
 }
 
 _CONTROLLER_OUTCOME = {
@@ -398,12 +406,17 @@ def _detail_artifacts(row: dict[str, Any], task_dir: Path) -> list[dict[str, Any
         rows = repo.list_history_artifacts(str(row.get("thread_id") or ""))
     except HistoryStoreUnavailable:
         return out
+    # artifact.relative_path 相对「任务目录」，不是相对输出根；主表 task_relpath
+    # (缺省 thread_id)才是根下的任务目录层。直接 root/relative_path 会漏掉
+    # console-<hex> 这一层，把 storyline/load_media.json 错解析到
+    # outputs/storyline/... 下，导致文件明明存在却 available=False。
+    task_rel = _safe_relative(row.get("task_relpath") or row.get("thread_id") or "")
     for art in rows:
         rel = str(art.get("relative_path") or "")
         # 用 root allowlist 解析,不信任库里的绝对路径
         try:
             root = _root_for_key(art.get("storage_root_key") or row.get("storage_root_key"))
-            resolved = (root / _safe_relative(rel)).resolve()
+            resolved = (root / task_rel / _safe_relative(rel)).resolve()
             available = resolved.is_relative_to(root) and resolved.is_file()
             size_now = resolved.stat().st_size if available else None
         except (HistoryPathError, OSError, HistoryStoreUnavailable):
@@ -429,16 +442,88 @@ def _detail_artifacts(row: dict[str, Any], task_dir: Path) -> list[dict[str, Any
     return out
 
 
+def _read_gate_json(path: Path) -> dict[str, Any] | None:
+    """读 per-run 证据文件;缺失/损坏一律当"无证据"(fail-closed)。"""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _heartbeat_age_s(payload: dict[str, Any]) -> float | None:
+    """把 heartbeat_at / started_at 换成"距今多少秒",解析失败返回 None。"""
+    raw = payload.get("heartbeat_at") or payload.get("started_at")
+    if not raw:
+        return None
+    try:
+        when = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return (datetime.now(timezone.utc) - when).total_seconds()
+    except (TypeError, ValueError):
+        return None
+
+
+def _gate_liveness(row: dict[str, Any], task_dir: Path | None = None) -> str:
+    """从 per-run 证据派生进程存活(2026-12-06,阶段 9 遗留项收口)。
+
+    两条独立证据缺一不可:
+    1. ``drive_control.json.worker.{pid,token}`` —— 进程**实例**身份,用创建令牌
+       防 PID 复用;进程已退出或 PID 被复用 ⇒ ``dead``。
+    2. ``agent_gate/status.json.heartbeat_at`` —— worker 自己持续写的**逐任务**
+       心跳(不是 ``monitoring/heartbeat_writer`` 的全局文件);超过 gate 的
+       ``STALE_AFTER_S`` ⇒ ``dead``。
+
+    PID 优先取 ``worker.pid``(与 token 同源),仅在缺失时回退 ``status.pid``;
+    反序会让两层 worker 进程混配令牌,恒判 dead(2026-12-07 实测)。
+
+    任一证据缺失(尤其 token)⇒ ``unknown``:``controller.started`` 事件只说明
+    曾经启动,不能伪造当前存活。显式 metadata.liveness 优先级更高。
+    """
+    if task_dir is None:
+        try:
+            task_dir = task_dir_for_row(row)
+        except HistoryPathError:
+            return "unknown"
+    gate = task_dir / "agent_gate"
+    status = _read_gate_json(gate / "status.json")
+    control = _read_gate_json(gate / "drive_control.json")
+    worker = control.get("worker") if control else None
+    worker = worker if isinstance(worker, dict) else {}
+    # PID 与 token 必须同源:token 是 drive 启动 worker 时对 ``Popen`` 实例取的
+    # 创建令牌(即 ``worker.pid``)。``status.json.pid`` 是 worker 内部 runner 写的
+    # ``os.getpid()``;worker 若再派生一层同名子进程(Windows 实测:
+    # ``agent_gate worker`` 父 1724 / 子 11876),两者 PID 不同,用 status.pid
+    # 配 worker.token 必然 process_matches=False,把正在跑的任务误报成 dead。
+    pid = worker.get("pid") or (status or {}).get("pid")
+    token = worker.get("token")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return "unknown"
+    if not isinstance(token, str) or not token.strip():
+        return "unknown"
+    if not process_matches(pid, token):
+        return "dead"
+    hb_payload = status if status and status.get("heartbeat_at") else worker
+    age = _heartbeat_age_s(hb_payload)
+    if age is None:
+        return "unknown"
+    return "dead" if age > _GATE_STALE_AFTER_S else "alive"
+
+
 def _liveness(row: dict[str, Any]) -> str:
     """P1-01:事件表没有可靠心跳/PID 证据时一律 unknown。
 
     workflow_state(事件/DB 投影派生)与 liveness(进程存活)是两个维度;
     ``controller.started`` 只说明曾发生启动事件,不能证明进程当前存活。
+
+    2026-12-06:接入 per-run 证据(worker 心跳 + 进程实例令牌),有证据才判
+    alive/dead,没有仍保持 unknown。
     """
     meta = row.get("metadata_json") if isinstance(row.get("metadata_json"), dict) else {}
     if meta.get("liveness") in ("alive", "dead"):
         return str(meta["liveness"])
-    return "unknown"
+    return _gate_liveness(row)
 
 
 def _record_origin(row: dict[str, Any]) -> str:
@@ -466,6 +551,70 @@ def _missing_fields(row: dict[str, Any], initial_state: Any) -> list[str]:
     if meta.get("delivery_evidence") is False:
         missing.append("delivery")
     return missing
+
+
+#: 字段级来源语义(§3.6/P1-4)。只描述事实,不补值、不伪造。
+#: native=原生创建保存; imported=外部源导入; recovered=备份/可信文件恢复;
+#: derived=由事件/其他字段推导; unavailable=记录存在但资源暂不可访问;
+#: missing=当前无值; unknown=来源不可判定。
+_FIELD_SOURCE_NATIVE = "native"
+_FIELD_SOURCE_IMPORTED = "imported"
+_FIELD_SOURCE_RECOVERED = "recovered"
+_FIELD_SOURCE_DERIVED = "derived"
+_FIELD_SOURCE_UNAVAILABLE = "unavailable"
+_FIELD_SOURCE_MISSING = "missing"
+_FIELD_SOURCE_UNKNOWN = "unknown"
+
+
+def _field_provenance(
+    row: dict[str, Any], initial_state: Any, artifacts: list[dict[str, Any]]
+) -> dict[str, str]:
+    """为 prompt / initial_state / videos / controller / artifacts 标注来源。
+
+    与 :func:`_missing_fields` 共用同一套信号,保证「缺失」判定与「来源」判定
+    一致。来源优先级:缺失 > recovered(显式审计标记) > 按 record_origin 的
+    native/imported。artifacts 部分可达时标 ``unavailable``(记录存在但文件缺失)。
+    """
+    meta = row.get("metadata_json") if isinstance(row.get("metadata_json"), dict) else {}
+    origin = _record_origin(row)
+    base_source = {
+        "console_create": _FIELD_SOURCE_NATIVE,
+        "database_import": _FIELD_SOURCE_IMPORTED,
+    }.get(origin, _FIELD_SOURCE_UNKNOWN)
+    # 补录/恢复审计:metadata_json.provenance.fields 声明哪些字段来自可信恢复。
+    provenance_meta = meta.get("provenance") if isinstance(meta.get("provenance"), dict) else {}
+    recovered = {
+        str(f) for f in (provenance_meta.get("fields") or []) if isinstance(f, str)
+    }
+
+    def source_of(name: str, present: bool) -> str:
+        if not present:
+            return _FIELD_SOURCE_MISSING
+        if name in recovered:
+            return _FIELD_SOURCE_RECOVERED
+        return base_source
+
+    targets = (initial_state or {}).get("storyline_targets") if isinstance(initial_state, dict) else None
+    has_prompt = bool((targets or {}).get("user_request") or (targets or {}).get("script_request"))
+    has_state = isinstance(initial_state, dict)
+    has_videos = int(row.get("video_count") or 0) > 0
+    has_controller = bool(row.get("controller"))
+
+    health = artifact_health(row)
+    if health == "partial":
+        artifacts_source = _FIELD_SOURCE_UNAVAILABLE
+    elif artifacts:
+        artifacts_source = source_of("artifacts", True)
+    else:
+        artifacts_source = _FIELD_SOURCE_MISSING
+
+    return {
+        "prompt": source_of("prompt", has_prompt),
+        "initial_state": source_of("initial_state", has_state),
+        "videos": source_of("videos", has_videos),
+        "controller": source_of("controller", has_controller),
+        "artifacts": artifacts_source,
+    }
 
 
 def get_run_detail(thread_id: str) -> dict[str, Any] | None:
@@ -519,6 +668,8 @@ def get_run_detail(thread_id: str) -> dict[str, Any] | None:
         "liveness": liveness,
         "agent_source": agent_source,
         "missing_fields": _missing_fields(row, initial_state),
+        # P1-4 / §3.6:字段级来源,与 missing_fields 共用信号,不伪造历史值。
+        "field_provenance": _field_provenance(row, initial_state, artifacts),
     }
     if path_error:
         history["path_error"] = path_error
@@ -638,36 +789,52 @@ def sync_status(
     record: dict[str, Any] | None = None,
     error: str | None = None,
     finished_at: str | None = None,
-) -> None:
+    allowed_statuses: Sequence[str] | None = None,
+) -> bool:
     """生命周期状态投影(尽力而为;失败只记日志,不阻断主流程)。
 
     新任务创建阶段是 fail-closed 的(见 :func:`register_new_run`);
     运行中/退出/收割阶段数据库短暂不可达时,事件表与 ``console_run.json``
     仍是事实来源,后续导入/对账可回填,故此处不抛出。
+
+    ``allowed_statuses`` 非空时改用仓储层带行锁的条件更新(第十三期 Phase 2):
+    仅当主记录当前状态在白名单内才写入,防止并发启动/失败收敛互相覆盖。
+
+    Returns:
+        ``True`` = 主表已写入;``False`` = 库不可用、记录不存在或条件不满足。
+        调用方据此判定「失败收敛是否真的落库」,不得在未落库时谎报成功。
     """
     if not catalog_enabled():
-        return
+        return False
     patch: dict[str, Any] = {}
     if error:
         patch["last_error"] = error
     try:
         if record is not None:
-            repo.update_history_run(
+            fields = {
+                "status": status,
+                "source_status": str(record.get("status") or status),
+                "record_json": record,
+                "metadata_json": patch,
+                "finished_at": finished_at or record.get("finished_at"),
+            }
+            if allowed_statuses:
+                return repo.update_history_run_conditional(
+                    thread_id, fields, allowed_statuses=allowed_statuses
+                )
+            return repo.update_history_run(thread_id, fields)
+        if allowed_statuses:
+            return repo.update_history_run_conditional(
                 thread_id,
-                {
-                    "status": status,
-                    "source_status": str(record.get("status") or status),
-                    "record_json": record,
-                    "metadata_json": patch,
-                    "finished_at": finished_at or record.get("finished_at"),
-                },
+                {"status": status, "finished_at": finished_at, "metadata_json": patch},
+                allowed_statuses=allowed_statuses,
             )
-        else:
-            repo.update_history_status(
-                thread_id, status, finished_at=finished_at, metadata_patch=patch
-            )
+        return repo.update_history_status(
+            thread_id, status, finished_at=finished_at, metadata_patch=patch
+        )
     except HistoryStoreUnavailable as e:
         logger.error("[history] 状态投影失败 thread=%s status=%s: %s", thread_id, status, e)
+        return False
 
 
 def reconcile_status_projections(limit: int = 200) -> dict[str, int]:

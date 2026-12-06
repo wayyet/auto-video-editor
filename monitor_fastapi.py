@@ -29,6 +29,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 from contextlib import asynccontextmanager
@@ -76,9 +77,49 @@ def _log_storage_root() -> None:
         )
 
 
+def _reconcile_stale_runs_once() -> None:
+    """服务启动时对账一次:上次进程遗留的 starting/running 收敛为明确终态。
+
+    2026-12-07 补接线:``console_service.reconcile_stale_starting`` 此前只有
+    定义与单测调用,**生产路径从未触发**,导致服务重启后僵尸记录永久停在
+    ``starting``(实测 ``console-cf2d5d005d6a`` 进程已死仍显示启动中)。
+    对账会写 PG 与 ``console_run.json``;失败只告警,绝不阻断服务启动。
+    """
+    try:
+        from web.console_service import reconcile_stale_starting
+
+        converged = reconcile_stale_starting(force=True)
+        if converged:
+            logger.warning(
+                "[history] 启动对账收敛 %d 条僵尸记录: %s",
+                len(converged), ", ".join(converged),
+            )
+        else:
+            logger.info("[history] 启动对账:无需收敛的记录")
+    except Exception as e:  # noqa: BLE001 — 对账失败不得阻塞只读服务启动
+        logger.error("[history] 启动对账失败(不影响服务启动): %s", e)
+
+    # 第二段:把主表状态按最新事件对齐(``reconcile_status_projections`` 同样
+    # 此前只有实现与单测,生产路径未调用)。少这一段时,上一步只改了
+    # console_run.json 镜像,PG 主表会滞后(实测 stalled 记录仍显示 starting)。
+    try:
+        from web import history_service
+
+        # limit 用仓储上限 1000:SQL 按 updated_at ASC 取最老的一批,限额过小
+        # 时最新记录会被挤出窗口(实测 limit=200 时刚变化的记录对齐不到)。
+        stats = history_service.reconcile_status_projections(limit=1000)
+        if stats.get("aligned"):
+            logger.warning("[history] 主表状态对齐 %d 条: %s", stats["aligned"], stats)
+        else:
+            logger.info("[history] 主表状态对齐:无需变更 %s", stats)
+    except Exception as e:  # noqa: BLE001
+        logger.error("[history] 主表状态对齐失败(不影响服务启动): %s", e)
+
+
 @asynccontextmanager
 async def _lifespan(_app: FastAPI):
     _log_storage_root()
+    await asyncio.to_thread(_reconcile_stale_runs_once)
     yield
 
 

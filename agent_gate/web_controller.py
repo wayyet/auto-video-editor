@@ -346,21 +346,39 @@ def start_run(
     cs.validate_thread_id(tid)
     if record.get("controller") != "agent_gate":
         raise GateControlError("该记录不是链路 B 新运行", status_code=409)
-    if record.get("status") != "prepared":
-        raise GateControlError(
-            f"任务 {tid} 状态为 {record.get('status')!r},不可重复启动", status_code=409
-        )
+    current_status = str(record.get("status") or "")
+    if current_status != "prepared":
+        # 第十三期 Phase 3:仅 failed 且 retryable 允许同 Thread 重试;
+        # running/starting/waiting_human/completed/cancelled 一律 409,防重复 spawn。
+        if not (
+            current_status == "failed"
+            and record.get("retryable", True) is True
+        ):
+            raise GateControlError(
+                f"任务 {tid} 状态为 {current_status!r},不可启动", status_code=409
+            )
     claim_error = cs._try_claim_thread(tid)
     if claim_error:
         raise GateControlError(claim_error, status_code=409)
+
+    # 第十三期 Phase 2/4:attempt_id 提前生成,贯穿日志/事件/PG;phase 逐阶段推进。
+    attempt_id = uuid.uuid4().hex[:12]
+    phase = "start_requested"
+    cs.emit_start_event(
+        tid, "start_requested", {"attempt_id": attempt_id, "from_status": current_status}
+    )
     try:
+        phase = "pg_check"
         (pg_check or cs._check_postgres)()
+        phase = "agent_resolve"
         selected = resolve_agent(agent)
         settings = _current_gate_settings()
         python = venv_python or cs._default_venv_python()
         outputs_root = task_dir.parent
         state_path = Path(str(record.get("initial_state_path") or (task_dir / "initial_state.json")))
+        phase = "initial_state_validate"
         state_sha = _validate_initial_state(state_path, task_dir, tid)
+        phase = "operator_prepare"
         project_dir = _prepare_operator_project(
             task_dir,
             thread_id=tid,
@@ -368,7 +386,9 @@ def start_run(
             graph_factory=str(settings["graph_factory"]),
             python=python,
         )
+        phase = "launcher_validate"
         _validate_launcher(selected, project_dir, settings)
+        phase = "argv_resolve"
         argv = _drive_argv(
             python=python,
             thread_id=tid,
@@ -379,11 +399,13 @@ def start_run(
             initial_state_file=state_path,
             settings=settings,
         )
-        attempt_id = uuid.uuid4().hex[:12]
+        cs.emit_start_event(tid, "preflight_passed", {"attempt_id": attempt_id})
+        phase = "log_open"
         log_path = task_dir / "drive.log"
         spawn = popen or subprocess.Popen
         try:
             with log_path.open("ab") as log_file:
+                phase = "spawn"
                 proc = spawn(
                     argv,
                     shell=False,
@@ -394,9 +416,12 @@ def start_run(
                     **cs._process_group_kwargs(),
                 )
         except Exception as e:
-            record.update(status="failed", error=f"drive 进程启动失败:{e}", failed_at=utc_now())
-            cs._write_run_json(task_dir, record)
+            # 不再只写本地 JSON:交给下方统一收敛入口处理 PG + 事件。
             raise GateControlError(f"drive 进程启动失败:{e}", status_code=500) from e
+        cs.emit_start_event(
+            tid, "spawn_succeeded", {"attempt_id": attempt_id, "pid": proc.pid}
+        )
+        phase = "state_persist"
 
         gate_root = runner.gate_root(outputs_root, tid)
         record.update(
@@ -440,12 +465,33 @@ def start_run(
         except Exception:
             cs._terminate_process_tree(proc)
             raise
+        phase = "worker_ack"
         _emit_controller_event(record, "controller.started", {"attempt_id": attempt_id, "agent": selected})
         return record
-    except GateControlError:
+    except GateControlError as e:
+        # 第十三期 Phase 2:所有启动前异常统一收敛 PG/JSON/事件,再原样抛出。
+        cs.mark_start_failed(
+            thread_id=tid,
+            task_dir=task_dir,
+            attempt_id=attempt_id,
+            phase=phase,
+            error=e,
+            record=record,
+        )
         raise
     except Exception as e:
-        raise GateControlError(str(e), status_code=int(getattr(e, "status_code", 500))) from e
+        wrapped = GateControlError(
+            str(e), status_code=int(getattr(e, "status_code", 500))
+        )
+        cs.mark_start_failed(
+            thread_id=tid,
+            task_dir=task_dir,
+            attempt_id=attempt_id,
+            phase=phase,
+            error=wrapped,
+            record=record,
+        )
+        raise wrapped from e
     finally:
         cs._release_claim(tid)
 
@@ -809,6 +855,10 @@ def status_payload(record: dict[str, Any]) -> dict[str, Any]:
         "worker_process": public_worker,
         "agent_process": public_agent,
         "capabilities": {
+            # 第十三期 Phase 3:prepared / 可重试 failed 可由同一 Thread 显式启动
+            "start": state == "prepared" or (
+                state == "failed" and record.get("retryable", True) is True
+            ),
             "cancel": state in ("starting", "running") and _drive_alive(record),
             "resume": state == "waiting_human",
             "retry": state in ("failed", "crashed"),

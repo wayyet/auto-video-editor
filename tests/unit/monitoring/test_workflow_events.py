@@ -48,14 +48,19 @@ def test_event_type_constants_complete():
         "node.waiting_input", "node.resumed", "node.failed", "node.retrying",
         "branch.selected", "run.interrupted", "run.resumed", "run.completed",
         "run.failed", "run.cancelled", "controller.started", "controller.finished",
+        # 第十三期 Phase 4:启动阶段事件
+        "start_requested", "preflight_passed", "preflight_failed",
+        "spawn_succeeded", "spawn_failed", "worker_started", "start_failed",
     }
     assert ALL_EVENT_TYPES == expected
-    assert NODE_EVENT_TYPES | RUN_EVENT_TYPES | BRANCH_EVENT_TYPES | ev.CONTROLLER_EVENT_TYPES == ALL_EVENT_TYPES
+    assert (NODE_EVENT_TYPES | RUN_EVENT_TYPES | BRANCH_EVENT_TYPES
+            | ev.CONTROLLER_EVENT_TYPES | ev.START_EVENT_TYPES) == ALL_EVENT_TYPES
     # 分区互斥
     assert not (NODE_EVENT_TYPES & RUN_EVENT_TYPES)
     assert not (NODE_EVENT_TYPES & BRANCH_EVENT_TYPES)
     assert not (RUN_EVENT_TYPES & BRANCH_EVENT_TYPES)
-    assert len(ALL_EVENT_TYPES) == 16
+    assert not (ev.START_EVENT_TYPES & (NODE_EVENT_TYPES | RUN_EVENT_TYPES | BRANCH_EVENT_TYPES | ev.CONTROLLER_EVENT_TYPES))
+    assert len(ALL_EVENT_TYPES) == 23
 
 
 # ===========================================================================

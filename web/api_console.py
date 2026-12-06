@@ -91,6 +91,13 @@ class ResumeBody(BaseModel):
     #: 放行值(JSON 语义,默认 true;交 resume_workflow.py --value)
     value: Any = True
 
+
+class StartBody(BaseModel):
+    """POST /runs/{tid}/start 请求体(第十三期 Phase 3)。"""
+
+    #: 可选:本次启动的操作员;省略则跟随服务端配置。不传 = 不覆盖创建时选择。
+    agent: Optional[str] = None
+
 # ---------------------------------------------------------------------------
 # CSRF(阶段 3;阶段 0 文档 §2.4 预留项)
 # ---------------------------------------------------------------------------
@@ -250,6 +257,22 @@ def console_csrf(request: Request) -> dict:
     """
     _verify_same_origin(request)
     return {"ok": True, "token": _issue_csrf_token(), "ttl_seconds": CSRF_TOKEN_TTL_SEC}
+
+
+@router.get("/stale-starts")
+def stale_starts(request: Request, hours: float = 24.0) -> JSONResponse:
+    """只读盘点长期 prepared/starting 的任务(第十三期 Phase 4)。
+
+    人工对账入口 —— 只返回证据,不自动改状态、不触发 spawn。
+    """
+    _verify_same_origin(request)
+    if not math.isfinite(hours) or hours <= 0 or hours > 24 * 365:
+        raise _bad_request("hours 非法(须为 0 < h ≤ 8760)")
+    rows = console_service.stale_start_report(older_than_hours=hours)
+    return JSONResponse(
+        status_code=200,
+        content={"ok": True, "hours": hours, "count": len(rows), "rows": rows},
+    )
 
 
 @router.post("/runs")
@@ -695,6 +718,41 @@ async def open_draft_dir(
         raise HTTPException(status_code=500, detail=f"唤起文件管理器失败: {e}") from e
     return JSONResponse(
         status_code=200, content={"ok": True, "thread_id": thread_id, "opened": str(target)}
+    )
+
+
+@router.post("/runs/{thread_id}/start")
+def start_existing_run(
+    request: Request, thread_id: str, body: Optional[StartBody] = None
+) -> JSONResponse:
+    """启动已有的 prepared / 可重试 failed 任务(第十三期 Phase 3)。
+
+    与 ``POST /runs`` 分离:不新建 Thread、不重写素材。202 = 已受理启动尝试,
+    ``attempt_id`` 可与阶段事件/日志一一对应;启动前预检失败返回明确错误码,
+    且主记录已进入可诊断的 failed 状态(Phase 2 统一收敛)。
+    """
+    _verify_same_origin(request)
+    _enforce_csrf(request)
+    agent = str((body.agent if body else None) or "").strip().lower()
+    if agent and agent not in CONSOLE_GATE_AGENTS:
+        raise _bad_request(
+            f"agent 非法: {agent!r}(允许: {', '.join(CONSOLE_GATE_AGENTS)})"
+        )
+    try:
+        record = console_service.start_existing_run(thread_id, agent=agent or None)
+    except ConsoleLaunchError as e:
+        raise _launch_error(e) from e
+    attempts = record.get("attempts") or []
+    attempt_id = attempts[-1].get("attempt_id") if attempts else None
+    return JSONResponse(
+        status_code=202,
+        content={
+            "ok": True,
+            "thread_id": thread_id,
+            "state": record.get("status", "starting"),
+            "attempt_id": attempt_id,
+            "events_url": f"/api/workflow/runs/{thread_id}/events",
+        },
     )
 
 
