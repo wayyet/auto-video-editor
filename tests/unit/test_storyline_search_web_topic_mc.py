@@ -1125,3 +1125,129 @@ def test_single_session_all_fail_closes_before_single_bing_call(monkeypatch) -> 
     assert bing_calls == ["bing"]
     assert session.search_calls == ["xhs", "dy"]
     assert res["diagnostics"]["browser_session"]["closed"] is True
+
+
+# ---------------------------------------------------------------------------
+# 第13期(2026-12-07):登录闸门失败分类
+#   原故障四平台 CHECK_ERROR 全部提示"扫码后重试",实际是安装路径失效。
+#   契约:error_code 仍是 LOGIN_GATE_FAILED(fail-closed 不变),但 results[] 必须
+#   带 failure_category/failure_code,消息按类别给出可执行的下一步。
+# ---------------------------------------------------------------------------
+def test_gate_configuration_error_message_does_not_ask_for_qr(monkeypatch) -> None:
+    def verify_config_error(*, platform, **kwargs):  # noqa: ANN001
+        return (
+            "CHECK_ERROR",
+            "NETWORK_ERROR",
+            "MediaCrawler 安装根目录不存在(配置路径末尾: kuaishou/MediaCrawler)",
+            {
+                "platform": str(platform),
+                "login_attempted": False,
+                "elapsed_ms": 0,
+                "failure_category": "configuration",
+                "failure_code": "ROOT_NOT_FOUND",
+            },
+        )
+
+    _patch_verify(monkeypatch, {"xhs": verify_config_error})
+    search_calls = _patch_search_recorder(monkeypatch)
+    bing_calls = _patch_bing_recorder(monkeypatch)
+    res = _mc_call(provider_options=_gate_options(chain=("xhs",)))
+
+    assert res["error_code"] == "LOGIN_GATE_FAILED"
+    assert search_calls == [] and bing_calls == []
+    row = res["diagnostics"]["login_preflight"]["results"][0]
+    assert row["failure_category"] == "configuration"
+    assert row["failure_code"] == "ROOT_NOT_FOUND"
+    assert res["diagnostics"]["login_preflight"]["failure_categories"] == ["configuration"]
+    message = res["message"]
+    # 关键回归:配置错误不得再引导扫码
+    assert "扫码后重试" not in message
+    assert "不是账号登录问题" in message
+    assert "STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT" in message
+
+
+def test_gate_authentication_error_message_keeps_qr_guidance(monkeypatch) -> None:
+    def verify_not_logged_in(*, platform, **kwargs):  # noqa: ANN001
+        return (
+            "NOT_LOGGED_IN",
+            "AUTH_REQUIRED",
+            "login required",
+            {
+                "platform": str(platform),
+                "login_attempted": True,
+                "elapsed_ms": 4200,
+                "failure_category": "authentication",
+                "failure_code": "AUTH_REQUIRED",
+            },
+        )
+
+    _patch_verify(monkeypatch, {"xhs": verify_not_logged_in})
+    _patch_search_recorder(monkeypatch)
+    _patch_bing_recorder(monkeypatch)
+    res = _mc_call(provider_options=_gate_options(chain=("xhs",)))
+
+    assert res["error_code"] == "LOGIN_GATE_FAILED"
+    assert res["diagnostics"]["login_preflight"]["failure_categories"] == [
+        "authentication"
+    ]
+    assert "扫码后重试" in res["message"]
+
+
+def test_gate_runtime_error_message_points_to_failure_code(monkeypatch) -> None:
+    def verify_timeout(*, platform, **kwargs):  # noqa: ANN001
+        return (
+            "CHECK_ERROR",
+            "NETWORK_ERROR",
+            "MediaCrawler login check timed out: 750s",
+            {
+                "platform": str(platform),
+                "login_attempted": False,
+                "elapsed_ms": 750000,
+                "failure_category": "timeout",
+                "failure_code": "LOGIN_CHECK_TIMEOUT",
+            },
+        )
+
+    _patch_verify(monkeypatch, {"xhs": verify_timeout})
+    _patch_search_recorder(monkeypatch)
+    _patch_bing_recorder(monkeypatch)
+    res = _mc_call(provider_options=_gate_options(chain=("xhs",)))
+
+    assert res["error_code"] == "LOGIN_GATE_FAILED"
+    message = res["message"]
+    assert "不是登录过期" in message
+    assert "扫码后重试" not in message
+
+
+def test_gate_legacy_diagnostics_without_category_still_work(monkeypatch) -> None:
+    """旧产物/旧适配器无 failure_category:字段补空串,消息退回原提示(向后兼容)。"""
+    _patch_verify(
+        monkeypatch, {"xhs": ("CHECK_ERROR", "NETWORK_ERROR", "nav http 502")}
+    )
+    _patch_search_recorder(monkeypatch)
+    _patch_bing_recorder(monkeypatch)
+    res = _mc_call(provider_options=_gate_options(chain=("xhs",)))
+
+    assert res["error_code"] == "LOGIN_GATE_FAILED"
+    row = res["diagnostics"]["login_preflight"]["results"][0]
+    assert row["failure_category"] == ""
+    assert row["failure_code"] == ""
+    assert res["diagnostics"]["login_preflight"]["failure_categories"] == []
+    assert "扫码后重试" in res["message"]
+
+
+def test_gate_budget_exhausted_is_classified_as_timeout(monkeypatch) -> None:
+    _patch_verify(monkeypatch, {"xhs": ("LOGGED_IN", None, "")})
+    _patch_search_recorder(monkeypatch)
+    _patch_bing_recorder(monkeypatch)
+    res = _mc_call(
+        provider_options=_gate_options(
+            chain=("xhs", "dy"), login_gate_total_timeout_seconds=30
+        )
+    )
+
+    row = res["diagnostics"]["login_preflight"]["results"][0]
+    assert row["message"] == "gate_total_budget_exhausted"
+    assert row["failure_category"] == "timeout"
+    assert row["failure_code"] == "GATE_BUDGET_EXHAUSTED"
+

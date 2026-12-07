@@ -186,10 +186,25 @@ STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS: tuple[str, ...] = _parse_mc_platform_
     _raw_mc_fallback_platforms, _MC_PLATFORM_WHITELIST, _raw_mc_platform
 )
 
-STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT: str = os.environ.get(
-    "STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT",
-    r"C:\Users\wayyet\OneDrive\Downloads\开发代码\kuaishou\MediaCrawler",
+#   - 安装根路径(第13期 P1-01,2026-12-07):默认值不再硬编码任何用户目录/盘符。
+#     MediaCrawler 与 auto-video-editor 约定同级(<kuaishou-workspace>/MediaCrawler),
+#     这里按本文件位置(Path(__file__))动态推导 —— 仓库整体搬迁后无需改源码,
+#     且不依赖启动时的 cwd。优先级:
+#       1) 有效的 STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT(显式配置,可指向任意安装位置);
+#       2) 未设置/仅空白 → 同级 MediaCrawler 默认目录;
+#       3) 显式配置了错误目录 → 保留该错误路径,由安装预检明确报错,
+#          **不静默回退默认目录**(否则会掩盖配置错误)。
+#     统一规范化为绝对路径,保证父子进程/日志/诊断口径一致。
+_MC_CONFIG_DIR = Path(__file__).resolve().parent
+_MC_DEFAULT_PROJECT_ROOT = (_MC_CONFIG_DIR.parent / "MediaCrawler").resolve()
+_raw_mc_project_root = os.environ.get(
+    "STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT", ""
 ).strip()
+STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT: str = str(
+    Path(_raw_mc_project_root).expanduser().resolve()
+    if _raw_mc_project_root
+    else _MC_DEFAULT_PROJECT_ROOT
+)
 
 _raw_mc_max_notes = int(
     os.environ.get("STORYLINE_WEB_TOPIC_MC_MAX_NOTES", "10").strip() or "10"

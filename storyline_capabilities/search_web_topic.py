@@ -324,6 +324,38 @@ def build_request_hash(*, query: str, provider: str, max_results: int) -> str:
     return hashlib.sha256(payload.encode("utf-8")).hexdigest()
 
 
+def _login_gate_failure_hint(categories: list[str]) -> str:
+    """按失败类别生成用户可执行的提示(第13期 §4.5)。
+
+    背景:console-1f75368d8732 的真实原因是 MediaCrawler 安装路径失效(配置错),
+    但旧文案统一写"在弹出的浏览器窗口完成扫码后重试",把操作员引向无效扫码。
+    这里保留 fail-closed 的业务语义,只把"下一步该做什么"按类别讲清楚。
+    """
+    unique = {str(c) for c in categories if str(c)}
+    if not unique:
+        # 旧产物/无结构化类别(兼容路径):保持原提示,不臆造原因
+        return "已阻断平台链与 Bing 回退(在弹出的浏览器窗口完成扫码后重试)"
+    if unique == {_mc_client.MC_FAILURE_CATEGORY_CONFIGURATION}:
+        return (
+            "原因=MediaCrawler 安装/配置错误,**不是账号登录问题,不要反复扫码**:"
+            "请检查 STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT 指向的目录是否含 main.py、"
+            ".venv、check_login.py、web_topic_session.py"
+            "(逐平台 failure_code 见 diagnostics.login_preflight.results[]);"
+            "修复后重启进程重跑。已阻断平台链与 Bing 回退(fail-closed,不回退替代搜索引擎)"
+        )
+    if unique == {_mc_client.MC_FAILURE_CATEGORY_AUTHENTICATION}:
+        return "已阻断平台链与 Bing 回退(在弹出的浏览器窗口完成扫码后重试)"
+    if _mc_client.MC_FAILURE_CATEGORY_AUTHENTICATION in unique:
+        return (
+            "部分平台确认未登录(需扫码),其余平台预检异常"
+            "(见 failure_category/failure_code);已阻断平台链与 Bing 回退"
+        )
+    return (
+        "预检未完成(锁占用/超时/运行时异常,不是登录过期;"
+        "见 failure_category/failure_code);已阻断平台链与 Bing 回退"
+    )
+
+
 def _looks_blocked(text: str, markers: tuple[str, ...]) -> bool:
     """页面/响应体是否命中挑战/拒绝特征(§5.4-3)。"""
     low = str(text or "").lower()
@@ -1556,6 +1588,9 @@ def search_web_topic(
                                     "login_attempted": False,
                                     "elapsed_ms": 0,
                                     "message": "gate_total_budget_exhausted",
+                                    # 第13期 §4.5:预算耗尽属超时类,不是登录问题
+                                    "failure_category": _mc_client.MC_FAILURE_CATEGORY_TIMEOUT,
+                                    "failure_code": "GATE_BUDGET_EXHAUSTED",
                                 }
                             )
                             gate_failed_platforms.append(str(gate_platform))
@@ -1579,16 +1614,28 @@ def search_web_topic(
                             "login_attempted": bool(gate_diag.get("login_attempted")),
                             "elapsed_ms": int(gate_diag.get("elapsed_ms") or 0),
                             "message": str(gate_message or "")[:200],
+                            # 第13期 §4.5:结构化失败类别。旧产物没有这两个字段,
+                            # 读侧一律 .get 兼容(前端不得按字段必存在解析)。
+                            "failure_category": str(
+                                gate_diag.get("failure_category") or ""
+                            ),
+                            "failure_code": str(gate_diag.get("failure_code") or ""),
                         }
                     )
                     if gate_state != _mc_client.MC_LOGIN_STATE_LOGGED_IN:
                         gate_failed_platforms.append(str(gate_platform))
+                gate_categories = [
+                    str(item.get("failure_category") or "")
+                    for item in gate_results
+                    if str(item.get("failure_category") or "")
+                ]
                 login_preflight = {
                     "enabled": True,
                     "verdict": "pass" if not gate_failed_platforms else "failed",
                     "platform_chain": list(platform_chain),
                     "results": gate_results,
                     "failed_platforms": gate_failed_platforms,
+                    "failure_categories": sorted(set(gate_categories)),
                     "elapsed_ms": int((time.monotonic() - gate_started) * 1000),
                 }
                 if login_preflight["verdict"] != "pass":
@@ -1601,7 +1648,7 @@ def search_web_topic(
                         error_code="LOGIN_GATE_FAILED",
                         message=(
                             f"MediaCrawler 登录预检未通过: {failed_names}; "
-                            "已阻断平台链与 Bing 回退(在弹出的浏览器窗口完成扫码后重试)"
+                            + _login_gate_failure_hint(gate_categories)
                         ),
                         diagnostics={"login_preflight": login_preflight},
                     )

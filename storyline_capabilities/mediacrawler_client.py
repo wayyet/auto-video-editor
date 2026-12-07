@@ -171,6 +171,44 @@ MC_LOGIN_STATES: tuple[str, ...] = (
 # stderr tail 落 diagnostics 的上限(与 _tail 默认一致,预检诊断不带绝对路径)。
 MC_LOGIN_DIAG_TAIL_CHARS: int = 2048
 
+# ---- 安装预检失败分类(第13期 §4.5,2026-12-07) ----
+# 目的:把"配置/安装错误"从"真实未登录"里拆出来。闸门仍然 fail-closed(不跑检索链、
+# 不回退 Bing),但用户提示不再把路径错误误导成"请扫码登录"。
+# failure_category 是粗粒度类别(前端提示用),failure_code 是稳定机读码(断言/排障用)。
+MC_FAILURE_CATEGORY_CONFIGURATION: str = "configuration"
+MC_FAILURE_CATEGORY_AUTHENTICATION: str = "authentication"
+MC_FAILURE_CATEGORY_RUNTIME: str = "runtime"
+MC_FAILURE_CATEGORY_TIMEOUT: str = "timeout"
+MC_FAILURE_CATEGORY_LOCK: str = "lock"
+MC_FAILURE_CATEGORIES: tuple[str, ...] = (
+    MC_FAILURE_CATEGORY_CONFIGURATION,
+    MC_FAILURE_CATEGORY_AUTHENTICATION,
+    MC_FAILURE_CATEGORY_RUNTIME,
+    MC_FAILURE_CATEGORY_TIMEOUT,
+    MC_FAILURE_CATEGORY_LOCK,
+)
+
+MC_FAILURE_ROOT_NOT_FOUND: str = "ROOT_NOT_FOUND"
+MC_FAILURE_MAIN_SCRIPT_MISSING: str = "MAIN_SCRIPT_MISSING"
+MC_FAILURE_VENV_PYTHON_MISSING: str = "VENV_PYTHON_MISSING"
+MC_FAILURE_LOGIN_SCRIPT_MISSING: str = "LOGIN_SCRIPT_MISSING"
+MC_FAILURE_SESSION_SCRIPT_MISSING: str = "SESSION_SCRIPT_MISSING"
+MC_FAILURE_REVISION_MISMATCH: str = "REVISION_MISMATCH"
+MC_FAILURE_CDP_LOCK_BUSY: str = "CDP_LOCK_BUSY"
+MC_FAILURE_SESSION_LOCK_BUSY: str = "SESSION_LOCK_BUSY"
+MC_FAILURE_LAUNCH_FAILED: str = "LAUNCH_FAILED"
+MC_FAILURE_PROTOCOL_INVALID: str = "PROTOCOL_INVALID"
+MC_FAILURE_LOGIN_CHECK_TIMEOUT: str = "LOGIN_CHECK_TIMEOUT"
+MC_FAILURE_LOGIN_CHECK_FAILED: str = "LOGIN_CHECK_FAILED"
+MC_FAILURE_AUTH_REQUIRED: str = "AUTH_REQUIRED"
+
+# 项目固定的 MediaCrawler 上游版本(第九期/第十期准入核查的完整 commit)。
+# 适配器按该版本的 check_login.py / web_topic_session.py 协议实现;工作副本 revision
+# 不一致只**告警不阻断** —— 安装副本常是压缩包/pip 形态,.git 缺失时 detect_revision
+# 返回 "unknown",把它当致命错误会让合法安装无法使用。核对动作放在启动诊断
+# (start_production.ps1)与真机验收(阶段6),运行期只记录事实。
+MC_EXPECTED_REVISION: str = "09ed1ec62d885dab422a53de999f52ac0bd4966b"
+
 # 平台代码全集(展示/校验参考;生产白名单以 config._MC_PLATFORM_WHITELIST 为准,
 # 首期仅 xhs —— 审查 P2-04:字段映射假定小红书记录结构。不 import config,
 # 两处必须同步维护)。
@@ -211,21 +249,85 @@ def _resolve_python_exe(project_root: Path) -> Optional[Path]:
     return None
 
 
-def preflight(project_root: str) -> tuple[bool, str]:
-    """启动预检(P2-02):区分三类缺失,返回 (ok, 可读原因)。
+def public_path_label(path: "str | Path") -> str:
+    """诊断/公共产物里的路径标签(第13期 P2-04):只保留末尾两级。
 
-    只在 MC 检索路径上调用;MC 未启用时 Bing 主流程不受影响。
+    预检错误消息会被写进任务产物(`diagnostics.login_preflight.results[].message`),
+    而任务详情可能经监控接口对局域网开放 —— 完整绝对路径会暴露用户名与本机目录
+    布局。这里统一收敛成 `kuaishou\\MediaCrawler` 这类相对识别串:排障够用,不泄露
+    home 路径。完整路径只保留在本机启动日志/管理员日志中。
+    """
+    try:
+        target = Path(str(path)).expanduser()
+        parts = [p for p in target.parts if p not in (target.anchor, target.root, "\\\\")]
+        if not parts:
+            return str(path)
+        return "/".join(parts[-2:])
+    except (OSError, ValueError):
+        return str(path)
+
+
+def preflight_install(
+    project_root: str,
+    *,
+    require_login_script: bool = False,
+    require_session_script: bool = False,
+) -> tuple[bool, str, str]:
+    """完整安装预检(第13期 P1-03):返回 ``(ok, failure_code, 可读原因)``。
+
+    原 ``preflight()`` 只验根目录/main.py/venv python。但当前运行模式真正依赖的还有:
+
+    - ``check_login.py``:登录闸门 ``verify_login()`` 的子进程探针;
+    - ``web_topic_session.py``:单浏览器会话 ``MCWebTopicSession._start()`` 的子进程。
+
+    只查前三项就返回 (True, "") 会造成"预检通过,闸门/会话却必然失败"的错觉。
+    本函数把按需脚本检查纳入同一入口;失败时调用方**不得**启动浏览器或 MC 子进程。
     """
     root = resolve_root(project_root)
+    label = public_path_label(root)
     if not root.is_dir():
-        return False, f"MediaCrawler 安装根目录不存在: {root}"
-    if not (root / "main.py").is_file():
-        return False, f"MediaCrawler main.py 不存在(根目录: {root})"
-    if _resolve_python_exe(root) is None:
-        return False, (
-            f"MediaCrawler venv python 不存在(预期 {root}/.venv/Scripts/python.exe)"
+        return (
+            False,
+            MC_FAILURE_ROOT_NOT_FOUND,
+            f"MediaCrawler 安装根目录不存在(配置路径末尾: {label})",
         )
-    return True, ""
+    if not (root / "main.py").is_file():
+        return (
+            False,
+            MC_FAILURE_MAIN_SCRIPT_MISSING,
+            f"MediaCrawler main.py 不存在(根目录末尾: {label})",
+        )
+    if _resolve_python_exe(root) is None:
+        return (
+            False,
+            MC_FAILURE_VENV_PYTHON_MISSING,
+            f"MediaCrawler venv python 不存在(预期 {label}/.venv/Scripts/python.exe)",
+        )
+    if require_login_script and not (root / MC_CHECK_LOGIN_SCRIPT).is_file():
+        return (
+            False,
+            MC_FAILURE_LOGIN_SCRIPT_MISSING,
+            f"{MC_CHECK_LOGIN_SCRIPT} 不存在({label});本地 MC 检出版本过旧,"
+            "需同步第10期登录预检脚本",
+        )
+    if require_session_script and not (root / MC_WEB_TOPIC_SESSION_SCRIPT).is_file():
+        return (
+            False,
+            MC_FAILURE_SESSION_SCRIPT_MISSING,
+            f"{MC_WEB_TOPIC_SESSION_SCRIPT} 不存在({label});本地 MC 检出版本过旧,"
+            "需同步单浏览器会话脚本",
+        )
+    return True, "", ""
+
+
+def preflight(project_root: str) -> tuple[bool, str]:
+    """启动预检(审查 P2-02):三项基础检查,返回 (ok, 可读原因)。
+
+    保留该签名供既有调用方/测试使用;需要脚本完整性时用 ``preflight_install()``。
+    只在 MC 检索路径上调用;MC 未启用时 Bing 主流程不受影响。
+    """
+    ok, _failure_code, message = preflight_install(project_root)
+    return ok, message
 
 
 def detect_revision(project_root: str) -> str:
@@ -788,24 +890,44 @@ def verify_login(
         "login_attempted": False,
     }
 
-    ok, reason = preflight(project_root)
+    def _check_error(
+        category: str, failure_code: str, message: str
+    ) -> tuple[str, Optional[str], str, dict[str, Any]]:
+        """CHECK_ERROR 统一出口:写入结构化类别,保持 error_code 域名不变。
+
+        第13期 §4.5:顶层 error_code 第一阶段仍复用 NETWORK_ERROR(闸门层聚合为
+        LOGIN_GATE_FAILED),不做破坏性拆分;新增 failure_category/failure_code
+        供前端区分"配置错误/未登录/网络/锁/超时"。
+        """
+        diagnostics["failure_category"] = category
+        diagnostics["failure_code"] = failure_code
+        return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", message, diagnostics
+
+    # 安装预检(第13期 P1-03):把 check_login.py 也纳入;缺失属配置类,不是"未登录"。
+    ok, install_code, reason = preflight_install(
+        project_root, require_login_script=True
+    )
     if not ok:
-        return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", reason, diagnostics
+        return _check_error(MC_FAILURE_CATEGORY_CONFIGURATION, install_code, reason)
 
     script_path = root / MC_CHECK_LOGIN_SCRIPT
     if not script_path.is_file():
-        return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", (
-            f"{MC_CHECK_LOGIN_SCRIPT} 不存在({root});本地 MC 检出版本过旧,"
-            "需要同步第10期登录预检脚本"
-        ), diagnostics
+        return _check_error(
+            MC_FAILURE_CATEGORY_CONFIGURATION,
+            MC_FAILURE_LOGIN_SCRIPT_MISSING,
+            f"{MC_CHECK_LOGIN_SCRIPT} 不存在({public_path_label(root)});"
+            "本地 MC 检出版本过旧,需要同步第10期登录预检脚本",
+        )
 
     stale_seconds = max(MC_LOCK_MIN_STALE_SECONDS, int(timeout_seconds) + 120)
     lock_path = acquire_cdp_lock(lock_dir, cdp_port, stale_seconds)
     if lock_path is None:
         diagnostics["cdp_lock_busy"] = True
-        return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", (
-            f"MediaCrawler busy: another task holds the CDP lock (port {cdp_port})"
-        ), diagnostics
+        return _check_error(
+            MC_FAILURE_CATEGORY_LOCK,
+            MC_FAILURE_CDP_LOCK_BUSY,
+            f"MediaCrawler busy: another task holds the CDP lock (port {cdp_port})",
+        )
 
     try:
         cmd = [
@@ -829,9 +951,11 @@ def verify_login(
                 on_event=on_event,
             )
         except OSError as exc:
-            return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", (
-                f"MediaCrawler login check launch failed: {exc}"
-            ), diagnostics
+            return _check_error(
+                MC_FAILURE_CATEGORY_RUNTIME,
+                MC_FAILURE_LAUNCH_FAILED,
+                f"MediaCrawler login check launch failed: {exc}",
+            )
 
         diagnostics["returncode"] = returncode
         diagnostics["timeout"] = timeout_flag
@@ -839,25 +963,33 @@ def verify_login(
         diagnostics["stderr_tail"] = _tail(_redact(stderr_tail), MC_LOGIN_DIAG_TAIL_CHARS)
 
         if timeout_flag is not None:
-            return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", (
-                f"MediaCrawler login check timed out: {timeout_flag}"
-            ), diagnostics
+            return _check_error(
+                MC_FAILURE_CATEGORY_TIMEOUT,
+                MC_FAILURE_LOGIN_CHECK_TIMEOUT,
+                f"MediaCrawler login check timed out: {timeout_flag}",
+            )
         if result_msg is None:
             # 子进程崩溃 / sys.exit() 逃逸 / 协议缺失:一律 CHECK_ERROR(§2.9)
-            return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", (
+            return _check_error(
+                MC_FAILURE_CATEGORY_RUNTIME,
+                MC_FAILURE_LOGIN_CHECK_FAILED,
                 "MediaCrawler login check produced no terminal JSON "
-                f"(returncode={returncode}); see diagnostics.stderr_tail"
-            ), diagnostics
+                f"(returncode={returncode}); see diagnostics.stderr_tail",
+            )
 
         if str(result_msg.get("platform") or "") != str(platform):
-            return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", (
-                f"login check platform mismatch: {result_msg.get('platform')!r}"
-            ), diagnostics
+            return _check_error(
+                MC_FAILURE_CATEGORY_RUNTIME,
+                MC_FAILURE_PROTOCOL_INVALID,
+                f"login check platform mismatch: {result_msg.get('platform')!r}",
+            )
         state = str(result_msg.get("state") or "")
         if state not in MC_LOGIN_STATES:
-            return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", (
-                f"login check protocol state invalid: {state!r}"
-            ), diagnostics
+            return _check_error(
+                MC_FAILURE_CATEGORY_RUNTIME,
+                MC_FAILURE_PROTOCOL_INVALID,
+                f"login check protocol state invalid: {state!r}",
+            )
 
         diagnostics["login_attempted"] = bool(result_msg.get("login_attempted"))
         diagnostics["login_state_detail"] = str(result_msg.get("detail") or "")[:500]
@@ -866,8 +998,13 @@ def verify_login(
         if state == MC_LOGIN_STATE_LOGGED_IN:
             return MC_LOGIN_STATE_LOGGED_IN, None, message, diagnostics
         if state == MC_LOGIN_STATE_NOT_LOGGED_IN:
+            # 真实未登录:这才是需要扫码/登录引导的唯一路径(authentication 类别)。
+            diagnostics["failure_category"] = MC_FAILURE_CATEGORY_AUTHENTICATION
+            diagnostics["failure_code"] = MC_FAILURE_AUTH_REQUIRED
             return MC_LOGIN_STATE_NOT_LOGGED_IN, "AUTH_REQUIRED", message, diagnostics
-        return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", message, diagnostics
+        return _check_error(
+            MC_FAILURE_CATEGORY_RUNTIME, MC_FAILURE_LOGIN_CHECK_FAILED, message
+        )
     finally:
         release_cdp_lock(lock_path)
 
@@ -909,6 +1046,9 @@ class MCWebTopicSession:
         self._events: list[dict[str, Any]] = []
         self._request_seq = 0
         self._startup_error: Optional[tuple[str, str]] = None
+        # 启动失败的结构化原因(第13期 §4.5):category 供前端区分"配置/运行/锁",
+        # code 为稳定机读码。仅在 _startup_error 非空时有意义。
+        self._startup_failure: dict[str, str] = {}
         self._summary: dict[str, Any] = {
             "mode": "single",
             "session_id": self.session_id,
@@ -1022,17 +1162,28 @@ class MCWebTopicSession:
             if self._proc is not None and self._proc.poll() is not None:
                 return None, "MediaCrawler session process exited"
 
+    def _record_startup_error(
+        self, category: str, failure_code: str, message: str, **summary_flags: Any
+    ) -> None:
+        """记录启动失败原因:错误码(兼容既有调用方)+ 结构化类别(第13期 §4.5)。"""
+        self._startup_error = ("NETWORK_ERROR", message)
+        self._startup_failure = {
+            "failure_category": str(category),
+            "failure_code": str(failure_code),
+        }
+        for key, value in summary_flags.items():
+            self._summary[key] = value
+
     def _start(self) -> None:
         root = resolve_root(self.project_root)
-        ok, reason = preflight(self.project_root)
+        # 安装预检(第13期 P1-03):单浏览器会话真正依赖 web_topic_session.py,
+        # 与登录闸门依赖 check_login.py 分开按需校验。失败=不启动任何子进程。
+        ok, install_code, reason = preflight_install(
+            self.project_root, require_session_script=True
+        )
         if not ok:
-            self._startup_error = ("NETWORK_ERROR", reason)
-            return
-        script_path = root / MC_WEB_TOPIC_SESSION_SCRIPT
-        if not script_path.is_file():
-            self._startup_error = (
-                "NETWORK_ERROR",
-                f"{MC_WEB_TOPIC_SESSION_SCRIPT} 不存在({root});本地 MC 检出版本过旧",
+            self._record_startup_error(
+                MC_FAILURE_CATEGORY_CONFIGURATION, install_code, reason
             )
             return
 
@@ -1043,23 +1194,25 @@ class MCWebTopicSession:
             self._token,
         )
         if self._session_lock is None:
-            self._startup_error = (
-                "NETWORK_ERROR",
+            self._record_startup_error(
+                MC_FAILURE_CATEGORY_LOCK,
+                MC_FAILURE_SESSION_LOCK_BUSY,
                 "MediaCrawler busy: another single-browser web topic session is active",
+                lock_busy=True,
             )
-            self._summary["lock_busy"] = True
             return
         self._cdp_lock = acquire_cdp_lock(
             self.lock_dir, self.cdp_port, self.lock_stale_seconds
         )
         if self._cdp_lock is None:
-            self._startup_error = (
-                "NETWORK_ERROR",
-                f"MediaCrawler busy: another task holds the CDP lock (port {self.cdp_port})",
-            )
-            self._summary["cdp_lock_busy"] = True
             _release_named_lock(self._session_lock, self._token)
             self._session_lock = None
+            self._record_startup_error(
+                MC_FAILURE_CATEGORY_LOCK,
+                MC_FAILURE_CDP_LOCK_BUSY,
+                f"MediaCrawler busy: another task holds the CDP lock (port {self.cdp_port})",
+                cdp_lock_busy=True,
+            )
             return
 
         cmd = [
@@ -1080,7 +1233,11 @@ class MCWebTopicSession:
                 errors="replace",
             )
         except OSError as exc:
-            self._startup_error = ("NETWORK_ERROR", f"MediaCrawler session launch failed: {exc}")
+            self._record_startup_error(
+                MC_FAILURE_CATEGORY_RUNTIME,
+                MC_FAILURE_LAUNCH_FAILED,
+                f"MediaCrawler session launch failed: {exc}",
+            )
             return
 
         self._threads = [
@@ -1106,11 +1263,12 @@ class MCWebTopicSession:
         except (OSError, RuntimeError) as exc:
             ready, error = None, str(exc)
         if error is not None or ready is None:
-            self._startup_error = (
-                "NETWORK_ERROR",
+            self._record_startup_error(
+                MC_FAILURE_CATEGORY_RUNTIME,
+                MC_FAILURE_LOGIN_CHECK_FAILED,
                 f"MediaCrawler single-browser session startup failed: {error}",
+                startup_error=True,
             )
-            self._summary["startup_error"] = True
             return
         self._summary.update(
             {
@@ -1173,6 +1331,10 @@ class MCWebTopicSession:
         diagnostics["interactive"] = bool(interactive)
         diagnostics["login_attempted"] = False
         if self._startup_error is not None:
+            # 会话启动失败:把结构化原因透传给闸门(第13期 §4.5),否则前端只能看到
+            # 一句"登录预检未通过",又会引导用户去扫码。
+            diagnostics.update(self._startup_failure)
+            diagnostics["browser_session"] = self.summary()
             return (
                 MC_LOGIN_STATE_CHECK_ERROR,
                 self._startup_error[0],
@@ -1189,11 +1351,29 @@ class MCWebTopicSession:
         diagnostics["stderr_tail"] = self._stderr_tail()
         diagnostics["browser_session"] = self.summary()
         if error is not None or result is None:
+            diagnostics.update(
+                {
+                    "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+                    "failure_code": MC_FAILURE_LOGIN_CHECK_FAILED,
+                }
+            )
             return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", error or "missing result", diagnostics
         if str(result.get("platform") or "") != str(platform):
+            diagnostics.update(
+                {
+                    "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+                    "failure_code": MC_FAILURE_PROTOCOL_INVALID,
+                }
+            )
             return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", "login check platform mismatch", diagnostics
         state = str(result.get("state") or "")
         if state not in MC_LOGIN_STATES:
+            diagnostics.update(
+                {
+                    "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+                    "failure_code": MC_FAILURE_PROTOCOL_INVALID,
+                }
+            )
             return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", "login check protocol state invalid", diagnostics
         diagnostics["login_attempted"] = bool(result.get("login_attempted"))
         diagnostics["elapsed_ms"] = int(result.get("elapsed_ms") or 0)
@@ -1202,7 +1382,19 @@ class MCWebTopicSession:
         if state == MC_LOGIN_STATE_LOGGED_IN:
             return state, None, message, diagnostics
         if state == MC_LOGIN_STATE_NOT_LOGGED_IN:
+            diagnostics.update(
+                {
+                    "failure_category": MC_FAILURE_CATEGORY_AUTHENTICATION,
+                    "failure_code": MC_FAILURE_AUTH_REQUIRED,
+                }
+            )
             return state, "AUTH_REQUIRED", message, diagnostics
+        diagnostics.update(
+            {
+                "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+                "failure_code": MC_FAILURE_LOGIN_CHECK_FAILED,
+            }
+        )
         return state, "NETWORK_ERROR", message, diagnostics
 
     def search_notes(
@@ -1224,6 +1416,8 @@ class MCWebTopicSession:
             }
         )
         if self._startup_error is not None:
+            diagnostics.update(self._startup_failure)
+            diagnostics["browser_session"] = self.summary()
             return [], self._startup_error[0], self._startup_error[1], diagnostics
 
         save_root_path = resolve_root(self.save_root)
@@ -1289,11 +1483,16 @@ class MCWebTopicSession:
         return records, None, "", diagnostics
 
     def summary(self) -> dict[str, Any]:
-        return {
+        out: dict[str, Any] = {
             **self._summary,
             "closed": self._closed,
             "startup_error": self._startup_error is not None,
+            "mc_revision": detect_revision(self.project_root),
         }
+        if self._startup_error is not None and self._startup_failure:
+            # 第13期 §4.5:失败原因随 browser_session 进产物,前端可按类别提示。
+            out.update(self._startup_failure)
+        return out
 
     def close(self) -> None:
         if self._closed:
