@@ -356,6 +356,21 @@ def _login_gate_failure_hint(categories: list[str]) -> str:
     )
 
 
+def _is_shared_session_failure(diag: dict[str, Any]) -> bool:
+    """共享会话级故障(第13期 §7.4.4):一个 session 错误被逐平台重复呈现。
+
+    这类错误的平台登录检查根本没执行,不是账号认证失败。闸门据此把会话故障
+    与平台登录态分开表达,避免前端引导用户反复扫码。
+    """
+    category = str(diag.get("failure_category") or "")
+    code = str(diag.get("failure_code") or "")
+    return category == _mc_client.MC_FAILURE_CATEGORY_CONFIGURATION or code in {
+        _mc_client.MC_FAILURE_SESSION_START_FAILED,
+        _mc_client.MC_FAILURE_SESSION_START_TIMEOUT,
+        _mc_client.MC_FAILURE_LAUNCH_FAILED,
+    }
+
+
 def _looks_blocked(text: str, markers: tuple[str, ...]) -> bool:
     """页面/响应体是否命中挑战/拒绝特征(§5.4-3)。"""
     low = str(text or "").lower()
@@ -1575,6 +1590,7 @@ def search_web_topic(
                 )
                 gate_results: list[dict[str, Any]] = []
                 gate_failed_platforms: list[str] = []
+                session_start_failure: Optional[dict[str, Any]] = None
                 for gate_platform in platform_chain:
                     per_platform_timeout = login_gate_timeout
                     if gate_deadline is not None:
@@ -1607,6 +1623,23 @@ def search_web_topic(
                         interactive=True,
                         on_event=(lambda ev: notify(ev)) if callable(notify) else None,
                     )
+                    shared = _is_shared_session_failure(gate_diag)
+                    if shared and session_start_failure is None:
+                        # 一个共享会话启动故障被逐平台重复呈现:只记录一份 session
+                        # 级证据,不伪造四个平台各自的认证失败。
+                        browser = gate_diag.get("browser_session") or {}
+                        session_start_failure = {
+                            "state": "failed",
+                            "failure_category": str(
+                                gate_diag.get("failure_category") or ""
+                            ),
+                            "failure_code": str(gate_diag.get("failure_code") or ""),
+                            "phase": str(gate_diag.get("phase") or ""),
+                            "returncode": gate_diag.get("returncode"),
+                            "stderr_tail": str(gate_diag.get("stderr_tail") or "")[:2000],
+                            "browser_launch_attempted": bool(browser.get("launch_count")),
+                            "launch_count": int(browser.get("launch_count") or 0),
+                        }
                     gate_results.append(
                         {
                             "platform": str(gate_platform),
@@ -1620,6 +1653,11 @@ def search_web_topic(
                                 gate_diag.get("failure_category") or ""
                             ),
                             "failure_code": str(gate_diag.get("failure_code") or ""),
+                            # 第13期 §7.4.4:共享会话故障 ≠ 该平台未登录。
+                            "shared_session_failure": shared,
+                            "phase": (
+                                str(gate_diag.get("phase") or "") if shared else ""
+                            ),
                         }
                     )
                     if gate_state != _mc_client.MC_LOGIN_STATE_LOGGED_IN:
@@ -1636,6 +1674,14 @@ def search_web_topic(
                     "results": gate_results,
                     "failed_platforms": gate_failed_platforms,
                     "failure_categories": sorted(set(gate_categories)),
+                    # 第13期 §7.4.4:兼容保留 failed_platforms,但明确 scope=session,
+                    # 让前端不把公共会话故障显示成四个账号都掉线。
+                    "failure_scope": (
+                        "session"
+                        if session_start_failure is not None
+                        else ("platform" if gate_failed_platforms else "")
+                    ),
+                    "session_start": session_start_failure,
                     "elapsed_ms": int((time.monotonic() - gate_started) * 1000),
                 }
                 if login_preflight["verdict"] != "pass":
@@ -1643,12 +1689,19 @@ def search_web_topic(
                         f"{_mc_client.platform_label(p)}({p})"
                         for p in gate_failed_platforms
                     )
+                    hint = _login_gate_failure_hint(gate_categories)
+                    if session_start_failure is not None:
+                        hint = (
+                            "MediaCrawler 运行环境异常:登录检查尚未执行,"
+                            "当前无需重新扫码;"
+                            "请先修复运行环境(见 session_start.failure_code/stderr_tail)。"
+                            + hint
+                        )
                     gate_doc = _result(
                         items=[],
                         error_code="LOGIN_GATE_FAILED",
                         message=(
-                            f"MediaCrawler 登录预检未通过: {failed_names}; "
-                            + _login_gate_failure_hint(gate_categories)
+                            f"MediaCrawler 登录预检未通过: {failed_names}; " + hint
                         ),
                         diagnostics={"login_preflight": login_preflight},
                     )

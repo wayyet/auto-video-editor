@@ -1233,6 +1233,87 @@ def test_gate_legacy_diagnostics_without_category_still_work(monkeypatch) -> Non
     assert row["failure_category"] == ""
     assert row["failure_code"] == ""
     assert res["diagnostics"]["login_preflight"]["failure_categories"] == []
+
+
+# ---------------------------------------------------------------------------
+# 第13期 §7.5.4:一个共享会话故障 ≠ 四个平台各自未登录
+# ---------------------------------------------------------------------------
+def test_gate_shared_session_failure_is_scoped_to_session(monkeypatch) -> None:
+    def broken_venv(*, platform, **kwargs):  # noqa: ANN001
+        return (
+            "CHECK_ERROR",
+            "NETWORK_ERROR",
+            "MediaCrawler venv python cannot start (exit 1, kuaishou/MediaCrawler/.venv)",
+            {
+                "platform": platform,
+                "login_attempted": False,
+                "elapsed_ms": 0,
+                "failure_category": "configuration",
+                "failure_code": "VENV_PYTHON_BROKEN",
+                "phase": "interpreter_smoke_test",
+                "returncode": 1,
+                "stderr_tail": "error: uv trampoline failed to spawn Python child process",
+                "browser_session": {"launch_count": 0, "startup_error": True},
+            },
+        )
+
+    chain = ("xhs", "dy", "ks", "bili")
+    verify_calls = _patch_verify(monkeypatch, {p: broken_venv for p in chain})
+    search_calls = _patch_search_recorder(monkeypatch)
+    bing_calls = _patch_bing_recorder(monkeypatch)
+    res = _mc_call(provider_options=_gate_options(chain=chain))
+
+    assert res["error_code"] == "LOGIN_GATE_FAILED"
+    assert search_calls == [] and bing_calls == []  # fail-closed 不变
+    assert verify_calls == list(chain)
+
+    preflight = res["diagnostics"]["login_preflight"]
+    assert preflight["verdict"] == "failed"
+    assert preflight["failure_scope"] == "session"
+    assert preflight["failed_platforms"] == list(chain)  # 兼容字段保留
+
+    session_start = preflight["session_start"]
+    assert session_start["failure_code"] == "VENV_PYTHON_BROKEN"
+    assert session_start["failure_category"] == "configuration"
+    assert session_start["phase"] == "interpreter_smoke_test"
+    assert session_start["returncode"] == 1
+    assert session_start["launch_count"] == 0
+    assert "trampoline" in session_start["stderr_tail"]
+
+    # 逐平台行标明是共享会话故障的重复呈现,不是四账号各自掉线
+    for row in preflight["results"]:
+        assert row["shared_session_failure"] is True
+        assert row["phase"] == "interpreter_smoke_test"
+        assert row["login_attempted"] is False
+    assert "无需重新扫码" in res["message"]
+
+
+def test_gate_auth_failure_is_scoped_to_platform(monkeypatch) -> None:
+    def not_logged_in(*, platform, **kwargs):  # noqa: ANN001
+        return (
+            "NOT_LOGGED_IN",
+            "AUTH_REQUIRED",
+            "need scan login",
+            {
+                "platform": platform,
+                "login_attempted": True,
+                "elapsed_ms": 5,
+                "failure_category": "authentication",
+                "failure_code": "AUTH_REQUIRED",
+            },
+        )
+
+    _patch_verify(monkeypatch, {"xhs": not_logged_in})
+    _patch_search_recorder(monkeypatch)
+    _patch_bing_recorder(monkeypatch)
+    res = _mc_call(provider_options=_gate_options(chain=("xhs",)))
+
+    preflight = res["diagnostics"]["login_preflight"]
+    assert preflight["failure_scope"] == "platform"
+    assert preflight["session_start"] is None
+    assert preflight["results"][0]["shared_session_failure"] is False
+    assert "扫码后重试" in res["message"]
+
     assert "扫码后重试" in res["message"]
 
 

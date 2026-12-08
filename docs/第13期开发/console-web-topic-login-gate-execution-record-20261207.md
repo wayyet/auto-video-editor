@@ -196,3 +196,44 @@ revision= 09ed1ec62d88          # 与固定版本 09ed1ec62d885dab... 前缀一�
 
 - 回滚点：`11f0d0b`（改动前 HEAD）。回滚 `config.py` 请**不要**回到旧 OneDrive 路径；若新路径不可用，用 `STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT` 显式指向真实安装副本。
 - 提交范围：上表 6 个修改文件 + 4 个新测试 + 2 个文档；不含 `.env`、密钥、Cookie、浏览器 profile、任务私有视频、运行日志。
+
+---
+
+## 8. 2026-12-07 22:48-23:00 续做：环境恢复、代码加固、阶段 7/8 验收
+
+> 本节覆盖上文 §6 中「阶段 7/8 未执行」的旧状态；PG 交叉核对与 pending task 处置仍不在本轮范围。
+
+### 8.1 环境与锁文件
+
+- `uv 0.13.9` 通过代理安装；Python 3.11.18 安装到 `C:\Users\wayyet\DevTools\uv-python`，`UV_PYTHON_INSTALL_DIR` 已持久化。
+- 旧坏环境重命名为 `.venv.broken.20261207-223118`；两次失败快照 `.venv.failed.20261207-223154`、`.venv.failed.20261207-223231` 均保留。
+- `uv sync --locked` 首次因 jieba 0.42.1（仅 sdist）构建期临时目录清理触发文件保护而失败；按锁文件 URL 下载源码并校验 SHA-256（`055ca12f...db2`）后，用独立构建环境就地生成 wheel；最终完整 `uv sync --locked` 通过。`uv.lock` / `pyproject.toml` 未改动。
+- 冒烟：`Python 3.11.18`、`import playwright, httpx, config` 通过、`jieba 0.42.1` 通过、Edge 存在、CDP 9222 空闲。
+
+### 8.2 代码加固（本轮新增，尚未提交）
+
+- `mediacrawler_client.py`：新增解释器冒烟（`VENV_PYTHON_BROKEN` / `_VERSION_MISMATCH` / `_TIMEOUT` / `_DEPENDENCY_BROKEN`）；会话启动失败拆出 `SESSION_START_FAILED` / `SESSION_START_TIMEOUT`，补 `phase`、脱敏 `stderr_tail`、`returncode` 与有界 reader 等待；`preflight()` 与 `LOGIN_GATE_FAILED` 顶层兼容不变。
+- `search_web_topic.py`：识别共享会话级故障，`login_preflight` 新增 `failure_scope`、`session_start`、`results[].shared_session_failure` / `phase`；共享故障不再伪装成平台未登录，也不再引导用户扫码。
+- 复核中修正一处阶段标记反转：等待 `ready` 超时/EOF 现统一标 `wait_ready`，仅 `_send` 失败标 `session_spawn`。
+- 四组定向单测：`174 passed in 4.16s`；`py_compile` 通过。
+
+### 8.3 六步重启与硬指标
+
+| 项 | 结果 |
+|---|---|
+| 权限 | `IsInRole(Administrators)=True` |
+| 前置 | `inputs/30s.mp4`、`.venv` 存在；`fastapi/uvicorn/psycopg/langgraph` 导入通过；MC `preflight_install=(True,'','')` |
+| 停机 | `stop_production.ps1` exit 0，7860 无监听 |
+| 启动 | pwsh 7 直跑，`start_20261207_224831.log` 含「一键启动完成」，exit 0（约 178s） |
+| 硬指标 | Traceback 0 / UnicodeDecodeError 0 / `✗` 0；`0.0.0.0:7860 LISTENING (PID 12160)`；`/`、`/console`、`/api/console/runs` 全 200；`edb-postgres16 Up (healthy)`，`reach-mcp`/`searxng` Up |
+
+### 8.4 新任务端到端验收
+
+- 新任务：`console-f776f6d05667` / `run-1fbe53db33ac`，使用 `inputs/30s.mp4`，未覆盖 `console-5a2e9347f59a`；取证后已 cancel。
+- 产物 `outputs/console-f776f6d05667/storyline/search_web_topic.json` 关键字段：
+  - `browser_session.launch_count=1`、`startup_error=false`、`mc_revision=09ed1ec62d88`；
+  - 无 `VENV_PYTHON_BROKEN` / `SESSION_START_FAILED`，stderr 无 trampoline 错误；
+  - xhs/dy `LOGGED_IN`，ks/bili `CHECK_ERROR`（平台级未登录，非会话故障）；
+  - `failure_scope=platform`、`session_start=null`、`results[].shared_session_failure=false`；
+  - 闸门 `LOGIN_GATE_FAILED`，`search_web_topic=[]`，未执行平台链与 Bing 回退（fail-closed 符合预期）。
+- 结论：解释器故障已消除；会话启动与平台登录态已可区分；诊断字段完整可读；旧任务产物未改动。桌面窗口按 `CDP_HEADLESS=False` + Edge 路径有效配置启动（产物含 `browser_pid=5052`），本轮未做人工目视确认。

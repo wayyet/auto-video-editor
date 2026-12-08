@@ -12,10 +12,37 @@ CHECK_ERROR(pattern: login_attempted=false / elapsed_ms=0 / launch_count=0),但�
 
 from __future__ import annotations
 
+import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from storyline_capabilities import mediacrawler_client as mc
+
+
+@pytest.fixture(autouse=True)
+def _stub_interpreter_smoke(monkeypatch: Any) -> None:
+    """第13期 §7.5.2:空文件 python.exe 不再自动代表"解释器可用"。
+
+    冒烟检测走可控桩;具体失败分支由本文件新增用例单独覆盖。
+    """
+    real_run = subprocess.run
+
+    def fake_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if (
+            isinstance(cmd, (list, tuple))
+            and len(cmd) >= 2
+            and cmd[1] == "-c"
+            and "sys.version_info" in str(cmd[2])
+        ):
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"version": [3, 11], "deps_ok": True}), ""
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(mc.subprocess, "run", fake_run)
 
 
 def _make_mc_root(base: Path, *, name: str = "MediaCrawler") -> Path:
@@ -23,6 +50,7 @@ def _make_mc_root(base: Path, *, name: str = "MediaCrawler") -> Path:
     (root / ".venv" / "Scripts").mkdir(parents=True)
     (root / "main.py").write_text("# main\n", encoding="utf-8")
     (root / ".venv" / "Scripts" / "python.exe").write_text("", encoding="utf-8")
+    (root / ".python-version").write_text("3.11\n", encoding="utf-8")
     return root
 
 
@@ -174,3 +202,127 @@ def test_expected_revision_is_locked_commit() -> None:
     """固定版本必须是第九期/第十期准入核查的完整 commit(前 8 位 09ed1ec6)。"""
     assert mc.MC_EXPECTED_REVISION.startswith("09ed1ec6")
     assert len(mc.MC_EXPECTED_REVISION) == 40
+
+
+# ---------------------------------------------------------------------------
+# 第13期 §7.5.2:解释器冒烟(文件存在 ≠ 可执行)
+# ---------------------------------------------------------------------------
+def test_preflight_python_file_exists_but_trampoline_broken(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """复现 console-5a2e9347f59a:启动器在,基础 CPython 丢失。"""
+    root = _make_mc_root(tmp_path)
+
+    def broken_run(*args: Any, **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(
+            args[0],
+            1,
+            "",
+            "error: uv trampoline failed to spawn Python child process\n"
+            "  Caused by: entity not found (os error 2)",
+        )
+
+    monkeypatch.setattr(mc.subprocess, "run", broken_run)
+    ok, code, message = mc.preflight_install(str(root))
+
+    assert not ok and code == mc.MC_FAILURE_VENV_PYTHON_BROKEN
+    assert "trampoline" in message
+    assert str(root) not in message  # 错误消息不泄露完整本机路径
+
+
+def test_preflight_python_smoke_timeout_is_configuration_error(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    root = _make_mc_root(tmp_path)
+
+    def timeout_run(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(args[0], kwargs.get("timeout", 5))
+
+    monkeypatch.setattr(mc.subprocess, "run", timeout_run)
+    ok, code, message = mc.preflight_install(str(root))
+
+    assert not ok and code == mc.MC_FAILURE_VENV_PYTHON_TIMEOUT
+    assert "timed out" in message
+
+
+def test_preflight_python_version_mismatch(tmp_path: Path, monkeypatch: Any) -> None:
+    """项目 .python-version=3.11,解释器返回 3.13 → 版本不匹配。"""
+    root = _make_mc_root(tmp_path)
+
+    def py313_run(*args: Any, **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(
+            args[0], 0, json.dumps({"version": [3, 13], "deps_ok": True}), ""
+        )
+
+    monkeypatch.setattr(mc.subprocess, "run", py313_run)
+    ok, code, message = mc.preflight_install(str(root))
+
+    assert not ok and code == mc.MC_FAILURE_VENV_PYTHON_VERSION_MISMATCH
+    assert "3.13" in message and "3.11" in message
+
+
+def test_preflight_dependency_broken_message_is_diagnosable_and_redacted(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    root = _make_mc_root(tmp_path)
+
+    def dep_fail(*args: Any, **kwargs: Any) -> Any:
+        detail = f"ModuleNotFoundError: No module named playwright at {root}"
+        return subprocess.CompletedProcess(
+            args[0],
+            0,
+            json.dumps({"version": [3, 11], "deps_ok": False, "deps_error": detail}),
+            "",
+        )
+
+    monkeypatch.setattr(mc.subprocess, "run", dep_fail)
+    ok, code, message = mc.preflight_install(str(root))
+
+    assert not ok and code == mc.MC_FAILURE_VENV_DEPENDENCY_BROKEN
+    assert "playwright" in message
+    assert str(root) not in message and str(tmp_path) not in message
+
+
+def test_preflight_smoke_failure_never_starts_login_or_session_subprocess(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """冒烟失败即零子进程:verify_login / session 都在预检处早退。"""
+    root = _make_mc_root(tmp_path)
+    (root / mc.MC_CHECK_LOGIN_SCRIPT).write_text("# fake\n", encoding="utf-8")
+    (root / mc.MC_WEB_TOPIC_SESSION_SCRIPT).write_text("# fake\n", encoding="utf-8")
+
+    def broken_run(*args: Any, **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(
+            args[0], 1, "", "uv trampoline failed to spawn Python child process"
+        )
+
+    monkeypatch.setattr(mc.subprocess, "run", broken_run)
+    monkeypatch.setattr(
+        mc,
+        "_run_subprocess_streaming",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不得启动登录子进程")),
+    )
+    monkeypatch.setattr(
+        mc.subprocess,
+        "Popen",
+        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不得启动会话子进程")),
+    )
+
+    state, _, _, diag = mc.verify_login(
+        platform="xhs",
+        project_root=str(root),
+        timeout_seconds=10,
+        lock_dir=tmp_path / "locks",
+    )
+    assert state == mc.MC_LOGIN_STATE_CHECK_ERROR
+    assert diag["failure_code"] == mc.MC_FAILURE_VENV_PYTHON_BROKEN
+    assert diag["login_attempted"] is False
+
+    session = mc.open_web_topic_session(
+        platform_chain=("xhs",),
+        project_root=str(root),
+        save_root=str(tmp_path / "runs"),
+        lock_dir=tmp_path / "locks",
+    )
+    assert session.summary()["failure_code"] == mc.MC_FAILURE_VENV_PYTHON_BROKEN
+    assert session.summary()["launch_count"] == 0

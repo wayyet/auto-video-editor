@@ -16,11 +16,38 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any, Optional
 
+import pytest
+
 import storyline_capabilities.mediacrawler_client as mc
+
+
+@pytest.fixture(autouse=True)
+def _stub_interpreter_smoke(monkeypatch: Any) -> None:
+    """解释器冒烟桩(第13期 §7.5.2):空文件 python.exe 不代表可执行解释器。
+
+    只拦截 ``-c`` 冒烟脚本调用,其余 ``subprocess.run`` 走真实实现,避免影响
+    ``_kill_process_tree`` 等既有行为;具体冒烟失败分支由新增用例单独覆盖。
+    """
+    real_run = subprocess.run
+
+    def fake_run(cmd: Any, *args: Any, **kwargs: Any) -> Any:
+        if (
+            isinstance(cmd, (list, tuple))
+            and len(cmd) >= 2
+            and cmd[1] == "-c"
+            and "sys.version_info" in str(cmd[2])
+        ):
+            return subprocess.CompletedProcess(
+                cmd, 0, json.dumps({"version": [3, 11], "deps_ok": True}), ""
+            )
+        return real_run(cmd, *args, **kwargs)
+
+    monkeypatch.setattr(mc.subprocess, "run", fake_run)
 
 
 # ---------------------------------------------------------------------------
@@ -1191,3 +1218,124 @@ def test_session_real_pipe_protocol_start_verify_search_close(
     assert search_error is None and records == [{"note_id": "pipe"}]
     assert diag["raw_dir_deleted"] is True
     assert session.summary()["closed"] is True
+
+
+# ---------------------------------------------------------------------------
+# 第13期 §7.5.3:会话启动失败诊断(stderr / returncode / phase / 有界等待)
+# ---------------------------------------------------------------------------
+def _startup_failed_session(tmp_path: Path) -> mc.MCWebTopicSession:
+    session, _ = _session(tmp_path)
+    session._startup_error = (
+        "NETWORK_ERROR",
+        "MediaCrawler single-browser session startup failed",
+    )
+    session._startup_failure = {
+        "failure_category": mc.MC_FAILURE_CATEGORY_RUNTIME,
+        "failure_code": mc.MC_FAILURE_SESSION_START_FAILED,
+        "phase": "wait_ready",
+    }
+    session._proc.returncode = 1  # type: ignore[union-attr]
+    session._summary["launch_count"] = 0
+    return session
+
+
+def test_session_startup_error_diag_has_redacted_stderr_and_returncode(
+    tmp_path: Path,
+) -> None:
+    session = _startup_failed_session(tmp_path)
+    session._stderr_chunks.append(
+        "token=abcdefghijklmnop error: uv trampoline failed to spawn Python child process\n"
+    )
+
+    state, error, message, diag = session.verify_login(
+        platform="xhs", timeout_seconds=5
+    )
+
+    assert state == mc.MC_LOGIN_STATE_CHECK_ERROR and error == "NETWORK_ERROR"
+    assert diag["failure_category"] == mc.MC_FAILURE_CATEGORY_RUNTIME
+    assert diag["failure_code"] == mc.MC_FAILURE_SESSION_START_FAILED
+    assert diag["phase"] == "wait_ready"
+    assert diag["returncode"] == 1
+    assert diag["login_attempted"] is False
+    assert "trampoline" in diag["stderr_tail"]
+    assert "abcdefghijklmnop" not in diag["stderr_tail"]
+    assert diag["browser_session"]["launch_count"] == 0
+    # 会话启动故障不得伪装成认证失败/引导扫码
+    assert "扫码" not in message and "二维码" not in message
+    assert diag["failure_code"] != mc.MC_FAILURE_AUTH_REQUIRED
+
+
+def test_session_startup_stderr_tail_is_bounded(tmp_path: Path) -> None:
+    session = _startup_failed_session(tmp_path)
+    session._stderr_chunks.append("x" * 10000)
+
+    _, _, _, diag = session.verify_login(platform="xhs", timeout_seconds=5)
+
+    assert len(diag["stderr_tail"]) == mc.MC_LOGIN_DIAG_TAIL_CHARS
+
+
+def test_session_startup_returncode_none_when_process_still_alive(
+    tmp_path: Path,
+) -> None:
+    session, _ = _session(tmp_path)  # _FakeSessionProc.returncode 默认 None
+    session._startup_error = ("NETWORK_ERROR", "session still running")
+    session._startup_failure = {
+        "failure_category": mc.MC_FAILURE_CATEGORY_RUNTIME,
+        "failure_code": mc.MC_FAILURE_SESSION_START_FAILED,
+        "phase": "wait_ready",
+    }
+
+    _, _, _, diag = session.verify_login(platform="xhs", timeout_seconds=5)
+
+    assert diag["returncode"] is None
+
+
+def test_collect_startup_diagnostics_joins_stderr_reader_only_briefly(
+    tmp_path: Path,
+) -> None:
+    """reader 尚未读完时有界等待,绝不无限 join。"""
+    session = _startup_failed_session(tmp_path)
+    release = threading.Event()
+    blocker = threading.Thread(target=lambda: release.wait(10), daemon=True)
+    blocker.start()
+    session._threads = [blocker]
+    try:
+        started = time.monotonic()
+        diag = session._collect_startup_diagnostics()
+        assert time.monotonic() - started < 2.0
+        assert diag["returncode"] == 1
+    finally:
+        release.set()
+        blocker.join(timeout=2)
+
+
+def test_session_start_timeout_phase_is_wait_ready(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    """等待 ready 超时必须标 wait_ready,不能误标成 session_spawn。"""
+    session, _ = _session(tmp_path)
+    monkeypatch.setattr(mc, "_resolve_python_exe", lambda root: Path(sys.executable))
+
+    class _PopenStub:
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            self.stdin = io.StringIO()
+            self.stdout = io.StringIO("")
+            self.stderr = io.StringIO("")
+            self.returncode: Optional[int] = None
+
+        def poll(self) -> Optional[int]:
+            return self.returncode
+
+    monkeypatch.setattr(mc.subprocess, "Popen", _PopenStub)
+    monkeypatch.setattr(
+        mc.MCWebTopicSession,
+        "_wait_message",
+        lambda self, *_a, **_k: (None, "timed out waiting for ready"),
+    )
+
+    session._start()
+
+    failure = session._startup_failure
+    assert failure["failure_category"] == mc.MC_FAILURE_CATEGORY_TIMEOUT
+    assert failure["failure_code"] == mc.MC_FAILURE_SESSION_START_TIMEOUT
+    assert failure["phase"] == "wait_ready"

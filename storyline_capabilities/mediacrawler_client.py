@@ -201,6 +201,15 @@ MC_FAILURE_PROTOCOL_INVALID: str = "PROTOCOL_INVALID"
 MC_FAILURE_LOGIN_CHECK_TIMEOUT: str = "LOGIN_CHECK_TIMEOUT"
 MC_FAILURE_LOGIN_CHECK_FAILED: str = "LOGIN_CHECK_FAILED"
 MC_FAILURE_AUTH_REQUIRED: str = "AUTH_REQUIRED"
+# 第13期 §6.2 新增细分码(顶层 error_code 保持兼容,仅在 diagnostics 内表达)。
+# VENV_* 属 configuration:解释器文件在但基础 CPython 断链,不是账号问题。
+MC_FAILURE_VENV_PYTHON_BROKEN: str = "VENV_PYTHON_BROKEN"
+MC_FAILURE_VENV_PYTHON_VERSION_MISMATCH: str = "VENV_PYTHON_VERSION_MISMATCH"
+MC_FAILURE_VENV_PYTHON_TIMEOUT: str = "VENV_PYTHON_TIMEOUT"
+MC_FAILURE_VENV_DEPENDENCY_BROKEN: str = "VENV_DEPENDENCY_BROKEN"
+# 会话启动 vs 登录态严格分离:一个共享会话启动失败不得伪装成平台未登录。
+MC_FAILURE_SESSION_START_FAILED: str = "SESSION_START_FAILED"
+MC_FAILURE_SESSION_START_TIMEOUT: str = "SESSION_START_TIMEOUT"
 
 # 项目固定的 MediaCrawler 上游版本(第九期/第十期准入核查的完整 commit)。
 # 适配器按该版本的 check_login.py / web_topic_session.py 协议实现;工作副本 revision
@@ -267,6 +276,129 @@ def public_path_label(path: "str | Path") -> str:
         return str(path)
 
 
+# 解释器冒烟:stdout 为单行 JSON。cwd=MC 根目录,保证 config 等脚本目录导入
+# 语义与真实会话一致;只 import 关键依赖,不启动浏览器/不触网。
+_PY_SMOKE_CODE: str = (
+    "import json, sys\n"
+    "info = {'version': list(sys.version_info[:2])}\n"
+    "try:\n"
+    "    import config, httpx, playwright\n"
+    "    info['deps_ok'] = True\n"
+    "except Exception as exc:\n"
+    "    info['deps_ok'] = False\n"
+    "    info['deps_error'] = (type(exc).__name__ + ': ' + str(exc))[:200]\n"
+    "sys.stdout.write(json.dumps(info) + chr(10))\n"
+)
+MC_PYTHON_SMOKE_TIMEOUT_SECONDS: int = 5
+
+
+def _expected_python_version(root: Path) -> Optional[tuple[int, int]]:
+    """读 .python-version 的 X.Y;缺失/无法解析时返回 None(回落最低 3.11)。"""
+    version_file = root / ".python-version"
+    if not version_file.is_file():
+        return None
+    try:
+        text = version_file.read_text(encoding="utf-8", errors="replace").strip()
+    except OSError:
+        return None
+    match = re.match(r"^(\d+)\.(\d+)", text)
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def _scrub_paths(text: str, root: Path) -> str:
+    """冒烟消息里不出现完整本机绝对路径(P2-06 纪律)。"""
+    out = str(text or "")
+    out = out.replace(str(root), public_path_label(root))
+    out = out.replace(str(Path.home()), "~")
+    return out
+
+
+def _smoke_python_interpreter(
+    root: Path,
+    python_exe: Path,
+    timeout_seconds: int = MC_PYTHON_SMOKE_TIMEOUT_SECONDS,
+) -> tuple[bool, str, str]:
+    """解释器可执行性冒烟(第13期 §7.4.1),返回 (ok, failure_code, 可读消息)。
+
+    ``python.exe`` 文件仍在但其基础 CPython 已被清理时,uv trampoline 会非零
+    退出;必须在预检阶段拦截,不能拖到会话握手才暴露成 CHECK_ERROR。
+    """
+    label = public_path_label(root)
+    try:
+        proc = subprocess.run(
+            [str(python_exe), "-c", _PY_SMOKE_CODE],
+            cwd=str(root),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=max(int(timeout_seconds), 1),
+        )
+    except subprocess.TimeoutExpired:
+        return False, MC_FAILURE_VENV_PYTHON_TIMEOUT, (
+            f"MediaCrawler venv python smoke test timed out "
+            f"after {timeout_seconds}s ({label}/.venv)"
+        )
+    except OSError as exc:
+        return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
+            f"MediaCrawler venv python cannot start "
+            f"({type(exc).__name__}, {label}/.venv)"
+        )
+
+    if proc.returncode != 0:
+        stderr = _scrub_paths(_redact(_tail(proc.stderr or "", 500)), root)
+        return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
+            f"MediaCrawler venv python cannot start (exit {proc.returncode}, "
+            f"{label}/.venv): {stderr}"
+        )
+
+    info: Any = None
+    try:
+        lines = [line for line in (proc.stdout or "").splitlines() if line.strip()]
+        if lines:
+            info = json.loads(lines[-1])
+    except ValueError:
+        info = None
+    if not isinstance(info, dict):
+        return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
+            f"MediaCrawler venv python smoke test produced no valid output "
+            f"({label}/.venv)"
+        )
+
+    version = info.get("version")
+    if not isinstance(version, list) or len(version) < 2:
+        return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
+            f"MediaCrawler venv python smoke test returned no version "
+            f"({label}/.venv)"
+        )
+    try:
+        actual = (int(version[0]), int(version[1]))
+    except (TypeError, ValueError):
+        return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
+            f"MediaCrawler venv python smoke test returned an invalid version "
+            f"({label}/.venv)"
+        )
+
+    expected = _expected_python_version(root)
+    if expected is not None and actual != expected:
+        return False, MC_FAILURE_VENV_PYTHON_VERSION_MISMATCH, (
+            f"MediaCrawler venv python version {actual[0]}.{actual[1]} does not match "
+            f".python-version {expected[0]}.{expected[1]} ({label}/.venv)"
+        )
+    if expected is None and actual < (3, 11):
+        return False, MC_FAILURE_VENV_PYTHON_VERSION_MISMATCH, (
+            f"MediaCrawler venv python version {actual[0]}.{actual[1]} is below "
+            f"minimum 3.11 ({label}/.venv)"
+        )
+    if info.get("deps_ok") is not True:
+        detail = _scrub_paths(_redact(str(info.get("deps_error") or "")[:200]), root)
+        return False, MC_FAILURE_VENV_DEPENDENCY_BROKEN, (
+            f"MediaCrawler venv key dependency import failed ({label}/.venv): {detail}"
+        )
+    return True, "", ""
+
+
 def preflight_install(
     project_root: str,
     *,
@@ -297,7 +429,8 @@ def preflight_install(
             MC_FAILURE_MAIN_SCRIPT_MISSING,
             f"MediaCrawler main.py 不存在(根目录末尾: {label})",
         )
-    if _resolve_python_exe(root) is None:
+    python_exe = _resolve_python_exe(root)
+    if python_exe is None:
         return (
             False,
             MC_FAILURE_VENV_PYTHON_MISSING,
@@ -317,6 +450,11 @@ def preflight_install(
             f"{MC_WEB_TOPIC_SESSION_SCRIPT} 不存在({label});本地 MC 检出版本过旧,"
             "需同步单浏览器会话脚本",
         )
+    # 解释器可执行性冒烟(第13期 §7.4.1):文件存在 ≠ 解释器可启动。uv trampoline
+    # 断链等故障在这里被归类为 configuration,不再拖到会话握手才暴露成 CHECK_ERROR。
+    smoke_ok, smoke_code, smoke_message = _smoke_python_interpreter(root, python_exe)
+    if not smoke_ok:
+        return False, smoke_code, smoke_message
     return True, "", ""
 
 
@@ -1163,16 +1301,40 @@ class MCWebTopicSession:
                 return None, "MediaCrawler session process exited"
 
     def _record_startup_error(
-        self, category: str, failure_code: str, message: str, **summary_flags: Any
+        self,
+        category: str,
+        failure_code: str,
+        message: str,
+        *,
+        phase: str = "session_spawn",
+        **summary_flags: Any,
     ) -> None:
         """记录启动失败原因:错误码(兼容既有调用方)+ 结构化类别(第13期 §4.5)。"""
         self._startup_error = ("NETWORK_ERROR", message)
         self._startup_failure = {
             "failure_category": str(category),
             "failure_code": str(failure_code),
+            "phase": str(phase),
         }
         for key, value in summary_flags.items():
             self._summary[key] = value
+
+    def _collect_startup_diagnostics(self) -> dict[str, Any]:
+        """启动失败补采 stderr/returncode/phase(第13期 §7.4.2)。
+
+        stderr 由独立线程排空:只在进程已退出时有界等待 reader(每线程最多
+        0.5s),避免读到空尾部,也绝不无限 join。沿用 _redact + 限长纪律。
+        """
+        proc = self._proc
+        returncode = proc.poll() if proc is not None else None
+        if returncode is not None:
+            for thread in self._threads:
+                thread.join(timeout=0.5)
+        return {
+            "stderr_tail": self._stderr_tail(),
+            "returncode": returncode,
+            "phase": str(self._startup_failure.get("phase") or "session_spawn"),
+        }
 
     def _start(self) -> None:
         root = resolve_root(self.project_root)
@@ -1182,8 +1344,19 @@ class MCWebTopicSession:
             self.project_root, require_session_script=True
         )
         if not ok:
+            # 解释器冒烟类失败把阶段标成 interpreter_smoke_test,前端可直接提示
+            # "Python 环境损坏,不是账号问题"。
+            smoke_codes = (
+                MC_FAILURE_VENV_PYTHON_BROKEN,
+                MC_FAILURE_VENV_PYTHON_VERSION_MISMATCH,
+                MC_FAILURE_VENV_PYTHON_TIMEOUT,
+                MC_FAILURE_VENV_DEPENDENCY_BROKEN,
+            )
+            phase = (
+                "interpreter_smoke_test" if install_code in smoke_codes else "install_preflight"
+            )
             self._record_startup_error(
-                MC_FAILURE_CATEGORY_CONFIGURATION, install_code, reason
+                MC_FAILURE_CATEGORY_CONFIGURATION, install_code, reason, phase=phase
             )
             return
 
@@ -1246,6 +1419,7 @@ class MCWebTopicSession:
         ]
         for thread in self._threads:
             thread.start()
+        phase = "session_spawn"
         try:
             self._send(
                 {
@@ -1257,16 +1431,23 @@ class MCWebTopicSession:
                     "save_root": self.save_root,
                 }
             )
+            # 只有 init 成功发出后才是等待 ready 阶段;此前失败属 session_spawn。
+            phase = "wait_ready"
             ready, error = self._wait_message(
                 "ready", timeout_seconds=self.startup_timeout_seconds
             )
         except (OSError, RuntimeError) as exc:
             ready, error = None, str(exc)
         if error is not None or ready is None:
+            # 会话启动 ≠ 登录态:未收到 ready 归 runtime/SESSION_START_FAILED;
+            # 等待超时归 timeout/SESSION_START_TIMEOUT。不再复用 LOGIN_CHECK_FAILED
+            # (会误导前端提示用户反复扫码)。stdout EOF 也属启动失败。
+            is_timeout = bool(error and "timed out" in str(error).lower())
             self._record_startup_error(
-                MC_FAILURE_CATEGORY_RUNTIME,
-                MC_FAILURE_LOGIN_CHECK_FAILED,
+                MC_FAILURE_CATEGORY_TIMEOUT if is_timeout else MC_FAILURE_CATEGORY_RUNTIME,
+                MC_FAILURE_SESSION_START_TIMEOUT if is_timeout else MC_FAILURE_SESSION_START_FAILED,
                 f"MediaCrawler single-browser session startup failed: {error}",
+                phase=phase,
                 startup_error=True,
             )
             return
@@ -1331,9 +1512,10 @@ class MCWebTopicSession:
         diagnostics["interactive"] = bool(interactive)
         diagnostics["login_attempted"] = False
         if self._startup_error is not None:
-            # 会话启动失败:把结构化原因透传给闸门(第13期 §4.5),否则前端只能看到
-            # 一句"登录预检未通过",又会引导用户去扫码。
+            # 会话启动失败:把结构化原因 + stderr/returncode/phase 一并透传,
+            # 否则前端只能看到"登录预检未通过",又会引导用户去扫码(第13期 §4.5/§7.4.2)。
             diagnostics.update(self._startup_failure)
+            diagnostics.update(self._collect_startup_diagnostics())
             diagnostics["browser_session"] = self.summary()
             return (
                 MC_LOGIN_STATE_CHECK_ERROR,
@@ -1417,6 +1599,7 @@ class MCWebTopicSession:
         )
         if self._startup_error is not None:
             diagnostics.update(self._startup_failure)
+            diagnostics.update(self._collect_startup_diagnostics())
             diagnostics["browser_session"] = self.summary()
             return [], self._startup_error[0], self._startup_error[1], diagnostics
 
