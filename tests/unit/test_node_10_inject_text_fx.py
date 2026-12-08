@@ -361,3 +361,20 @@ def test_selection_audit_recomputable_from_tag(tmp_path: Path) -> None:
     expected = _expected_pool_member(tid)
     assert expected["name"] in tags[0]
     assert "pool=" in tags[0] and "usable=" in tags[0] and "mode=auto" in tags[0]
+
+
+# ---------------------------------------------------------------------------
+# 阶段4 G4:气泡默认关闭 = spec.text_bubble 恒为 None(不改既有成片)
+# ---------------------------------------------------------------------------
+def test_text_bubble_default_off_leaves_spec_untouched(tmp_path: Path) -> None:
+    """TEXT_BUBBLE_ENABLED 默认 false:真实空库下气泡不发射,既有动画照常。"""
+    from nodes._draft_build_spec import load_build_spec
+
+    d = _tmp_spec_dir(tmp_path)
+    _seed_spec_subtitles(d)
+    out = inject_text_fx(_state(d))
+    spec = load_build_spec(d)
+    assert spec is not None
+    assert all(deco.text_bubble is None for deco in spec.text_decorations)
+    assert not any("text_bubble_selected" in t for t in out["status_log"])
+

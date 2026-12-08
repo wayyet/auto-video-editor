@@ -570,6 +570,19 @@ TEXT_FLOWER_ENABLED: bool = (
     not in ("0", "false", "no", "off")
 )
 
+# ---------------------------------------------------------------------------
+# 原生文字气泡通道(2026-12 第13期阶段4 G4,D3=A)
+# ---------------------------------------------------------------------------
+# 气泡功能开关:缺省关闭(用户 2026-11-21 决策 D3=A —— 立项做、默认关闭)。
+# 气泡 ID 必须由操作员在剪映 5.9.0.11632 实机采集回填
+# (templates/text_bubble_resource_library.json,§9 C-3);库为空/无可用条目时
+# 恒不发射。开启前气泡与花字互斥(同一文本段不同时挂花字),实机验证叠加效果
+# 通过后再放开。设 TEXT_BUBBLE_ENABLED=1 开启;关闭=本轮不写气泡,不清理已有。
+TEXT_BUBBLE_ENABLED: bool = (
+    os.environ.get("TEXT_BUBBLE_ENABLED", "0").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+
 # 花字池模式(与 TEXT_FX_INTRO_POOL_MODE 同款语义):auto = 每任务按
 # sha256(job_id|"text_flower_pool") 从 text_flower_resource_library.json 全部
 # 可用条目确定性选 1 个,zh/en 双草稿一致;fixed = 用下面的 TEXT_FLOWER_NAME

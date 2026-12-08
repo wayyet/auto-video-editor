@@ -38,6 +38,7 @@ from typing import Any, Optional
 
 from config import (
     JIANYING_CACHE_ROOT,
+    TEXT_BUBBLE_ENABLED,
     TEXT_FLOWER_ENABLED,
     TEXT_FX_INTRO_ANIMATION,
     TEXT_FX_INTRO_POOL_MODE,
@@ -46,6 +47,7 @@ from jy_common.job_identity import resolve_job_id
 from jy_common.native_fx import text_animation_cache_available
 from jy_common.template_library import TemplateLibrary, load_resource_libraries
 from langchain_core.runnables import RunnableConfig
+from nodes._text_bubble import select_text_bubble
 from nodes._text_flower import select_text_flower
 from state import WorkflowState
 
@@ -54,6 +56,8 @@ from state import WorkflowState
 _LEGACY_INTRO_NAMES = ("居中打字机", "渐次出现", "渐显", "打字机 II")
 #: 原生花字池文件(2026-11-21;缺失/为空 = 空花字库,花字降级)
 FLOWER_LIBRARY_PATH = "templates/text_flower_resource_library.json"
+#: 原生文字气泡池文件(第13期阶段4 G4;缺失/为空 = 空气泡库,气泡降级)
+BUBBLE_LIBRARY_PATH = "templates/text_bubble_resource_library.json"
 
 
 def _intro_usable(anim_meta: dict) -> bool:
@@ -187,13 +191,23 @@ def apply_text_fx(
         fx_resource="templates/fx_resource_library.json",
         text_resource="templates/text_resource_library.json",
         text_flower_resource=FLOWER_LIBRARY_PATH,
+        text_bubble_resource=BUBBLE_LIBRARY_PATH,
     )
 
     warnings, summary = _select_text_animations(template_lib, node_tag, job_id)
+    bubble_warnings, bubble_summary = select_text_bubble(
+        template_lib,
+        job_id=job_id,
+        enabled=TEXT_BUBBLE_ENABLED,
+        tag=node_tag,
+    )
+    # 阶段4 G4 设计 §6.6:气泡与花字默认互斥(叠加渲染效果未实证)。气泡真正
+    # 选中时才跳过花字;库空/降级/开关关闭时不改变花字既有行为。
+    bubble_selected = str(bubble_summary.get("status") or "") == "selected"
     flower_warnings, flower_summary = select_text_flower(
         template_lib,
         job_id=job_id,
-        enabled=TEXT_FLOWER_ENABLED,
+        enabled=TEXT_FLOWER_ENABLED and not bubble_selected,
         tag=node_tag,
     )
 
@@ -221,39 +235,59 @@ def apply_text_fx(
             f"start={audit.get('seed_start_index')},pick={audit.get('selected_index')},"
             f"offset={audit.get('fallback_offset')},mode={audit.get('mode')})"
         )
+    bubble_selected_meta = bubble_summary.get("selected") or {}
+    if bubble_selected_meta.get("name"):
+        status_counts = (bubble_summary.get("selection_audit") or {}).get("status_counts") or {}
+        log.append(
+            f"{node_tag}_text_bubble_selected:{bubble_selected_meta['name']}"
+            f"@{bubble_selected_meta['effect_id']}"
+            f"(verification={bubble_selected_meta.get('verification')},"
+            f"ready={status_counts.get('ready', 0)})"
+        )
     log.extend(warnings)
     log.extend(flower_warnings)
+    log.extend(bubble_warnings)
     # 文本装饰计划发射(SDK 编译数据源;失败 fail-closed,§13.2 禁静默缺段)
-    _emit_text_decoration_spec(draft_dir, summary, flower_summary, log, node_tag)
+    _emit_text_decoration_spec(
+        draft_dir, summary, flower_summary, bubble_summary, log, node_tag
+    )
     log.append(done_tag)
-    return log, {**summary, "text_flower": flower_summary}
+    return log, {**summary, "text_flower": flower_summary, "text_bubble": bubble_summary}
 
 
 def _emit_text_decoration_spec(
     draft_dir: Path,
     animation_summary: dict,
     flower_summary: dict,
+    bubble_summary: dict | None,
     log: list[str],
     node_tag: str,
 ) -> None:
     """文本装饰计划 → DraftBuildSpec.text_decorations(SDK 编译数据源)。
 
     数据源:动画取 ``animation_summary["selected"]``,花字取
-    ``flower_summary["selected"]``;逐字幕展开到 spec ``subtitles`` 段的全部
-    字幕(subtitle_id 即 ``text-zh-``/``text-en-`` 口径)。失败直接抛出
-    (SDK 链无 legacy 兜底,§13.2 禁静默缺段)。
+    ``flower_summary["selected"]``,气泡取 ``bubble_summary["selected"]``;逐字幕
+    展开到 spec ``subtitles`` 段的全部字幕(subtitle_id 即 ``text-zh-``/``text-en-``
+    口径)。气泡 ``verification`` 取库条目真实值(编译器气泡分支门禁靠它拦截未验证
+    资源,禁止写死)。失败直接抛出(SDK 链无 legacy 兜底,§13.2 禁静默缺段)。
     """
     from jianying_sdk.spec import ResourceRef, TextAnimationEntry, TextDecorationSpec
     from nodes._draft_build_spec import load_build_spec, replace_spec_sections
 
+    bubble_summary = bubble_summary or {}
     anim_meta = animation_summary.get("selected") or {}
     flower_meta = flower_summary.get("selected") or {}
+    bubble_meta = bubble_summary.get("selected") or {}
     has_animation = bool(anim_meta.get("effect_id"))
     flower_selected = (
         str(flower_summary.get("status") or "") == "selected"
         and bool(flower_meta.get("effect_id"))
     )
-    if not has_animation and not flower_selected:
+    bubble_selected = (
+        str(bubble_summary.get("status") or "") == "selected"
+        and bool(bubble_meta.get("effect_id"))
+    )
+    if not has_animation and not flower_selected and not bubble_selected:
         return  # 本轮零选取:非破坏,spec 既有装饰段保持原样
 
     spec = load_build_spec(draft_dir)
@@ -279,11 +313,21 @@ def _emit_text_decoration_spec(
             name=str(flower_meta.get("name") or ""),
             verification="cache_verified",
         )
+    text_bubble = None
+    if bubble_selected:
+        text_bubble = ResourceRef(
+            effect_id=str(bubble_meta.get("effect_id") or ""),
+            resource_id=str(bubble_meta.get("resource_id") or ""),
+            name=str(bubble_meta.get("name") or ""),
+            # 真实验证状态透传(编译器气泡门禁靠它判定;库条目已是 ready 两态之一)
+            verification=bubble_meta.get("verification") or "unsupported",
+        )
 
     specs: list[TextDecorationSpec] = [
         TextDecorationSpec(
             subtitle_id=sid,
             text_effect=text_effect,
+            text_bubble=text_bubble,
             animations=list(animations or []),
         )
         for sid in subtitle_ids
@@ -291,7 +335,8 @@ def _emit_text_decoration_spec(
     replace_spec_sections(draft_dir, text_decorations=specs)
     log.append(
         f"[{node_tag}] 文本装饰计划已入 spec:{len(specs)} 条字幕"
-        f"(动画={1 if has_animation else 0},花字={'有' if flower_selected else '无'})"
+        f"(动画={1 if has_animation else 0},花字={'有' if flower_selected else '无'},"
+        f"气泡={'有' if bubble_selected else '无'})"
     )
 
 
