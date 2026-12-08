@@ -90,10 +90,12 @@ def extract_frame(
 # 产物复检(ffprobe)
 # ---------------------------------------------------------------------------
 def describe_video_file(path: str | Path, *, timeout: float = 30.0) -> dict[str, Any]:
-    """ffprobe 实测视频文件:duration_ms / width / height / fps / sha256。
+    """ffprobe 实测视频文件:duration_ms / width / height / fps / sha256
+    + G6(2026-12)新增 codec_name / pix_fmt / format_name / has_audio。
 
     视频流缺失或不可解析 → RuntimeError(调用方把该 pair 降级,绝不拿提交参数
-    冒充实测值 —— 设计文档 §2.2 任务7)。
+    冒充实测值 —— 设计文档 §2.2 任务7)。新增字段来自同一次 ffprobe 调用,
+    不增加外部进程;供 :func:`check_jianying_compatible` 判定剪映兼容性。
     """
     p = Path(path)
     cp = subprocess.run(
@@ -121,13 +123,79 @@ def describe_video_file(path: str | Path, *, timeout: float = 30.0) -> dict[str,
     except (ValueError, ZeroDivisionError):
         fps = 0.0
     sha = hashlib.sha256(p.read_bytes()).hexdigest()
+    has_audio = any(
+        s.get("codec_type") == "audio" for s in (data.get("streams") or [])
+    )
     return {
         "duration_ms": int(round(float(duration_s) * 1000)),
         "width": int(stream.get("width") or 0),
         "height": int(stream.get("height") or 0),
         "fps": round(fps, 3),
         "sha256": sha,
+        # G6:编码/像素格式/容器/音轨(同一次 ffprobe,零额外调用)
+        "codec_name": str(stream.get("codec_name") or ""),
+        "pix_fmt": str(stream.get("pix_fmt") or ""),
+        "format_name": str((data.get("format") or {}).get("format_name") or ""),
+        "has_audio": has_audio,
     }
+
+
+#: G6 剪映兼容规则(保守集合;HEVC 等是否稳定未验证,调整只改常量)。
+JIANYING_COMPATIBLE_CODECS = ("h264",)
+JIANYING_COMPATIBLE_PIX_FMTS = ("yuv420p",)
+JIANYING_COMPATIBLE_CONTAINERS = ("mp4",)
+
+
+def check_jianying_compatible(info: dict[str, Any]) -> list[str]:
+    """返回不兼容原因列表(空列表 = 通过)。规则放常量便于调整。
+
+    判据:``codec_name`` ∈ h264、``pix_fmt`` ∈ yuv420p、``format_name`` 含 mp4、
+    ``0 < fps <= 60``、宽高均 > 0。VP9/WebM 等会被拒绝,由调用方转码一次。
+    """
+    reasons: list[str] = []
+    codec = str(info.get("codec_name") or "")
+    if codec not in JIANYING_COMPATIBLE_CODECS:
+        reasons.append(f"编码不兼容: {codec or 'unknown'}")
+    pix_fmt = str(info.get("pix_fmt") or "")
+    if pix_fmt not in JIANYING_COMPATIBLE_PIX_FMTS:
+        reasons.append(f"像素格式不兼容: {pix_fmt or 'unknown'}")
+    fmt = str(info.get("format_name") or "")
+    if not any(name in fmt for name in JIANYING_COMPATIBLE_CONTAINERS):
+        reasons.append(f"容器不兼容: {fmt or 'unknown'}")
+    try:
+        fps = float(info.get("fps") or 0)
+    except (TypeError, ValueError):
+        fps = 0.0
+    if not (0 < fps <= 60):
+        reasons.append(f"帧率异常: {fps}")
+    if int(info.get("width") or 0) <= 0 or int(info.get("height") or 0) <= 0:
+        reasons.append("宽高非正")
+    return reasons
+
+
+def transcode_to_h264_mp4(src: str | Path, dst: str | Path, *, timeout: float = 120.0) -> Path:
+    """把不兼容产物转码成 h264/yuv420p/mp4(preset veryfast,有音轨转 AAC)。
+
+    ``-movflags +faststart`` 便于剪映顺序读取。失败显式抛 RuntimeError,
+    由调用方把该 pair 降级为硬切,不产出假成功。
+    """
+    src_p, dst_p = Path(src), Path(dst)
+    dst_p.parent.mkdir(parents=True, exist_ok=True)
+    cp = subprocess.run(
+        [
+            _tool("ffmpeg"), "-y", "-v", "error", "-i", str(src_p),
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-preset", "veryfast",
+            "-movflags", "+faststart", "-c:a", "aac", str(dst_p),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if cp.returncode != 0 or not dst_p.exists() or dst_p.stat().st_size == 0:
+        raise RuntimeError(
+            f"转码失败({src_p.name} → {dst_p.name}): {(cp.stderr or '').strip()[:200]}"
+        )
+    return dst_p
 
 
 def check_aspect_compatible(
@@ -222,11 +290,16 @@ def build_pair_cache_key(
 
 
 __all__ = [
+    "JIANYING_COMPATIBLE_CODECS",
+    "JIANYING_COMPATIBLE_CONTAINERS",
+    "JIANYING_COMPATIBLE_PIX_FMTS",
     "MAX_ASPECT_RATIO_FACTOR",
     "is_image",
     "extract_frame",
     "describe_video_file",
     "check_aspect_compatible",
+    "check_jianying_compatible",
+    "transcode_to_h264_mp4",
     "TransitionFileCache",
     "build_pair_cache_key",
 ]

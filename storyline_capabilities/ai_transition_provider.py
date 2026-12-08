@@ -243,9 +243,24 @@ class MiniMaxHailuoProvider:
             result.raw = {"task_id": task_id}
             path = self._download(url, output_path)
             # 产物必须经 ffprobe 复检;时长/宽高/fps/sha256 一律取实测值
-            from storyline_capabilities.ai_transition_media import describe_video_file
+            # G6(2026-12):复检加编码/像素格式/容器校验,不兼容则转码一次再复检
+            from storyline_capabilities.ai_transition_media import (
+                check_jianying_compatible,
+                describe_video_file,
+                transcode_to_h264_mp4,
+            )
 
             info = describe_video_file(path)
+            if check_jianying_compatible(info):
+                transcoded = path.with_name(path.stem + "_jy.mp4")
+                transcode_to_h264_mp4(path, transcoded)
+                info = describe_video_file(transcoded)
+                if check_jianying_compatible(info):
+                    raise RuntimeError(
+                        "转码后产物仍不兼容剪映: "
+                        + ", ".join(check_jianying_compatible(info))
+                    )
+                path = transcoded
             result.path = path
             result.duration_ms = info["duration_ms"]
             result.width = info["width"]

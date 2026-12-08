@@ -117,6 +117,66 @@ def test_full_chain_generates_and_validates(tmp_path: Path) -> None:
     assert len(result.sha256) == 64
 
 
+def _make_vp9_webm(tmp_path: Path) -> bytes | None:
+    """造 VP9/WebM 产物(供 G6 转码链);ffmpeg 无 libvpx-vp9 时返回 None。"""
+    out = tmp_path / "vp9.webm"
+    cp = subprocess.run(
+        ["ffmpeg", "-y", "-v", "error", "-f", "lavfi",
+         "-i", "color=c=blue:s=64x64:d=1:r=30", "-c:v", "libvpx-vp9", str(out)],
+        capture_output=True, text=True, timeout=90,
+    )
+    return out.read_bytes() if cp.returncode == 0 else None
+
+
+def test_g6_incompatible_artifact_is_transcoded(tmp_path: Path) -> None:
+    """下载 VP9/WebM → provider 自检不兼容 → 转 h264/mp4 → GENERATED,path 指向转码件。"""
+    payload = _make_vp9_webm(tmp_path / "assets")
+    if payload is None:
+        pytest.skip("本机 ffmpeg 无 libvpx-vp9")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/video_generation":
+            return httpx.Response(200, json={"task_id": "task-g6"})
+        if request.url.path == "/v1/query/video_generation":
+            return httpx.Response(200, json={"status": "Success", "file_id": "f"})
+        if request.url.path == "/v1/files/retrieve":
+            return httpx.Response(200, json={"file": {"download_url": "https://cdn.example/v.mp4"}})
+        if request.url.path == "/v.mp4":
+            return httpx.Response(200, content=payload)
+        return httpx.Response(404)
+
+    provider = _provider_with_transport(tmp_path, handler)
+    out = tmp_path / "out" / "t.mp4"
+    result = provider.generate_transition(
+        first_frame=_png(tmp_path, "f.png"), last_frame=_png(tmp_path, "l.png"),
+        prompt="p", duration_ms=1000, resolution=(1080, 1920), output_path=out,
+    )
+    assert result.status == PROVIDER_STATUS_GENERATED, result.error
+    assert result.path is not None and result.path.name.endswith("_jy.mp4")
+
+
+def test_g6_transcode_failure_returns_failed(tmp_path: Path) -> None:
+    """产物损坏(ffprobe 失败)→ FAILED(节点层降级硬切),不抛异常冒出。"""
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/v1/video_generation":
+            return httpx.Response(200, json={"task_id": "task-bad"})
+        if request.url.path == "/v1/query/video_generation":
+            return httpx.Response(200, json={"status": "Success", "file_id": "f"})
+        if request.url.path == "/v1/files/retrieve":
+            return httpx.Response(200, json={"file": {"download_url": "https://cdn.example/bad.mp4"}})
+        if request.url.path == "/bad.mp4":
+            return httpx.Response(200, content=b"not a video")
+        return httpx.Response(404)
+
+    provider = _provider_with_transport(tmp_path, handler)
+    result = provider.generate_transition(
+        first_frame=_png(tmp_path, "f.png"), last_frame=_png(tmp_path, "l.png"),
+        prompt="p", duration_ms=1000, resolution=(1080, 1920), output_path=tmp_path / "t.mp4",
+    )
+    assert result.status == PROVIDER_STATUS_FAILED
+    assert result.error
+
+
 def test_task_fail_returns_failed_result(tmp_path: Path) -> None:
     def handler(request: httpx.Request) -> httpx.Response:
         if request.url.path == "/v1/video_generation":
