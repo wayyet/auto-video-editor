@@ -235,6 +235,53 @@ def test_video_animation_intro_applied() -> None:
     assert result.summary["counts"]["video_animations_applied"] == 1
 
 
+def test_video_animation_out_clamped_to_segment_duration() -> None:
+    """G3a:出场动画 10s 挂 3s 片段 → 钳到 ≤3s,起点非负(SDK 原生会算出负 start)。"""
+    member = next(iter(sdk().OutroType)).value
+    draft, _ = _native_draft(with_audio=False)
+    spec = _spec_from_extract(draft)
+    # clip_0001 时长 5s;请求 10s 应被钳到 5s
+    spec.video_animations = [
+        VideoAnimationSpec(
+            clip_id="clip_0001", kind="out",
+            effect_id=str(member.effect_id), resource_id=str(member.resource_id),
+            duration_us=10_000_000,
+        ),
+    ]
+    result = _compile(spec)
+    entry = result.payload["materials"]["material_animations"][0]["animations"][0]
+    assert entry["type"] == "out"
+    assert entry["duration"] <= 5_000_000, entry
+    assert entry["start"] >= 0, entry
+    assert result.summary["counts"]["video_animations_applied"] == 1
+
+
+def test_video_animation_out_shrinks_after_intro() -> None:
+    """G3a:同片段入场 2s 后,出场 10s 钳到 ≤ 片段−入场(5s−2s=3s)。"""
+    intro = next(iter(sdk().IntroType)).value
+    outro = next(iter(sdk().OutroType)).value
+    draft, _ = _native_draft(with_audio=False)
+    spec = _spec_from_extract(draft)
+    spec.video_animations = [
+        VideoAnimationSpec(
+            clip_id="clip_0001", kind="in",
+            effect_id=str(intro.effect_id), resource_id=str(intro.resource_id),
+            duration_us=2_000_000,
+        ),
+        VideoAnimationSpec(
+            clip_id="clip_0001", kind="out",
+            effect_id=str(outro.effect_id), resource_id=str(outro.resource_id),
+            duration_us=10_000_000,
+        ),
+    ]
+    result = _compile(spec)
+    anims = result.payload["materials"]["material_animations"][0]["animations"]
+    by_type = {a["type"]: a for a in anims}
+    assert by_type["in"]["duration"] == 2_000_000
+    assert by_type["out"]["duration"] <= 3_000_000, by_type["out"]
+    assert by_type["out"]["start"] >= 2_000_000, by_type["out"]
+
+
 def test_video_animation_kind_mismatch_degrades() -> None:
     member = next(iter(sdk().IntroType))
     draft, _ = _native_draft(with_audio=False)

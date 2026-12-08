@@ -495,11 +495,23 @@ def _build_video_animations(
     spec: DraftBuildSpec,
     seg_by_clip_id: dict[str, Any],
     degradations: list[dict[str, Any]],
+    clip_by_id: dict[str, Any] | None = None,
 ) -> int:
-    """视频动画(in/out/group)→ ``VideoSegment.add_animation``(阶段5,§6.4)。"""
+    """视频动画(in/out/group)→ ``VideoSegment.add_animation``(阶段5,§6.4)。
+
+    G3a(2026-12):SDK 不钳制时长 —— 出场 10s 挂 3s 片段会得到负 start。
+    此处按片段实际时长做三条钳制(设计 §6 G3a):
+      1. duration = min(请求时长 或 SDK 默认时长, 片段时长);
+      2. 同片段已挂入场(in)时,出场(out)时长 ≤ 片段时长 − 入场时长;
+      3. 结果 ≤ 0 → 降级 ``exceeds_segment``,不调用 SDK。
+    ``clip_by_id`` 缺省(旧调用)时退化为原行为,不钳制。
+    """
     from jianying_sdk import resource_registry
 
-    applied = 0
+    clip_by_id = clip_by_id or {}
+    # 先解析资源 + 记录同片段入场时长(出场钳制要用),顺序无关
+    prepared: list[tuple[Any, Any, Any, str, int, int]] = []  # (anim, segment, member, kind, seg_us, default_us)
+    in_us_by_clip: dict[str, int] = {}
     for anim in spec.video_animations:
         segment = seg_by_clip_id.get(anim.clip_id)
         if segment is None:
@@ -516,11 +528,31 @@ def _build_video_animations(
                 "reason": "unsupported_or_kind_mismatch",
             })
             continue
+        clip = clip_by_id.get(anim.clip_id)
+        seg_us = int(getattr(clip, "target_duration_us", 0) or 0) if clip is not None else 0
+        default_us = int(getattr(getattr(resolved.member, "value", None), "duration", 0) or 0)
+        prepared.append((anim, segment, resolved.member, anim.kind, seg_us, default_us))
+        # 入场钳制后的时长(供同片段出场使用)
+        if anim.kind == "in" and seg_us > 0:
+            requested = int(anim.duration_us) if anim.duration_us else default_us
+            in_us_by_clip[anim.clip_id] = min(requested, seg_us) if requested > 0 else seg_us
+
+    applied = 0
+    for anim, segment, member, kind, seg_us, default_us in prepared:
+        requested = int(anim.duration_us) if anim.duration_us else default_us
+        duration = requested
+        if seg_us > 0 and duration > 0:
+            duration = min(duration, seg_us)  # 钳制 1
+        if kind == "out" and anim.clip_id in in_us_by_clip and seg_us > 0:
+            duration = min(duration, seg_us - in_us_by_clip[anim.clip_id])  # 钳制 2
+        if duration <= 0:
+            degradations.append({
+                "kind": "video_animation", "clip_id": anim.clip_id,
+                "reason": "exceeds_segment",
+            })
+            continue
         try:
-            segment.add_animation(
-                resolved.member,
-                int(anim.duration_us) if anim.duration_us else None,
-            )
+            segment.add_animation(member, duration)
         except ValueError as exc:
             degradations.append({
                 "kind": "video_animation", "clip_id": anim.clip_id,
@@ -608,7 +640,10 @@ def compile_spec(
     transitions_applied = _build_transitions(script, spec, built_clips, degradations)
     seg_by_clip_id = {clip.clip_id: seg for clip, seg in built_clips}
     video_effects_applied = _build_video_effects(spec, seg_by_clip_id, degradations)
-    video_animations_applied = _build_video_animations(spec, seg_by_clip_id, degradations)
+    clip_by_id = {clip.clip_id: clip for clip, _seg in built_clips}
+    video_animations_applied = _build_video_animations(
+        spec, seg_by_clip_id, degradations, clip_by_id=clip_by_id
+    )
     for _clip, _seg in built_clips:
         script.add_segment(_seg, refs["video"])
     audio_clips = _build_audio_clips(
