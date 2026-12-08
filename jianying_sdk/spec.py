@@ -111,7 +111,12 @@ class TextAnimationEntry(BaseModel):
 
 
 class ResourceRef(BaseModel):
-    """花字/气泡资源引用(带四态验证状态;§6.2)。"""
+    """花字/气泡资源引用(带六态验证状态;§6.2)。
+
+    ``verification`` 共六个取值:``structure_verified / cache_verified /
+    license_verified / client_preview_verified / degraded / unsupported``
+    (2026-12 说明修正:旧注释写"四态",与 Literal 定义不符)。
+    """
 
     effect_id: str
     resource_id: str

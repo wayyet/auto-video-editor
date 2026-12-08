@@ -583,8 +583,9 @@ def compile_spec(
     Raises:
         FingerprintUnchangedError: 指纹与 last_compiled_fingerprint 一致。
         UnsupportedManualFeatureError: timeline.blocked_features 非空(§7.2)。
-        NotImplementedError: spec 声明了尚未交付编译段的构建块(阶段守卫)。
         ValueError/NameError: SDK 构建失败(素材越界/轨道缺失等)。
+        (2026-12 说明修正:旧注释列 NotImplementedError"尚未交付编译段",
+        但全 jianying_sdk 无任何抛出点,已删以免误导)。
     """
     fingerprint = compute_build_fingerprint(spec)
     if not force and spec.compile.last_compiled_fingerprint == fingerprint:

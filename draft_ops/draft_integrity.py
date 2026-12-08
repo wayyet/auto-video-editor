@@ -1043,8 +1043,9 @@ def _text_animation_state_from_spec(
 ) -> tuple[int, int, list[dict[str, Any]]] | None:
     """编译稿字幕动画口径(2026-11-22 补):读 spec sidecar 装饰计划与编译降级。
 
-    编译稿文本 material id 是 uuid、动画素材落 ``materials.animations``(vendor
-    script_material),legacy 的"前缀 id + material_animations 绑定"双口径均失效
+    编译稿文本 material id 是 uuid、动画素材落 ``material_animations``(vendor
+    script_material;E2 实测 key 名,旧注释误写 materials.animations),
+    legacy 的"前缀 id + material_animations 绑定"双口径均失效
     —— 改以 spec 为准:动画条目数 / 字幕计划数 / ``kind=text_animation`` 降级项。
 
     Returns:
