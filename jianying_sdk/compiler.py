@@ -36,7 +36,7 @@ from jianying_sdk.spec import (
 )
 
 #: 编译器版本(写入 spec.compile.compiler_version 与摘要;契约变更须 bump)
-COMPILER_VERSION = "pyjy-adapter-v1"
+COMPILER_VERSION = "pyjy-adapter-v2"  # 阶段5 G3b 视频动画发射:编译契约变更(§8.1)
 
 #: 受控轨道名(§8.1;轨道名同时出现在草稿 JSON 里,便于人工识别我方轨道)
 TRACK_VIDEO_MAIN = "video_main"

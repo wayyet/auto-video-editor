@@ -205,7 +205,7 @@ class CompileMeta(BaseModel):
 
     input_fingerprint: str | None = None
     last_compiled_fingerprint: str | None = None
-    compiler_version: str = "pyjy-adapter-v1"
+    compiler_version: str = "pyjy-adapter-v2"
     last_compiled_at: str | None = None
     last_result: dict[str, Any] | None = None
 

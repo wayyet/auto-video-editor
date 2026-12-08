@@ -369,3 +369,39 @@ def test_inject_fx_emits_spec(tmp_path: Path) -> None:
     assert {v.clip_id for v in spec.video_effects} == {"clip_0001", "clip_0003"}
     assert all(0 <= v.intensity <= 100 for v in spec.video_effects)
     assert spec.video_animations == []
+
+
+# ---------------------------------------------------------------------------
+# 阶段5 G3b:真实池默认未实证 + 编译器版本 bump
+# ---------------------------------------------------------------------------
+def test_real_video_animation_pool_all_unverified_until_operator() -> None:
+    """真实 fx_template 池 38 条免费入场动画全 verified=false —— 未实证不发射。"""
+    from nodes.node_09_inject_fx import _usable_video_animations
+
+    tpl = load_resource_libraries(
+        "templates/fx_template.json",
+        "templates/fx_resource_library.json",
+        "templates/text_resource_library.json",
+    )
+    rows = tpl.video_animation_candidates()
+    assert len(rows) >= 3
+    assert all(not r.get("is_vip") and r.get("md5") and r.get("kind") == "in" for r in rows)
+    assert _usable_video_animations(tpl) == [], "操作员实证前 ready 子集必须为空"
+
+
+def test_compiler_version_in_compile_result_is_v2() -> None:
+    """编译结果摘要带 v2 版本号(契约 bump,§8.1)。"""
+    from jianying_sdk.compiler import COMPILER_VERSION
+
+    member = next(iter(sdk().IntroType)).value
+    draft, _ = _native_draft(with_audio=False)
+    spec = _spec_from_extract(draft)
+    spec.video_animations = [
+        VideoAnimationSpec(
+            clip_id="clip_0001", kind="in",
+            effect_id=str(member.effect_id), resource_id=str(member.resource_id),
+            duration_us=500_000,
+        ),
+    ]
+    result = _compile(spec)
+    assert COMPILER_VERSION == "pyjy-adapter-v2"

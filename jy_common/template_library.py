@@ -234,6 +234,18 @@ class TemplateLibrary:
             return []
         return [dict(r) for r in rows if isinstance(r, dict) and r.get("name")]
 
+    def video_animation_candidates(self) -> list[dict[str, Any]]:
+        """返回视频动画池全部条目(``fx_template.video_animations``),保序复制。
+
+        第13期阶段5 G3b:条目自带 ``effect_id/resource_id/md5/kind/verified``,
+        ID 来自 SDK 枚举实证、不猜。发射端必须自行过滤 ``verified=true``
+        (只能由剪映 GUI 实证授予),池内全 false 时恒不发射(设计 §6 G3b)。
+        """
+        rows = self._data.get("video_animations")
+        if not isinstance(rows, list):
+            return []
+        return [dict(r) for r in rows if isinstance(r, dict) and r.get("effect_id")]
+
     # ---------- 新 API:按 name 精确查询 ----------
 
     def pick_transition_by_name(self, name: str) -> dict[str, Any] | None:

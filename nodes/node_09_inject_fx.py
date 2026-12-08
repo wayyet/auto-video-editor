@@ -149,6 +149,122 @@ def _stable_pool_seed(job_id: str, boundary_index: int, pool_key: str) -> int:
     return int(hashlib.sha256(seed_input.encode("utf-8")).hexdigest()[:8], 16)
 
 
+def _group_first_segment_indices(
+    segments: list[dict], draft: dict, state: WorkflowState
+) -> set[int]:
+    """视频动画挂载位候选:每个分镜 group 的首段下标(设计 §6 G3b)。
+
+    来源与 :func:`_ai_segment_flags` 同款(最终批准计划优先,FINAL_INVALID 回落
+    storyline_plan);按 clip 出现序取每个 ``group_id`` 首次出现的 clip,再经
+    ``clip_id``(material_name 优先,退回 seg id)映射到 segment 下标。计划缺失/
+    无 group 信息 → 空集,调用方退化为只挂首段(避免满屏动画)。
+    """
+    plan, plan_source, _notes = effective_canonical_plan(state)
+    if plan_source == PLAN_SOURCE_FINAL_INVALID:
+        plan = state.get("storyline_plan")
+    source: list[Any] | None = None
+    if isinstance(plan, dict) and plan.get("clips"):
+        source = plan["clips"]
+    if not source:
+        return set()
+    first_clip_ids: set[str] = set()
+    seen_groups: set[str] = set()
+    for c in source:
+        if not isinstance(c, dict):
+            continue
+        gid = str(c.get("group_id") or "")
+        if gid and gid not in seen_groups:
+            seen_groups.add(gid)
+            first_clip_ids.add(str(c.get("clip_id") or ""))
+    if not first_clip_ids:
+        return set()
+    videos_by_id = {
+        str(v.get("id")): v
+        for v in ((draft.get("materials") or {}).get("videos") or [])
+        if isinstance(v, dict)
+    }
+
+    def _clip_id_of(seg: dict) -> str:
+        mat = videos_by_id.get(str(seg.get("material_id") or ""))
+        return str((mat or {}).get("material_name") or "") or str(seg.get("id") or "")
+
+    return {
+        k for k, seg in enumerate(segments) if _clip_id_of(seg) in first_clip_ids
+    }
+
+
+def _usable_video_animations(template_lib: TemplateLibrary) -> list[dict[str, Any]]:
+    """动画池 ready 子集:免费 + 带 md5 + kind=in + verified=true(设计 §6 G3b)。
+
+    ``verified`` 只能由剪映 GUI 实证授予(§9 C-4);池内全 false 时返回空列表,
+    发射端什么都不挂 —— 不产出未验证资源。
+    """
+    out: list[dict[str, Any]] = []
+    for row in template_lib.video_animation_candidates():
+        if row.get("is_vip") or not row.get("md5"):
+            continue
+        if str(row.get("kind") or "") != "in":
+            continue
+        if not row.get("verified"):
+            continue
+        out.append(row)
+    return out
+
+
+def _plan_video_animations(
+    segments: list[dict],
+    ai_flags: Sequence[bool],
+    template_lib: TemplateLibrary,
+    job_id: str,
+    group_first_indices: set[int] | None = None,
+) -> tuple[list[dict], dict[str, Any]]:
+    """视频入场动画构建计划(**纯计算,不改草稿**;设计 §6 G3b)。
+
+    挂载位 = 首段 + 每个 group 首段(候选交集:仅非 AI 主镜头),确定性轮换
+    seed = ``sha256(job_id|段下标)``(与转场池同款,z/en 一致、跨进程稳定)。
+    只有池内 ``verified=true`` 的条目被选用;无 ready 条目 → 空计划(不发射)。
+
+    Returns:
+        (animations_plan, summary)。条目:segment_index/effect_id/resource_id/
+        name/duration_us(kind 恒为 in)。
+    """
+    flags = list(ai_flags)
+    if len(flags) != len(segments):
+        flags = [False] * len(segments)
+    summary: dict[str, Any] = {
+        "video_animations_written": 0,
+        "video_animations_failed": 0,
+        "video_animations_pool_ready": 0,
+        "video_animations_disabled": False,
+    }
+    ready = _usable_video_animations(template_lib)
+    summary["video_animations_pool_ready"] = len(ready)
+    if not ready:
+        # 池未实证(全 verified=false)→ 发射端不挂,视频动画恒为空
+        return [], summary
+    positions = {0} | (group_first_indices or set())
+    animations: list[dict] = []
+    for idx in sorted(p for p in positions if 0 <= p < len(segments)):
+        if flags[idx]:
+            continue  # 只挂非 AI 主镜头
+        seed = _stable_pool_seed(job_id, idx, "video_animation_pool")
+        row = ready[seed % len(ready)]
+        try:
+            duration_us = int(round(float(row.get("duration_s") or 0.0) * 1_000_000))
+        except (TypeError, ValueError):
+            duration_us = 0
+        animations.append({
+            "segment_index": idx,
+            "kind": "in",
+            "effect_id": str(row.get("effect_id") or ""),
+            "resource_id": str(row.get("resource_id") or ""),
+            "name": str(row.get("name") or ""),
+            "duration_us": duration_us or None,
+        })
+        summary["video_animations_written"] += 1
+    return animations, summary
+
+
 def _resolve_transition_meta(
     template_lib: TemplateLibrary,
     semantic: str | None,
@@ -423,13 +539,15 @@ def _emit_fx_spec(
     transitions_plan: list[dict],
     video_effects_plan: list[dict],
     log: list[str],
+    video_animations_plan: list[dict] | None = None,
 ) -> None:
     """构建计划 → DraftBuildSpec(直构,不再反解草稿 refs;SDK 编译数据源)。
 
-    ``video_animations`` 置空(资源池待操作员 GUI 实证后另案配置,编译机制
-    已就绪)。失败直接抛出(SDK 链无 legacy 兜底,§13.2 禁静默缺段)。
+    ``video_animations_plan``(第13期阶段5 G3b)由 :func:`_plan_video_animations`
+    给出 —— 池内无 verified=true 条目时为空,spec 视频动画段即为空(不产出未
+    验证资源)。失败直接抛出(SDK 链无 legacy 兜底,§13.2 禁静默缺段)。
     """
-    from jianying_sdk.spec import TransitionSpec, VideoEffectSpec
+    from jianying_sdk.spec import TransitionSpec, VideoAnimationSpec, VideoEffectSpec
     from nodes._draft_build_spec import replace_spec_sections
 
     materials = draft.get("materials") or {}
@@ -467,16 +585,28 @@ def _emit_fx_spec(
         )
         for item in video_effects_plan
     ]
+    video_animations = [
+        VideoAnimationSpec(
+            clip_id=_clip_id_of(segments[item["segment_index"]]),
+            kind=item["kind"],
+            effect_id=item["effect_id"],
+            resource_id=item["resource_id"],
+            name=item["name"],
+            duration_us=item.get("duration_us"),
+        )
+        for item in (video_animations_plan or [])
+    ]
 
     replace_spec_sections(
         draft_dir,
         transitions=transitions,
         video_effects=video_effects,
-        video_animations=[],  # 视频动画池待操作员 GUI 实证(编译机制已就绪)
+        video_animations=video_animations,
     )
     log.append(
         f"[node_09] 效果构建计划已入 spec:"
-        f"transitions={len(transitions)},video_effects={len(video_effects)}"
+        f"transitions={len(transitions)},video_effects={len(video_effects)},"
+        f"video_animations={len(video_animations)}"
     )
 
 
@@ -552,9 +682,23 @@ def inject_fx(state: WorkflowState, config: Optional[RunnableConfig] = None) -> 
             opening_boost=opening_boost,
             ai_flags=ai_flags,
         )
+        # 阶段5 G3b:视频入场动画计划(池内无 verified 条目 → 空,不发射)
+        segments = _sorted_video_segments(find_video_track(draft))
+        group_first = _group_first_segment_indices(segments, draft, state)
+        anim_flags = list(ai_flags) if ai_flags is not None else [False] * len(segments)
+        animations_plan, anim_summary = _plan_video_animations(
+            segments, anim_flags, template_lib, job_id, group_first
+        )
         # 构建计划同步入 spec(双稿各自独立,SDK 编译数据源;失败 fail-closed)
-        _emit_fx_spec(Path(draft_file).parent, draft, transitions_plan, effects_plan, status_log)
+        _emit_fx_spec(
+            Path(draft_file).parent, draft, transitions_plan, effects_plan,
+            status_log, animations_plan,
+        )
         error_log.extend(warnings)
+        if anim_summary.get("video_animations_written"):
+            status_log.append(
+                f"node_09_inject_fx_{tag}_video_anims:{anim_summary['video_animations_written']}"
+            )
         if summary.get("not_applicable"):
             status_log.append(f"node_09_inject_fx_{tag}_not_applicable")
         if summary.get("all_cut_fallback"):

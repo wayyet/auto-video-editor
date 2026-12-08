@@ -564,5 +564,388 @@
     "透镜故障": "故障(glitch)类强刺激,仅保留既有成员 闪屏故障",
     "震动 II": "抖动/震动/频闪类强刺激,违背克制政策",
     "震动缩小": "抖动/震动/频闪类强刺激,违背克制政策"
-  }
+  },
+  "_video_animations_policy": "第13期阶段5 G3b 视频动画池:只收 SDK IntroType 免费(is_vip=false)且带 md5 的真实入场动画 (源=pyJianYingDraft 5.9.0.11632 枚举,共 38 条,ID 不猜)。verified 默认 false —— 只能由操作员在剪映 GUI 实证通过后(§9 C-4)手工改为 true,发射端仅选用 verified=true 的条目;池内全 false 时视频动画恒为空,不产出未验证资源。kind 固定 in(只做入场动画)。canary 实证脚本:scripts/canary_video_animation.py。",
+  "video_animations": [
+    {
+      "name": "Kira游动",
+      "kind": "in",
+      "effect_id": "34176967",
+      "resource_id": "7311984593387655731",
+      "md5": "05daa2cb2b53e1830a0e657ede749daf",
+      "duration_s": 2.267,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "上下抖动",
+      "kind": "in",
+      "effect_id": "431652",
+      "resource_id": "6739418390030455300",
+      "md5": "bff95de5e1e4803ea64a52632bcfb361",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "动感放大",
+      "kind": "in",
+      "effect_id": "431662",
+      "resource_id": "6740867832570974733",
+      "md5": "3d880239a1fa70fbaedcc7fd20794e22",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "动感缩小",
+      "kind": "in",
+      "effect_id": "431658",
+      "resource_id": "6740868384637850120",
+      "md5": "8357dd30914ef6ba1ba89dd12a83dc3e",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向上滑动",
+      "kind": "in",
+      "effect_id": "624739",
+      "resource_id": "6798333487523828238",
+      "md5": "91285fcdbc398dd776994fd67b3c93fb",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向上转入",
+      "kind": "in",
+      "effect_id": "645307",
+      "resource_id": "6808401616564130312",
+      "md5": "5bf5677a81740d903c673d6647979f92",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向上转入 II",
+      "kind": "in",
+      "effect_id": "701961",
+      "resource_id": "6818747060649464327",
+      "md5": "4f2fac081f3d5f7e28c9ba131a397e83",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向下滑动",
+      "kind": "in",
+      "effect_id": "624735",
+      "resource_id": "6798333705401143816",
+      "md5": "1b122a36e9704adc7ed708dc38b5cde3",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向下甩入",
+      "kind": "in",
+      "effect_id": "431638",
+      "resource_id": "6739338374441603598",
+      "md5": "afb5afec3c42fa627a007ff609c83792",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向右上甩入",
+      "kind": "in",
+      "effect_id": "431644",
+      "resource_id": "6740122731418751495",
+      "md5": "12ae5b6cc0b2bff43e958d5ca2d574fe",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向右下甩入",
+      "kind": "in",
+      "effect_id": "431640",
+      "resource_id": "6739395718223499787",
+      "md5": "f821a402edb042a9d68d825cb804ac6e",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向右滑动",
+      "kind": "in",
+      "effect_id": "624743",
+      "resource_id": "6798333076469453320",
+      "md5": "47da2c90ea02fe7fe43964d6f1a4763e",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向右甩入",
+      "kind": "in",
+      "effect_id": "431636",
+      "resource_id": "6739338727866241539",
+      "md5": "228f76b86355e74087a9a80647236b88",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向右转入",
+      "kind": "in",
+      "effect_id": "638825",
+      "resource_id": "6805019065761927694",
+      "md5": "6c3e6841393ea481e24f9609795ffdad",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向左上甩入",
+      "kind": "in",
+      "effect_id": "431648",
+      "resource_id": "6740122563692728844",
+      "md5": "aa97897803351debd46c9182132c64c5",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向左下甩入",
+      "kind": "in",
+      "effect_id": "431642",
+      "resource_id": "6739395445346275853",
+      "md5": "269d5e19ed83faa5f5c72a1401e4564b",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向左滑动",
+      "kind": "in",
+      "effect_id": "624747",
+      "resource_id": "6798332871267324423",
+      "md5": "5b60ce256ff3e027d8faac4cbf9b333a",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "向左转入",
+      "kind": "in",
+      "effect_id": "699157",
+      "resource_id": "6816560956647150093",
+      "md5": "154e410f1e8b2e36a30ff4d5201c8146",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "左右抖动",
+      "kind": "in",
+      "effect_id": "431654",
+      "resource_id": "6739418540421419524",
+      "md5": "7572d7461e38d73c578aa8e4dca7163a",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "抖动下降",
+      "kind": "in",
+      "effect_id": "1206320",
+      "resource_id": "6991764455931515422",
+      "md5": "4e6015e353a96bce299925a8c9fbc1d9",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "折叠开幕",
+      "kind": "in",
+      "effect_id": "14506065",
+      "resource_id": "7239273897491698232",
+      "md5": "1a5f55beade9f0bcfc16abb0cc048bb0",
+      "duration_s": 1.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "放大",
+      "kind": "in",
+      "effect_id": "624751",
+      "resource_id": "6798332733694153230",
+      "md5": "028a77e121c22a4dd130a46a0ed90714",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "斜切",
+      "kind": "in",
+      "effect_id": "10696371",
+      "resource_id": "7210657307938525751",
+      "md5": "a385761197d457f4599d231421045230",
+      "duration_s": 0.7,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "旋转",
+      "kind": "in",
+      "effect_id": "624731",
+      "resource_id": "6798334070653719054",
+      "md5": "1b4ac2773d9c05ffb34dca05cf91b030",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "旋转开幕",
+      "kind": "in",
+      "effect_id": "8295043",
+      "resource_id": "7186944542409495099",
+      "md5": "407822a27a67612c3caa3e4223aa32d3",
+      "duration_s": 1.0,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "渐显",
+      "kind": "in",
+      "effect_id": "624705",
+      "resource_id": "6798320778182922760",
+      "md5": "ee269b77e45a2466bd3e9cab0cff7137",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "漩涡旋转",
+      "kind": "in",
+      "effect_id": "703281",
+      "resource_id": "6782010677520241165",
+      "md5": "edc6024d7570bc32b857956c1535209f",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "缩小",
+      "kind": "in",
+      "effect_id": "624755",
+      "resource_id": "6798332584276267527",
+      "md5": "280a82a500b34c3d84b078b2475803ff",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "翻入",
+      "kind": "in",
+      "effect_id": "98430529",
+      "resource_id": "7452407076417966619",
+      "md5": "bd0a96cbfbb58eb67c5f4e86f537b858",
+      "duration_s": 1.17,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "跳转开幕",
+      "kind": "in",
+      "effect_id": "23185431",
+      "resource_id": "7279999334001676857",
+      "md5": "817876a62d2d05e4eef9ac4cfa9c70fe",
+      "duration_s": 0.733,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "轻微抖动",
+      "kind": "in",
+      "effect_id": "431664",
+      "resource_id": "6739418227031413256",
+      "md5": "7ec99bda70fa6922395d65235991f9e5",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "轻微抖动 II",
+      "kind": "in",
+      "effect_id": "431650",
+      "resource_id": "6739418677910704651",
+      "md5": "8e29ab0a86dac5719300064821e8b63d",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "轻微抖动 III",
+      "kind": "in",
+      "effect_id": "503136",
+      "resource_id": "6781683302672634382",
+      "md5": "e25fa4efce8d2c62016bc11a0e0d4904",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "轻微放大",
+      "kind": "in",
+      "effect_id": "629085",
+      "resource_id": "6800268825611735559",
+      "md5": "a8eddffa64b3bf8b6befe1e4e6e91df9",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "钟摆",
+      "kind": "in",
+      "effect_id": "636115",
+      "resource_id": "6803260897117606414",
+      "md5": "31439e9447cd9709309fd44a22c1ad1c",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "镜像翻转",
+      "kind": "in",
+      "effect_id": "646003",
+      "resource_id": "6797338697625768455",
+      "md5": "55ec076a5d62f7e80655e60c43f68f80",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "雨刷",
+      "kind": "in",
+      "effect_id": "634681",
+      "resource_id": "6802871256849846791",
+      "md5": "3d08753b4ef1c5b6cd560872c13f25ad",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    },
+    {
+      "name": "雨刷 II",
+      "kind": "in",
+      "effect_id": "640101",
+      "resource_id": "6805748897768542727",
+      "md5": "aef16d1fb0f1275265a780b309628d32",
+      "duration_s": 0.5,
+      "is_vip": false,
+      "verified": false
+    }
+  ]
 }
