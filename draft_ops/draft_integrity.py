@@ -1336,6 +1336,15 @@ def build_qa_categories(
         )
     # G2:编译期转场降级(个别边界 SDK 拒绝/越界)并入 counts+note,不改状态
     _merge_compile_counts("transitions", "transitions", "transitions", ("transition",))
+    # G1(D1=A):转场 counts 拆 native(原生)/ai(AI 片段满足的转场),不改状态
+    trans_spec = _load_compiled_spec(zh_draft_dir)
+    if trans_spec is not None:
+        tr_counts = categories["transitions"].setdefault("counts", {})
+        tr_counts["native"] = len(trans_spec.transitions or [])
+        tr_counts["ai"] = sum(
+            1 for c in (trans_spec.timeline.clips or [])
+            if getattr(c, "role", None) == "ai_transition"
+        )
 
     # G2:video_effects 小块(特效恒可选不进 gate)——把编译期特效降级并入 counts+note
     _merge_compile_counts("video_effects", "video_effects", "video_effects", ("video_effect",))

@@ -79,6 +79,7 @@ def _tail_chain_structured(
     label: str,
     *,
     skip_missing: frozenset[str] = frozenset(),
+    ai_transition_count: int = 0,
 ) -> list[dict[str, Any]]:
     """对一份草稿做尾链四项检查,返回结构化 issue(带 category)。
 
@@ -105,7 +106,9 @@ def _tail_chain_structured(
     transitions = _count(materials, "transitions")
     video_effects = _count(materials, "video_effects")
     stickers = _count(materials, "stickers")
-    if transitions == 0 and "transitions" not in skip_missing:
+    # G1(D1=A):AI 邻接边界不挂原生转场,但 AI 片段本身满足 required 转场;
+    # 原生 0 + AI>0 时报"缺失"会误判,故把 AI 转场计入判定(不造素材假条目)。
+    if transitions + int(ai_transition_count) == 0 and "transitions" not in skip_missing:
         _add("转场", f"{label}转场缺失(尾链 node_09 未对{label}生效?)", "transitions")
     if video_effects == 0 and "video_effects" not in skip_missing:
         _add("视频特效", f"{label}视频特效缺失(尾链 node_09 未对{label}生效?)", "video_effects")
@@ -230,6 +233,26 @@ def _tail_chain_structured(
     return structured
 
 
+def _ai_transition_count_from_spec(state: dict[str, Any]) -> int:
+    """G1:从中文主草稿 spec sidecar 数 ``role == "ai_transition"`` 的 clip。
+
+    读取失败/非编译稿按 0(与现状一致,不影响非 AI 任务)。
+    """
+    try:
+        from draft_ops.draft_integrity import _load_compiled_spec
+
+        zh_dir = str(Path(state["draft_path"]).parent) if state.get("draft_path") else None
+        spec = _load_compiled_spec(zh_dir)
+        if spec is None:
+            return 0
+        return sum(
+            1 for c in (spec.timeline.clips or [])
+            if getattr(c, "role", None) == "ai_transition"
+        )
+    except Exception:  # noqa: BLE001 — 观测/计数失败不阻断交付 QA
+        return 0
+
+
 def _load_draft_dict(path: Path) -> tuple[dict[str, Any] | None, str | None]:
     """读草稿 JSON;返回 ``(dict, None)`` 或 ``(None, 错误文本)``。"""
     try:
@@ -336,6 +359,7 @@ def join_before_delivery(state: WorkflowState) -> dict:
         if not required_features.get("stickers"):
             skip_missing.add("stickers")
         skip_missing = frozenset(skip_missing)
+        ai_count = _ai_transition_count_from_spec(state)
         if "zh" not in targets:
             _add("目录", f"中文主草稿缺失: {state.get('draft_path')}", category="draft_integrity")
         else:
@@ -345,7 +369,8 @@ def join_before_delivery(state: WorkflowState) -> dict:
             elif zh_dict is not None:
                 zh_checked = True
                 for it in _tail_chain_structured(
-                    zh_dict, "zh", "中文主草稿", skip_missing=skip_missing
+                    zh_dict, "zh", "中文主草稿", skip_missing=skip_missing,
+                    ai_transition_count=ai_count,
                 ):
                     structured.append(it)
                     issues.append(it["detail"])
@@ -359,7 +384,8 @@ def join_before_delivery(state: WorkflowState) -> dict:
                 _add("目录", f"英文分支草稿不可读: {en_err}", category="draft_integrity")
             elif en_dict is not None:
                 for it in _tail_chain_structured(
-                    en_dict, "en", "英文草稿", skip_missing=skip_missing
+                    en_dict, "en", "英文草稿", skip_missing=skip_missing,
+                    ai_transition_count=ai_count,
                 ):
                     structured.append(it)
                     issues.append(it["detail"])

@@ -466,6 +466,13 @@ STORYLINE_AI_TRANSITION_TIMEOUT_S: int = int(
     os.environ.get("STORYLINE_AI_TRANSITION_TIMEOUT_S", "600") or "600"
 )
 
+# G1(2026-12,D1=A):AI 邻接边界不挂原生转场、AI 片段不挂视频特效。
+#   AI 片段两端的原生转场会在本应无缝衔接处产生位移/缩放(设计 §6 G1);
+#   设为 0/false 恢复现状(AI 邻接照常挂原生转场)。
+FX_SKIP_AI_ADJACENT: bool = (
+    os.environ.get("FX_SKIP_AI_ADJACENT", "true").lower().strip() in ("1", "true", "yes")
+)
+
 # 4) 切镜检测器(2026-11-08 选项C 治本:TransNetV2 接入,提升切镜质量)。
 #    auto(默认)= torch 可导入且权重存在才走 TransNetV2,否则/推理失败自动
 #    回退帧差版(原因写入结果 detector_fallback,节点转 error_log,不静默);

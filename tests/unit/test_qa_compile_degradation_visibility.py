@@ -129,3 +129,32 @@ def test_video_effect_and_sticker_degradation_in_counts(tmp_path: Path) -> None:
     stickers = categories["stickers"]
     assert stickers["counts"]["compile_degraded"] == 1, stickers
     assert gate_failed is False  # 均非 required
+
+
+def test_transition_counts_split_native_and_ai(tmp_path: Path) -> None:
+    """G1:转场 counts 拆 native=0 / ai=1,required 转场仍 passed(AI 片段满足)。"""
+    from jianying_sdk.spec import TimelineClipSpec, TimelineSection
+
+    ai_clip = TimelineClipSpec(
+        clip_id="transition_0001", source_path="", source_duration_us=1_000_000,
+        target_start_us=0, target_duration_us=1_000_000, order=0,
+        role="ai_transition", ai_transition_pair={"from": "c1", "to": "c2"},
+    )
+    draft_dir = _compiled_draft_dir(tmp_path, last_result={"status": "compiled", "counts": {}},
+                                    spec_sections={"transitions": []})
+    from nodes._draft_build_spec import load_build_spec, write_build_spec
+
+    spec = load_build_spec(draft_dir)
+    spec.timeline = TimelineSection(clips=[ai_clip])
+    write_build_spec(draft_dir, spec)
+    zh_draft = {"materials": {}, "tracks": [
+        {"type": "video", "segments": [{}, {}]},
+    ]}
+    categories, _, gate_failed = build_qa_categories(
+        _state(draft_dir, required_transitions=True),
+        zh_draft=zh_draft, en_draft=None, deep_issues=[],
+    )
+    cat = categories["transitions"]
+    assert cat["counts"]["native"] == 0, cat
+    assert cat["counts"]["ai"] == 1, cat
+    assert gate_failed is False

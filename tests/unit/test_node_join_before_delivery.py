@@ -757,3 +757,30 @@ def test_join_report_sha256_present(tmp_path: Path) -> None:
     sha = out["join_qa_report"]["sha256"]
     assert "zh" in sha and "en" in sha
     assert len(sha["zh"]["draft_content.json"]) == 64
+
+
+# ---------------------------------------------------------------------------
+# G1(D1=A):AI 转场满足 required,原生 0 不误报转场缺失
+# ---------------------------------------------------------------------------
+def test_tail_chain_ai_transition_satisfies_required() -> None:
+    """原生转场 0 + ai_transition_count=1 → 不报"转场缺失"。"""
+    from nodes.node_join_before_delivery import _tail_chain_structured
+
+    draft = {"materials": {"transitions": [], "video_effects": [{"id": "v1"}]},
+             "tracks": [{"type": "video", "segments": []}]}
+    issues = _tail_chain_structured(
+        draft, "zh", "中文主草稿", ai_transition_count=1
+    )
+    assert not any(i["category"] == "transitions" for i in issues)
+
+
+def test_tail_chain_zero_transition_still_reports() -> None:
+    """无原生也无 AI 转场 → 仍报缺失(回归:AI 计数不掩盖真实缺失)。"""
+    from nodes.node_join_before_delivery import _tail_chain_structured
+
+    draft = {"materials": {"transitions": [], "video_effects": [{"id": "v1"}]},
+             "tracks": [{"type": "video", "segments": []}]}
+    issues = _tail_chain_structured(
+        draft, "zh", "中文主草稿", ai_transition_count=0
+    )
+    assert any(i["category"] == "transitions" and "缺失" in i["detail"] for i in issues)

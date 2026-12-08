@@ -34,7 +34,9 @@ from __future__ import annotations
 
 import hashlib
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Optional, Sequence
+
+import config as _config_module
 
 from draft_ops.draft_integrity import resolve_required_features
 from jy_common.job_identity import resolve_job_id
@@ -98,6 +100,43 @@ def _boundary_semantics_plan(state: WorkflowState) -> list[str | None]:
         sem = cur.get("transition_out") or nxt.get("transition_in")
         out.append(sem.strip() if isinstance(sem, str) and sem.strip() else None)
     return out
+
+
+def _ai_segment_flags(segments: list[dict], draft: dict, state: WorkflowState) -> list[bool]:
+    """与 ``segments``(已按时间排序)逐段对齐的 AI 片段标记(G1/D1=A)。
+
+    计划来源与 :func:`_boundary_semantics_plan` 同款(最终批准计划优先,
+    FINAL_INVALID 回落 storyline_plan);带 ``ai_transition_pair`` 的 clip
+    即 AI 片段。段的 clip_id 沿用 :func:`_emit_fx_spec` 内 ``_clip_id_of``
+    规则(material_name 优先、退回段 id)。计划缺失/不可用 → 全 False(与现状
+    一致,不报错)。
+    """
+    plan, plan_source, _notes = effective_canonical_plan(state)
+    if plan_source == PLAN_SOURCE_FINAL_INVALID:
+        plan = state.get("storyline_plan")
+    source: list[Any] | None = None
+    if isinstance(plan, dict) and plan.get("clips"):
+        source = plan["clips"]
+    if not source:
+        return [False] * len(segments)
+    ai_ids = {
+        str(c.get("clip_id"))
+        for c in source
+        if isinstance(c, dict) and c.get("ai_transition_pair")
+    }
+    if not ai_ids:
+        return [False] * len(segments)
+    videos_by_id = {
+        str(v.get("id")): v
+        for v in ((draft.get("materials") or {}).get("videos") or [])
+        if isinstance(v, dict)
+    }
+
+    def _clip_id_of(seg: dict) -> str:
+        mat = videos_by_id.get(str(seg.get("material_id") or ""))
+        return str((mat or {}).get("material_name") or "") or str(seg.get("id") or "")
+
+    return [_clip_id_of(seg) in ai_ids for seg in segments]
 
 
 def _stable_pool_seed(job_id: str, boundary_index: int, pool_key: str) -> int:
@@ -206,6 +245,7 @@ def _plan_fx_into(
     job_id: str,
     required_transitions: bool,
     opening_boost: bool = False,
+    ai_flags: Sequence[bool] | None = None,
 ) -> tuple[list[dict], list[dict], list[str], dict]:
     """计算一份草稿的转场 + 视频特效构建计划(**纯计算,不改草稿**)。
 
@@ -225,6 +265,14 @@ def _plan_fx_into(
     video_track = find_video_track(draft)
     segments = _sorted_video_segments(video_track)
     n_boundaries = max(len(segments) - 1, 0)
+    # G1(D1=A):ai_flags 逐段对齐;缺省/长度不符 → 全 False(与现状一致)
+    flags = list(ai_flags) if ai_flags is not None else []
+    if len(flags) != len(segments):
+        flags = [False] * len(segments)
+
+    def _boundary_ai(i: int) -> bool:
+        """边界 i(段 i↔i+1)是否 AI 邻接。"""
+        return bool(flags[i] or flags[i + 1]) if i + 1 < len(flags) else False
 
     summary: dict[str, Any] = {
         "video_segments": len(segments),
@@ -232,6 +280,8 @@ def _plan_fx_into(
         "transitions_written": 0,
         "transitions_cut": 0,
         "transitions_degraded": 0,
+        "transitions_skipped_ai": 0,
+        "opening_boost_skipped_ai": False,
         "all_cut_fallback": False,
         "video_effects_written": 0,
         "video_effects_failed": 0,
@@ -253,6 +303,11 @@ def _plan_fx_into(
     opening_boost_effective = bool(opening_boost) and n_boundaries > 0
     if opening_boost and n_boundaries == 0:
         summary["opening_boost_not_applicable"] = True
+    if opening_boost_effective and _boundary_ai(0):
+        # G1:开场边界紧邻 AI 片段 → 不开强制 whip(避免无缝处位移)
+        opening_boost_effective = False
+        summary["opening_boost_skipped_ai"] = True
+        warnings.append("开场加强边界 0 与 AI 片段邻接,跳过(G1)")
     if opening_boost_effective:
         if len(working_semantics) < n_boundaries:
             working_semantics.extend([None] * (n_boundaries - len(working_semantics)))
@@ -263,11 +318,21 @@ def _plan_fx_into(
         required_transitions
         and _all_boundaries_cut(working_semantics, template_lib.transition_semantic_map(), n_boundaries)
     ):
-        working_semantics = ["fade" if i == 0 else s for i, s in enumerate(working_semantics)]
-        summary["all_cut_fallback"] = True
+        # G1:保底只作用于第一个非 AI 邻接边界;全是 AI 邻接则不触发
+        fallback_i = next((i for i in range(n_boundaries) if not _boundary_ai(i)), None)
+        if fallback_i is not None:
+            working_semantics = [
+                "fade" if i == fallback_i else s for i, s in enumerate(working_semantics)
+            ]
+            summary["all_cut_fallback"] = True
+            summary["all_cut_fallback_boundary"] = fallback_i
 
     transitions_plan: list[dict] = []
     for i in range(n_boundaries):
+        if _boundary_ai(i):
+            # G1:AI 邻接边界(两侧含 AI 片段)不挂原生转场
+            summary["transitions_skipped_ai"] += 1
+            continue
         semantic = working_semantics[i] if i < len(working_semantics) else None
         status, meta, pool_key = _resolve_transition_meta(
             template_lib, semantic, i, job_id
@@ -331,7 +396,9 @@ def _plan_fx_into(
         summary["video_effects_empty_whitelist"] = True
 
     video_effects_plan: list[dict] = []
-    effect_positions = _effect_segment_positions(len(segments))
+    # G1:特效只挂非 AI 主镜头 —— 先在非 AI 段下标上套固定公式,再映射回原下标
+    main_idx = [k for k, f in enumerate(flags) if not f]
+    effect_positions = {main_idx[p] for p in _effect_segment_positions(len(main_idx)) if p < len(main_idx)}
     mount_seq = 0
     for k, seg in enumerate(segments):  # k 为 0-based 段索引
         if k not in effect_positions or not candidates:
@@ -467,8 +534,15 @@ def inject_fx(state: WorkflowState, config: Optional[RunnableConfig] = None) -> 
         status_log.append("node_09_inject_fx_opening_boost_requested")
     en_file = Path(state["draft_dir_en_branch"]) / "draft_content.json" if state.get("draft_dir_en_branch") else None
 
+    # G1(D1=A):FX_SKIP_AI_ADJACENT=false 时关闭跳过(恢复现状)
+    skip_ai_adjacent = bool(getattr(_config_module, "FX_SKIP_AI_ADJACENT", True))
+
     for tag, draft_file in targets:
         draft = load_draft(draft_file)
+        ai_flags = (
+            _ai_segment_flags(_sorted_video_segments(find_video_track(draft)), draft, state)
+            if skip_ai_adjacent else None
+        )
         transitions_plan, effects_plan, warnings, summary = _plan_fx_into(
             draft,
             template_lib,
@@ -476,6 +550,7 @@ def inject_fx(state: WorkflowState, config: Optional[RunnableConfig] = None) -> 
             job_id,
             required_transitions,
             opening_boost=opening_boost,
+            ai_flags=ai_flags,
         )
         # 构建计划同步入 spec(双稿各自独立,SDK 编译数据源;失败 fail-closed)
         _emit_fx_spec(Path(draft_file).parent, draft, transitions_plan, effects_plan, status_log)
@@ -484,6 +559,12 @@ def inject_fx(state: WorkflowState, config: Optional[RunnableConfig] = None) -> 
             status_log.append(f"node_09_inject_fx_{tag}_not_applicable")
         if summary.get("all_cut_fallback"):
             status_log.append(f"node_09_inject_fx_{tag}_all_cut_fallback")
+        if summary.get("transitions_skipped_ai"):
+            status_log.append(
+                f"node_09_fx_ai_skipped:{summary['transitions_skipped_ai']}"
+            )
+        if summary.get("opening_boost_skipped_ai"):
+            status_log.append(f"node_09_fx_opening_boost_skipped_ai")
         if summary.get("video_effects_empty_whitelist"):
             status_log.append(f"node_09_inject_fx_{tag}_vfx_whitelist_empty")
         # 第八期阶段3:开场加强结果标签(三态,§6.3 —— requested 已在上方记过)
