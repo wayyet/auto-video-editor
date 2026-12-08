@@ -1065,6 +1065,45 @@ def _text_animation_state_from_spec(
     return planned_anim, len(spec.subtitles or []), degraded
 
 
+def _compile_digest(draft_dir: str | None) -> dict[str, Any] | None:
+    """G2(2026-12):编译回执摘要 —— 让 QA 看见"计划 N 项、实际应用 M 项、降级 K 项"。
+
+    仅编译成功态返回 dict(复用 :func:`_load_compiled_spec` 的成功态判据);
+    无 spec / 编译未成功 → ``None``,QA 维持现状口径。字段:
+      - ``applied``:来自 ``last_result.counts`` 的 ``*_applied``;
+      - ``planned``:来自 spec 各效果段的条目数;
+      - ``degraded_by_kind``:``last_result.degradations`` 按 ``kind`` 计数。
+    本函数只读、不算 gate、不造 issue —— 可见性不阻断交付(§4.3)。
+    """
+    spec = _load_compiled_spec(draft_dir)
+    if spec is None:
+        return None
+    last = spec.compile.last_result or {}
+    counts = last.get("counts") or {}
+    degradations = last.get("degradations") or []
+    by_kind: dict[str, int] = {}
+    for entry in degradations:
+        if isinstance(entry, dict):
+            kind = str(entry.get("kind") or "unknown")
+            by_kind[kind] = by_kind.get(kind, 0) + 1
+    return {
+        "applied": {
+            "transitions": int(counts.get("transitions_applied") or 0),
+            "video_effects": int(counts.get("video_effects_applied") or 0),
+            "video_animations": int(counts.get("video_animations_applied") or 0),
+            "stickers": int(counts.get("stickers_applied") or 0),
+            "text_decorations": int(counts.get("text_decorations_applied") or 0),
+        },
+        "planned": {
+            "transitions": len(spec.transitions or []),
+            "video_effects": len(spec.video_effects or []),
+            "video_animations": len(spec.video_animations or []),
+            "stickers": len(spec.stickers or []),
+        },
+        "degraded_by_kind": by_kind,
+    }
+
+
 def _bgm_segment_count(draft: dict | None) -> int:
     """非配音音轨的段数(0 = 关卡② 未加 BGM / 镜像缺失)。"""
     if not draft:
@@ -1150,10 +1189,37 @@ def build_qa_categories(
     required = resolve_required_features(state)
     en_checked = bool(state.get("draft_dir_en_branch"))
 
+    # G2(2026-12):编译降级摘要(可见性,不 gate)。只读中文主草稿 spec;
+    # 英文分支为 fork 快照,计划与降级同型,不重复并表。
+    zh_draft_dir = str(Path(state["draft_path"]).parent) if state.get("draft_path") else None
+    compile_digest = _compile_digest(zh_draft_dir)
+
+    def _merge_compile_counts(
+        key: str, applied_field: str, planned_field: str, degr_kinds: tuple[str, ...]
+    ) -> None:
+        """把 digest 的 applied/planned/降级并入类别 counts,降级写 note。
+
+        用独立的 ``compile_degraded`` 键,不与 stickers 的 node_11 ``degraded``
+        口径冲突(S4)。只加字段,不改 status/gate_failed(§4.3)。
+        """
+        if compile_digest is None:
+            return
+        counts = categories[key].setdefault("counts", {})
+        counts["applied"] = compile_digest["applied"].get(applied_field, 0)
+        counts["planned"] = compile_digest["planned"].get(planned_field, 0)
+        counts["compile_degraded"] = sum(
+            compile_digest["degraded_by_kind"].get(k, 0) for k in degr_kinds
+        )
+        counts["source"] = "sdk_compile"
+        if counts["compile_degraded"]:
+            categories[key]["note"] = (
+                f"编译降级 {counts['compile_degraded']} 项"
+                "(详见 spec.compile.last_result.degradations)"
+            )
+
     # 2) subtitles_zh:有旁白产物却无我方中文字幕 = node_08 该写没写。
     #    2026-11-22 SDK 链转正:编译稿文本 material id 是 uuid,前缀计数恒 0;
     #    此时改读草稿目录 spec sidecar 的编译回执(_sdk_compiled_subtitle_count)。
-    zh_draft_dir = str(Path(state["draft_path"]).parent) if state.get("draft_path") else None
     zh_texts = _our_text_ids(zh_draft, "text-zh-")
     has_narration = bool(state.get("voiceover_summary")) or bool(state.get("subtitle_segments_zh"))
     if zh_texts:
@@ -1268,6 +1334,11 @@ def build_qa_categories(
         categories["transitions"]["note"] = (
             "单镜头无剪辑边界" if video_segments <= 1 else "未要求转场"
         )
+    # G2:编译期转场降级(个别边界 SDK 拒绝/越界)并入 counts+note,不改状态
+    _merge_compile_counts("transitions", "transitions", "transitions", ("transition",))
+
+    # G2:video_effects 小块(特效恒可选不进 gate)——把编译期特效降级并入 counts+note
+    _merge_compile_counts("video_effects", "video_effects", "video_effects", ("video_effect",))
 
     # 8) text_animation:2026-11-22 SDK 链转正后编译稿文本 material id 是 uuid、
     #    动画素材落 materials.animations(vendor script_material),legacy 的
@@ -1334,6 +1405,8 @@ def build_qa_categories(
         else:
             categories["stickers"]["status"] = CAT_NOT_APPLICABLE
             categories["stickers"]["note"] = "未要求贴纸"
+    # G2:编译期贴纸降级(占位/非法 resource_id)并入 counts+note,不改状态
+    _merge_compile_counts("stickers", "stickers", "stickers", ("sticker",))
 
     # 10) volume_fades:无 BGM 段时 n/a(fade 只由 node_13 写;配音轨豁免)
     if bgm_segments == 0 and _status_of("volume_fades") == CAT_PASSED:
