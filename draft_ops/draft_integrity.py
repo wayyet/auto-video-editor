@@ -1303,7 +1303,17 @@ def build_qa_categories(
     # 9) stickers:required 且占位降级 = degraded(fail-closed 未落草稿);
     #    required 且无任何贴纸 = failed;非 required 无贴纸 = n/a
     sticker_summary = state.get("sticker_summary") or {}
-    degraded = int(sticker_summary.get("degraded") or 0) if isinstance(sticker_summary, dict) else 0
+    # S4(2026-12):node_11 的摘要是按 zh/en 标签嵌套的字典,键为
+    # degraded_placeholder;旧实现直接读顶层 "degraded" 恒为 0,让"占位拦截"
+    # 走成 error 分支(丢失回填提示)。先按嵌套求和,再兼容旧扁平 degraded 键。
+    if isinstance(sticker_summary, dict):
+        nested_degraded = sum(
+            int(s.get("degraded_placeholder") or 0)
+            for s in sticker_summary.values() if isinstance(s, dict)
+        )
+        degraded = nested_degraded if nested_degraded else int(sticker_summary.get("degraded") or 0)
+    else:
+        degraded = 0
     sticker_count = sum(
         1 for m in ((zh_draft or {}).get("materials") or {}).get("stickers") or [] if isinstance(m, dict)
     ) + sum(

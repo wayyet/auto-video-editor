@@ -761,3 +761,40 @@ def test_mirror_same_id_dangling_material_still_errors() -> None:
     en["materials"]["audios"] = [m for m in en["materials"]["audios"] if m["id"] != "mat-1"]
     result = check_audio_mirror(zh, en)
     assert any("英文草稿缺 audio material mat-1" in i["detail"] for i in result["issues"])
+
+
+# ---------------------------------------------------------------------------
+# S4(2026-12):贴纸降级计数口径 —— node_11 按 zh/en 标签嵌套的摘要
+# ---------------------------------------------------------------------------
+def test_sticker_degraded_placeholder_nested_summary_makes_degraded() -> None:
+    """必需贴纸 + 按标签嵌套的 degraded_placeholder → degraded(warning,带回填提示),非 failed。"""
+    state = _cat_state(
+        required_features={"stickers": True},
+        sticker_summary={
+            "zh": {"texts_scanned": 6, "matched": 1, "written": 0, "degraded_placeholder": 3},
+            "en": {"texts_scanned": 6, "matched": 0, "written": 0, "degraded_placeholder": 2},
+        },
+    )
+    categories, new_issues, gate_failed = build_qa_categories(
+        state, zh_draft={"materials": {"stickers": []}, "tracks": []},
+        en_draft=None, deep_issues=[],
+    )
+    cat = categories["stickers"]
+    assert cat["counts"]["degraded"] == 5, cat
+    assert cat["status"] == CAT_DEGRADED, cat
+    assert any("回填" in i["detail"] and i["severity"] == "warning" for i in new_issues)
+    assert gate_failed is True
+
+
+def test_sticker_degraded_flat_key_still_compatible() -> None:
+    """旧扁平 degraded 键仍被识别(向后兼容 checkpoint)。"""
+    state = _cat_state(
+        required_features={"stickers": True},
+        sticker_summary={"degraded": 4},
+    )
+    categories, _, _ = build_qa_categories(
+        state, zh_draft={"materials": {"stickers": []}, "tracks": []},
+        en_draft=None, deep_issues=[],
+    )
+    assert categories["stickers"]["counts"]["degraded"] == 4
+    assert categories["stickers"]["status"] == CAT_DEGRADED
