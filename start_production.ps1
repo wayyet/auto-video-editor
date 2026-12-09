@@ -538,6 +538,24 @@ Path(sys.argv[1]).write_text(json.dumps(payload, ensure_ascii=False), encoding="
 }
 
 # ---------------------------------------------------------------
+# 第13期 G-10:生产 mediacrawler 登录闸门 fail-closed + 有效配置回显
+#   config.py 已在导入期拒绝 gate=false;这里再做一次启动期显式校验,双保险,
+#   并打印脱敏后的 engine/gate/platform_chain/headless 供重启后核对。
+# ---------------------------------------------------------------
+$wtEngine = if ($env:STORYLINE_WEB_TOPIC_ENGINE) { $env:STORYLINE_WEB_TOPIC_ENGINE } else { 'mediacrawler' }
+$mcGateRaw = if ($null -ne $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE) { $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE } else { 'true' }
+$mcGateOff = @('0', 'false', 'off', 'no') -contains $mcGateRaw.Trim().ToLowerInvariant()
+if ($wtEngine -eq 'mediacrawler' -and $mcGateOff) {
+    throw "STORYLINE_WEB_TOPIC_MC_LOGIN_GATE=$mcGateRaw 在 mediacrawler 引擎下不允许关闭(第13期 G-10;回退请显式切 STORYLINE_WEB_TOPIC_ENGINE=bing_html)"
+}
+if ($wtEngine -eq 'mediacrawler') {
+    $mcPrimary = if ($env:STORYLINE_WEB_TOPIC_MC_PLATFORM) { $env:STORYLINE_WEB_TOPIC_MC_PLATFORM } else { 'xhs' }
+    $mcFallback = if ($null -ne $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS) { $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS } else { 'dy,ks,bili' }
+    $mcHeadless = if ($env:STORYLINE_WEB_TOPIC_MC_HEADLESS) { $env:STORYLINE_WEB_TOPIC_MC_HEADLESS } else { '0' }
+    Write-PhaseOk ("网页话题登录闸门: engine={0}, gate=enabled(mandatory), platform_chain={1}→{2}, headless={3}" -f $wtEngine, $mcPrimary, $mcFallback, $mcHeadless)
+}
+
+# ---------------------------------------------------------------
 # 顶部 banner
 # ---------------------------------------------------------------
 Write-Phase ('=' * 60) 'Magenta'

@@ -243,21 +243,29 @@ STORYLINE_WEB_TOPIC_MC_HEADLESS: bool = (
     in ("1", "true", "yes")
 )
 
-# 1.2.1) MC 登录预检闸门(2026-11-21 第10期审查修订版 §5):每次实际调用 MC
-#   平台链检索前,对 platform_chain 逐平台验证登录;未登录就地弹二维码扫码复检,
-#   全部通过才进检索链;闸门失败 = 不跑链、不回退 Bing(LOGIN_GATE_FAILED)。
+# 1.2.1) MC 登录预检闸门(2026-11-21 第10期审查修订版 §5 / 2026-12-09 第13期):
+#   每次节点被执行(包括 cache hit)时对 platform_chain 逐平台验证登录;未登录
+#   弹二维码扫码复检;全部通过才允许读缓存或发起检索;闸门失败 = 不读缓存、不跑
+#   链、不回退 Bing(LOGIN_GATE_FAILED)。
 #   - 只检查运行时解析出的实际链(主平台+fallback);白名单/准入边界不变;
 #   - 三态结果(LOGGED_IN/NOT_LOGGED_IN/CHECK_ERROR),CHECK_ERROR 不弹码;
-#   - cache hit 不触 MC,不预检;
-#   - 三个值都是进程启动时读取的模块常量,修改后须重启工作流进程。
+#   - **生产 mediacrawler 强制开启(G-10)**:显式设 false/0/off/no 时导入期
+#     直接 fail-fast,不允许静默关闭登录闸门。测试需注入关闭行为时通过
+#     monkeypatch provider_options["login_gate_enabled"],不要改本开关。
+#   - 值都是进程启动时读取的模块常量,修改后须重启工作流进程。
 _raw_mc_login_gate = (
     os.environ.get("STORYLINE_WEB_TOPIC_MC_LOGIN_GATE", "true").strip().lower()
 )
-STORYLINE_WEB_TOPIC_MC_LOGIN_GATE: bool = _raw_mc_login_gate not in (
-    "0",
-    "false",
-    "off",
-    "no",
+_MC_LOGIN_GATE_DISABLE_VALUES = ("0", "false", "off", "no")
+if STORYLINE_WEB_TOPIC_ENGINE == "mediacrawler" and _raw_mc_login_gate in _MC_LOGIN_GATE_DISABLE_VALUES:
+    raise ValueError(
+        "STORYLINE_WEB_TOPIC_MC_LOGIN_GATE="
+        f"{_raw_mc_login_gate!r} 在 mediacrawler 引擎下不允许关闭"
+        "(第13期 G-10:登录闸门不可绕过;如需回退请显式切换 "
+        "STORYLINE_WEB_TOPIC_ENGINE=bing_html 并重启)"
+    )
+STORYLINE_WEB_TOPIC_MC_LOGIN_GATE: bool = (
+    _raw_mc_login_gate not in _MC_LOGIN_GATE_DISABLE_VALUES
 )
 
 # 单平台预检/扫码子进程超时(秒):MC 登录流程扫码等待约 600s,还要浏览器启动、

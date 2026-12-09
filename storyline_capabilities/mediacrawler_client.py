@@ -168,8 +168,37 @@ MC_LOGIN_STATES: tuple[str, ...] = (
     MC_LOGIN_STATE_NOT_LOGGED_IN,
     MC_LOGIN_STATE_CHECK_ERROR,
 )
+# 第13期 §4.5/§5.3:共享会话故障后,尚未执行的平台统一标 NOT_CHECKED。
+# 它不是"登录三态"之一(那是单平台探测结果),而是预检汇总层的跳过标记:
+# 明确告诉前端"没查,因为会话已失效",不得伪装成 CHECK_ERROR/NOT_LOGGED_IN。
+MC_LOGIN_STATE_NOT_CHECKED: str = "NOT_CHECKED"
 # stderr tail 落 diagnostics 的上限(与 _tail 默认一致,预检诊断不带绝对路径)。
 MC_LOGIN_DIAG_TAIL_CHARS: int = 2048
+
+# ---- 第13期 §4.5:会话级故障(failure_scope=session)的稳定机读码 ----
+# 与 MC_FAILURE_CATEGORY_* (粗粒度类别) 正交:failure_scope 说明"坏的是账号还是
+# 共享会话",failure_code 说明"具体哪一种坏法"。两者同时落在 diagnostics 上。
+MC_FAILURE_SCOPE_SESSION: str = "session"
+MC_FAILURE_SCOPE_PLATFORM: str = "platform"
+MC_FAILURE_SCOPE_CONFIGURATION: str = "configuration"
+MC_FAILURE_SCOPE_LOCK: str = "lock"
+MC_FAILURE_SCOPE_TIMEOUT: str = "timeout"
+MC_FAILURE_SCOPE_RUNTIME: str = "runtime"
+MC_FAILURE_SCOPES: tuple[str, ...] = (
+    MC_FAILURE_SCOPE_PLATFORM,
+    MC_FAILURE_SCOPE_SESSION,
+    MC_FAILURE_SCOPE_CONFIGURATION,
+    MC_FAILURE_SCOPE_LOCK,
+    MC_FAILURE_SCOPE_TIMEOUT,
+    MC_FAILURE_SCOPE_RUNTIME,
+)
+# 运行中共享会话失效的稳定码(原分析文档 console-83949eda62d3 的
+# TargetClosedError/CDP 断连/子进程退出都归这一族)。只有伴随
+# Browser/Context/CDP/session 确实不可用才可用这些码,单纯某页面独立关闭不算。
+MC_FAILURE_BROWSER_TARGET_CLOSED: str = "BROWSER_TARGET_CLOSED"
+MC_FAILURE_CDP_DISCONNECTED: str = "CDP_DISCONNECTED"
+MC_FAILURE_SESSION_PROCESS_EXITED: str = "SESSION_PROCESS_EXITED"
+MC_FAILURE_SESSION_HEALTH_FAILED: str = "SESSION_HEALTH_CHECK_FAILED"
 
 # ---- 安装预检失败分类(第13期 §4.5,2026-12-07) ----
 # 目的:把"配置/安装错误"从"真实未登录"里拆出来。闸门仍然 fail-closed(不跑检索链、
@@ -210,6 +239,30 @@ MC_FAILURE_VENV_DEPENDENCY_BROKEN: str = "VENV_DEPENDENCY_BROKEN"
 # 会话启动 vs 登录态严格分离:一个共享会话启动失败不得伪装成平台未登录。
 MC_FAILURE_SESSION_START_FAILED: str = "SESSION_START_FAILED"
 MC_FAILURE_SESSION_START_TIMEOUT: str = "SESSION_START_TIMEOUT"
+
+# 会话级故障码集合(第13期 §4.5):能力层据此识别 session scope,不再只维护一份
+# 不完整的启动错误码白名单。放在所有被引用常量之后定义,避免导入期 NameError。
+MC_SESSION_FAILURE_CODES: frozenset[str] = frozenset(
+    {
+        MC_FAILURE_SESSION_START_FAILED,
+        MC_FAILURE_SESSION_START_TIMEOUT,
+        MC_FAILURE_BROWSER_TARGET_CLOSED,
+        MC_FAILURE_CDP_DISCONNECTED,
+        MC_FAILURE_SESSION_PROCESS_EXITED,
+        MC_FAILURE_SESSION_HEALTH_FAILED,
+    }
+)
+# 运行期会话丢失(ready 之后):这类故障必须**立即中止**平台循环,剩余平台标
+# NOT_CHECKED。与之相对,SESSION_START_* 发生在会话起来之前,4 个平台都会拿到
+# 同一份启动错误 —— 属于启动期共享故障,兼容历史行为继续逐平台记录。
+MC_RUNTIME_SESSION_FAILURE_CODES: frozenset[str] = frozenset(
+    {
+        MC_FAILURE_BROWSER_TARGET_CLOSED,
+        MC_FAILURE_CDP_DISCONNECTED,
+        MC_FAILURE_SESSION_PROCESS_EXITED,
+        MC_FAILURE_SESSION_HEALTH_FAILED,
+    }
+)
 
 # 项目固定的 MediaCrawler 上游版本(第九期/第十期准入核查的完整 commit)。
 # 适配器按该版本的 check_login.py / web_topic_session.py 协议实现;工作副本 revision
@@ -1194,6 +1247,96 @@ class MCWebTopicSession:
             "closed": False,
         }
         self._closed = False
+        # ---- 第13期 §5.3:运行时会话健康状态 ----
+        # 与 _startup_error(启动失败)分离:这里记录 ready 之后运行中途的失效。
+        # 一旦 lost 置位,verify_login/search_notes 立刻拒绝发命令(fail-closed),
+        # 避免把一个共享会话故障重复呈现成多个平台掉线。
+        self._session_lost = False
+        self._session_lost_reason: dict[str, Any] = {}
+        self._cleanup_failed = False
+        self._ready_at: Optional[str] = None
+        self._close_at: Optional[str] = None
+
+    # ---- 第13期 §5.3:会话健康判定(结构化,不靠异常字符串) ----
+    @staticmethod
+    def _utc_now() -> str:
+        return _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+
+    def health(self) -> dict[str, Any]:
+        """当前会话健康快照(第13期 §5.3/§4.5)。
+
+        区分五件事:MC 子进程是否存活、IPC(stdin/stdout)是否正常、CDP 是否
+        仍连接、Browser/Context 是否仍可用、是否处于 closing/closed。
+        注意:``closed`` 只反映调用方是否已调用 close(),**不**代表故障瞬间
+        会话已经失效 —— 故障真相在 ``lost``/``lost_reason``。
+        """
+        proc = self._proc
+        proc_alive = bool(proc is not None and proc.poll() is None)
+        ipc_ok = bool(
+            proc is not None
+            and proc.stdin is not None
+            and proc.stdout is not None
+            and not self._session_lost
+        )
+        cdp_connected = bool(
+            not self._session_lost
+            and self._summary.get("cdp_port")
+            and self._summary.get("browser_ws_id")
+        )
+        browser_usable = bool(
+            not self._session_lost
+            and self._summary.get("launch_count")
+            and not self._closed
+        )
+        state = "active"
+        if self._session_lost:
+            state = "lost"
+        elif self._closed:
+            state = "closed"
+        elif self._startup_error is not None:
+            state = "failed"
+        return {
+            "state": state,
+            "session_id": self.session_id,
+            "process_alive": proc_alive,
+            "ipc_ok": ipc_ok,
+            "cdp_connected": cdp_connected,
+            "browser_context_usable": browser_usable,
+            "returncode": proc.poll() if proc is not None else None,
+            "lost": self._session_lost,
+            "closing": self._closed,
+            "closed": self._closed,
+            "ready_at": self._ready_at,
+            "close_at": self._close_at,
+            "failure_scope": MC_FAILURE_SCOPE_SESSION if self._session_lost else "",
+            "failure_code": str(self._session_lost_reason.get("failure_code") or ""),
+            "phase": str(self._session_lost_reason.get("phase") or ""),
+            "stderr_tail": self._stderr_tail(),
+        }
+
+    def _mark_session_lost(
+        self, *, failure_code: str, phase: str, message: str
+    ) -> None:
+        """标记当前上下文不可恢复:后续命令一律拒绝,直到 close。"""
+        if self._session_lost:
+            return
+        self._session_lost = True
+        self._session_lost_reason = {
+            "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+            "failure_scope": MC_FAILURE_SCOPE_SESSION,
+            "failure_code": str(failure_code),
+            "phase": str(phase),
+            "message": str(message)[:200],
+            "detected_at": self._utc_now(),
+        }
+
+    def _session_lost_diagnostics(self) -> dict[str, Any]:
+        out = dict(self._session_lost_reason)
+        out["stderr_tail"] = self._stderr_tail()
+        proc = self._proc
+        out["returncode"] = proc.poll() if proc is not None else None
+        out["browser_session"] = self.summary()
+        return out
 
     def __enter__(self) -> "MCWebTopicSession":
         return self
@@ -1245,16 +1388,27 @@ class MCWebTopicSession:
             return _tail(_redact("".join(self._stderr_chunks)), MC_LOGIN_DIAG_TAIL_CHARS)
 
     def _send(self, payload: dict[str, Any]) -> None:
+        if self._session_lost:
+            raise RuntimeError("MediaCrawler session is unavailable (session lost)")
         if self._proc is None or self._proc.stdin is None:
             raise RuntimeError("MediaCrawler session is not running")
-        self._proc.stdin.write(
-            json.dumps(
-                {"protocol_version": MC_WEB_TOPIC_PROTOCOL_VERSION, **payload},
-                ensure_ascii=False,
+        try:
+            self._proc.stdin.write(
+                json.dumps(
+                    {"protocol_version": MC_WEB_TOPIC_PROTOCOL_VERSION, **payload},
+                    ensure_ascii=False,
+                )
+                + "\n"
             )
-            + "\n"
-        )
-        self._proc.stdin.flush()
+            self._proc.stdin.flush()
+        except (OSError, ValueError) as exc:
+            # 管道断裂/EOF:共享会话已不可用,标记 lost 并保留结构化原因。
+            self._mark_session_lost(
+                failure_code=MC_FAILURE_BROWSER_TARGET_CLOSED,
+                phase="ipc_send",
+                message=f"stdin write failed: {exc}",
+            )
+            raise
         _touch_named_lock(self._session_lock)
 
     def _wait_message(
@@ -1273,9 +1427,19 @@ class MCWebTopicSession:
                 message = self._stdout_q.get(timeout=min(remaining, 1.0))
             except queue.Empty:
                 if self._proc is not None and self._proc.poll() is not None:
+                    self._mark_session_lost(
+                        failure_code=MC_FAILURE_SESSION_PROCESS_EXITED,
+                        phase="wait_message",
+                        message="MediaCrawler session process exited",
+                    )
                     return None, "MediaCrawler session process exited"
                 continue
             if message is None:
+                self._mark_session_lost(
+                    failure_code=MC_FAILURE_BROWSER_TARGET_CLOSED,
+                    phase="wait_message",
+                    message="MediaCrawler session stdout closed",
+                )
                 return None, "MediaCrawler session stdout closed"
             _touch_named_lock(self._session_lock)
             kind = str(message.get("type") or "")
@@ -1286,8 +1450,18 @@ class MCWebTopicSession:
                         self.notify(message)
                 continue
             if kind == "fatal":
+                self._mark_session_lost(
+                    failure_code=MC_FAILURE_SESSION_HEALTH_FAILED,
+                    phase="wait_message:fatal",
+                    message=str(message.get("message") or "session fatal error"),
+                )
                 return None, str(message.get("message") or "session fatal error")
             if kind == "session_closed":
+                self._mark_session_lost(
+                    failure_code=MC_FAILURE_BROWSER_TARGET_CLOSED,
+                    phase="wait_message:session_closed",
+                    message="MediaCrawler session closed",
+                )
                 return None, "MediaCrawler session closed"
             if kind == "protocol_error":
                 if request_id is None or message.get("request_id") == request_id:
@@ -1459,6 +1633,14 @@ class MCWebTopicSession:
             }
         )
         self._summary["startup_error"] = False
+        self._ready_at = self._utc_now()
+        # ready 收到后做一次 CDP/进程健康确认(第13期 §5.3):不健康直接标 lost。
+        if self._proc is not None and self._proc.poll() is not None:
+            self._mark_session_lost(
+                failure_code=MC_FAILURE_SESSION_PROCESS_EXITED,
+                phase="post_ready_health_check",
+                message="session process exited right after ready",
+            )
 
     def _next_request_id(self) -> int:
         self._request_seq += 1
@@ -1488,6 +1670,12 @@ class MCWebTopicSession:
             self._send(message)
         except (OSError, RuntimeError) as exc:
             self._startup_error = ("NETWORK_ERROR", str(exc))
+            if not self._session_lost:
+                self._mark_session_lost(
+                    failure_code=MC_FAILURE_BROWSER_TARGET_CLOSED,
+                    phase="command_send",
+                    message=str(exc),
+                )
             return None, str(exc)
         result, error = self._wait_message(
             "result",
@@ -1511,6 +1699,17 @@ class MCWebTopicSession:
         diagnostics = self._base_diagnostics(platform, timeout_seconds)
         diagnostics["interactive"] = bool(interactive)
         diagnostics["login_attempted"] = False
+        diagnostics["session_health"] = self.health()
+        if self._session_lost:
+            # 运行中途会话已失效(§4.5/§5.3):发命令毫无意义,直接返回 session 级
+            # CHECK_ERROR,能力层据此 break 平台循环,后续平台标 NOT_CHECKED。
+            diagnostics.update(self._session_lost_diagnostics())
+            return (
+                MC_LOGIN_STATE_CHECK_ERROR,
+                "NETWORK_ERROR",
+                self._session_lost_reason.get("message", "session unavailable"),
+                diagnostics,
+            )
         if self._startup_error is not None:
             # 会话启动失败:把结构化原因 + stderr/returncode/phase 一并透传,
             # 否则前端只能看到"登录预检未通过",又会引导用户去扫码(第13期 §4.5/§7.4.2)。
@@ -1532,18 +1731,25 @@ class MCWebTopicSession:
         diagnostics["events"] = [str(item.get("event") or "") for item in self._events]
         diagnostics["stderr_tail"] = self._stderr_tail()
         diagnostics["browser_session"] = self.summary()
+        diagnostics["session_health"] = self.health()
         if error is not None or result is None:
-            diagnostics.update(
-                {
-                    "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
-                    "failure_code": MC_FAILURE_LOGIN_CHECK_FAILED,
-                }
-            )
+            if self._session_lost:
+                # 共享会话失效:结构化 session scope,不冒充该平台"账号掉线"。
+                diagnostics.update(self._session_lost_diagnostics())
+            else:
+                diagnostics.update(
+                    {
+                        "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+                        "failure_scope": MC_FAILURE_SCOPE_RUNTIME,
+                        "failure_code": MC_FAILURE_LOGIN_CHECK_FAILED,
+                    }
+                )
             return MC_LOGIN_STATE_CHECK_ERROR, "NETWORK_ERROR", error or "missing result", diagnostics
         if str(result.get("platform") or "") != str(platform):
             diagnostics.update(
                 {
                     "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+                    "failure_scope": MC_FAILURE_SCOPE_RUNTIME,
                     "failure_code": MC_FAILURE_PROTOCOL_INVALID,
                 }
             )
@@ -1553,6 +1759,7 @@ class MCWebTopicSession:
             diagnostics.update(
                 {
                     "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+                    "failure_scope": MC_FAILURE_SCOPE_RUNTIME,
                     "failure_code": MC_FAILURE_PROTOCOL_INVALID,
                 }
             )
@@ -1567,6 +1774,7 @@ class MCWebTopicSession:
             diagnostics.update(
                 {
                     "failure_category": MC_FAILURE_CATEGORY_AUTHENTICATION,
+                    "failure_scope": MC_FAILURE_SCOPE_PLATFORM,
                     "failure_code": MC_FAILURE_AUTH_REQUIRED,
                 }
             )
@@ -1574,6 +1782,7 @@ class MCWebTopicSession:
         diagnostics.update(
             {
                 "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+                "failure_scope": MC_FAILURE_SCOPE_RUNTIME,
                 "failure_code": MC_FAILURE_LOGIN_CHECK_FAILED,
             }
         )
@@ -1595,8 +1804,17 @@ class MCWebTopicSession:
                 "output_file": None,
                 "swept_runs": 0,
                 "raw_dir_deleted": False,
+                "session_health": self.health(),
             }
         )
+        if self._session_lost:
+            diagnostics.update(self._session_lost_diagnostics())
+            return (
+                [],
+                "NETWORK_ERROR",
+                self._session_lost_reason.get("message", "session unavailable"),
+                diagnostics,
+            )
         if self._startup_error is not None:
             diagnostics.update(self._startup_failure)
             diagnostics.update(self._collect_startup_diagnostics())
@@ -1622,9 +1840,12 @@ class MCWebTopicSession:
         diagnostics["events"] = [str(item.get("event") or "") for item in self._events]
         diagnostics["stderr_tail"] = self._stderr_tail()
         diagnostics["browser_session"] = self.summary()
+        diagnostics["session_health"] = self.health()
         if self._proc is not None:
             diagnostics["returncode"] = self._proc.poll()
         if error is not None or result is None:
+            if self._session_lost:
+                diagnostics.update(self._session_lost_diagnostics())
             proc = subprocess.CompletedProcess(
                 getattr(self._proc, "args", []),
                 self._proc.poll() if self._proc is not None else None,
@@ -1638,8 +1859,15 @@ class MCWebTopicSession:
             error_code = str(result.get("error_code") or "NETWORK_ERROR")
             if error_code not in ("NETWORK_ERROR", "AUTH_REQUIRED", "PARSE_ERROR", "NO_RESULTS"):
                 if error_code == "SESSION_LOST":
-                    self._startup_error = ("NETWORK_ERROR", "browser session disconnected")
+                    # 检索期间会话死亡:标记 context lost,后续平台不再复用。
+                    self._mark_session_lost(
+                        failure_code=MC_FAILURE_SESSION_PROCESS_EXITED,
+                        phase="search:SESSION_LOST",
+                        message=str(result.get("message") or "browser session disconnected"),
+                    )
                 error_code = "NETWORK_ERROR"
+            if self._session_lost:
+                diagnostics.update(self._session_lost_diagnostics())
             proc = subprocess.CompletedProcess(
                 getattr(self._proc, "args", []),
                 0,
@@ -1666,15 +1894,40 @@ class MCWebTopicSession:
         return records, None, "", diagnostics
 
     def summary(self) -> dict[str, Any]:
+        # 第13期 §5.3:closed 只表示"已调用 close()",绝不代替故障瞬间的状态。
+        # 故障真相单列 lost/lost_reason,前端据此区分"账号掉线"与"会话中断"。
         out: dict[str, Any] = {
             **self._summary,
             "closed": self._closed,
             "startup_error": self._startup_error is not None,
+            "cleanup_failed": self._cleanup_failed,
             "mc_revision": detect_revision(self.project_root),
+        }
+        health = self.health()
+        out["health"] = {
+            key: health[key]
+            for key in (
+                "state",
+                "process_alive",
+                "ipc_ok",
+                "cdp_connected",
+                "browser_context_usable",
+                "lost",
+                "ready_at",
+                "close_at",
+            )
         }
         if self._startup_error is not None and self._startup_failure:
             # 第13期 §4.5:失败原因随 browser_session 进产物,前端可按类别提示。
             out.update(self._startup_failure)
+        if self._session_lost:
+            out.update(
+                {
+                    "failure_category": MC_FAILURE_CATEGORY_RUNTIME,
+                    "failure_scope": MC_FAILURE_SCOPE_SESSION,
+                    **self._session_lost_reason,
+                }
+            )
         return out
 
     def close(self) -> None:
@@ -1694,8 +1947,12 @@ class MCWebTopicSession:
                 self._proc.wait(timeout=5)
             except subprocess.TimeoutExpired:
                 _kill_process_tree(self._proc.pid)
-                with contextlib.suppress(subprocess.TimeoutExpired):
+                try:
                     self._proc.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    # 进程树终止失败:如实记录,不宣布清理成功(第13期 §5.3/§6.3)。
+                    self._cleanup_failed = True
+                    self._summary["cleanup_failed"] = True
             for pipe in (self._proc.stdout, self._proc.stderr):
                 with contextlib.suppress(Exception):
                     pipe.close()
@@ -1718,7 +1975,11 @@ class MCWebTopicSession:
                             timeout_seconds=20,
                         )
         self._summary["closed"] = True
+        self._close_at = self._utc_now()
+        self._summary["close_at"] = self._close_at
         self._summary["cleanup_ms"] = int((time.monotonic() - started) * 1000)
+        if self._cleanup_failed:
+            self._summary["cleanup_failed"] = True
         _release_named_lock(self._session_lock, self._token)
         release_cdp_lock(self._cdp_lock)
         self._session_lock = None

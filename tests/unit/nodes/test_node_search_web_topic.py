@@ -12,6 +12,8 @@ import json
 from pathlib import Path
 from typing import Any, Callable
 
+import pytest
+
 import nodes.storyline.node_search_web_topic as node_mod
 from nodes.storyline.node_search_web_topic import storyline_search_web_topic_node
 from storyline_capabilities.search_web_topic import (
@@ -23,6 +25,17 @@ from storyline_capabilities.search_web_topic import (
 # 固定这三项(不依赖 config 模块默认值,防环境变量泄漏影响断言)。
 _TEST_ENGINE = "google_html"
 _TEST_PROXY = "socks5h://127.0.0.1:1088"
+
+
+@pytest.fixture(autouse=True)
+def _default_non_mc_engine(monkeypatch) -> None:
+    """默认固定非 MC 引擎:避免历史用例意外走节点 MC 登录预检(真浏览器)。
+
+    第13期 MC 用例通过 _patch_mc_engine_config 显式覆盖为 mediacrawler。
+    """
+    monkeypatch.setattr(
+        node_mod.config, "STORYLINE_WEB_TOPIC_ENGINE", _TEST_ENGINE
+    )
 
 
 def _patch_engine_config(
@@ -661,6 +674,59 @@ _MC_PROJECT_ROOT = "C:/fake/MediaCrawler"
 _MC_REVISION = "09ed1ec62d8"
 
 
+class _FakeSession:
+    """假的 MC run context session:close 只记状态,不开浏览器。"""
+
+    def __init__(self) -> None:
+        self.closed = False
+        self.session_id = "fake-session"
+
+    def close(self) -> None:
+        self.closed = True
+
+    def summary(self) -> dict:
+        return {"mode": "single", "session_id": self.session_id, "closed": self.closed}
+
+
+def _fake_preflight_context(
+    *, platform_chain: tuple = ("xhs",), verdict: str = "pass"
+) -> dict:
+    """构造本轮 fake 预检上下文(第13期节点入口预检 seam)。"""
+    session = _FakeSession()
+    preflight = {
+        "enabled": True,
+        "run_id": "fake-run-id",
+        "checked_at": "2026-12-09T00:00:00+00:00",
+        "session_id": session.session_id,
+        "platform_chain": list(platform_chain),
+        "verdict": verdict,
+        "results": [
+            {"platform": p, "state": "LOGGED_IN", "failure_scope": ""}
+            for p in platform_chain
+        ],
+        "failed_platforms": [] if verdict == "pass" else list(platform_chain),
+        "failure_categories": [],
+        "failure_scope": "",
+        "session_start": None,
+        "elapsed_ms": 1,
+    }
+
+    def verify_login(**kwargs):
+        return ("LOGGED_IN", None, "", {"login_attempted": False, "elapsed_ms": 1})
+
+    def search_notes(**kwargs):
+        return [], "NO_RESULTS", "", {}
+
+    return {
+        "session": session,
+        "preflight": preflight,
+        "verdict": verdict,
+        "verify_login": verify_login,
+        "search_notes": search_notes,
+        "platform_chain": platform_chain,
+    }
+
+
 def _patch_mc_engine_config(
     monkeypatch,
     *,
@@ -690,6 +756,13 @@ def _patch_mc_engine_config(
         node_mod.config, "STORYLINE_WEB_TOPIC_MC_CHAIN_TIMEOUT", chain_timeout
     )
     monkeypatch.setattr(node_mod, "detect_revision", lambda root: revision)
+    # 第13期:节点入口预检默认 fake 为 pass,不触碰真实浏览器;
+    # 专门预检用例会用 monkeypatch 覆盖本 seam。
+    monkeypatch.setattr(
+        node_mod,
+        "_open_mc_preflight",
+        lambda opts, chain, notify: _fake_preflight_context(platform_chain=chain),
+    )
 
 
 def test_node_mc_assembles_provider_options_and_effective_hash(

@@ -30,6 +30,7 @@ import json
 import re
 import time
 import urllib.parse
+import uuid
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Optional
@@ -357,17 +358,306 @@ def _login_gate_failure_hint(categories: list[str]) -> str:
 
 
 def _is_shared_session_failure(diag: dict[str, Any]) -> bool:
-    """共享会话级故障(第13期 §7.4.4):一个 session 错误被逐平台重复呈现。
+    """共享会话级故障(第13期 §5.2/§7.4.4):一个 session 错误被逐平台重复呈现。
 
     这类错误的平台登录检查根本没执行,不是账号认证失败。闸门据此把会话故障
     与平台登录态分开表达,避免前端引导用户反复扫码。
+
+    2026-12-09 修复:优先用结构化字段(failure_scope/failure_code)判断,
+    不再维护一份不完整的错误码白名单 —— 运行中途的 TargetClosedError/CDP
+    断连/子进程退出此前会落为一般 LOGIN_CHECK_FAILED,无法被识别为 session 级。
     """
+    scope = str(diag.get("failure_scope") or "")
     category = str(diag.get("failure_category") or "")
     code = str(diag.get("failure_code") or "")
-    return category == _mc_client.MC_FAILURE_CATEGORY_CONFIGURATION or code in {
+    health = diag.get("session_health")
+    if scope == _mc_client.MC_FAILURE_SCOPE_SESSION:
+        return True
+    if isinstance(health, dict) and health.get("lost"):
+        return True
+    if category == _mc_client.MC_FAILURE_CATEGORY_CONFIGURATION:
+        return True
+    if code in _mc_client.MC_SESSION_FAILURE_CODES:
+        return True
+    # 兼容旧适配器:只认有限的启动错误码(legacy 路径无结构化字段)。
+    return code in {
         _mc_client.MC_FAILURE_SESSION_START_FAILED,
         _mc_client.MC_FAILURE_SESSION_START_TIMEOUT,
         _mc_client.MC_FAILURE_LAUNCH_FAILED,
+    }
+
+
+def _is_runtime_session_lost(diag: dict[str, Any]) -> bool:
+    """运行期共享会话是否真的失效(第13期 §4.5/§6.3)。
+
+    与启动期共享故障(_is_shared_session_failure 覆盖)不同:运行期失效必须
+    **立即停止**后续平台探测,并把剩余平台标 NOT_CHECKED。只认结构化字段
+    (failure_code 属运行期会话码 / failure_scope=session / session_health.lost),
+    不靠异常字符串猜测,避免"页面单独关闭"被误判成整个浏览器死亡。
+    """
+    code = str(diag.get("failure_code") or "")
+    if code in _mc_client.MC_RUNTIME_SESSION_FAILURE_CODES:
+        return True
+    if str(diag.get("failure_scope") or "") == _mc_client.MC_FAILURE_SCOPE_SESSION:
+        return True
+    health = diag.get("session_health")
+    if isinstance(health, dict) and health.get("lost"):
+        return True
+    return False
+
+
+def run_login_preflight(
+    *,
+    platform_chain: tuple[str, ...],
+    verify_login: Any,
+    opts: dict[str, Any],
+    notify: Any = None,
+    session: Any = None,
+) -> tuple[dict[str, Any], str]:
+    """对有效平台链执行本轮全量登录预检(第13期核心)。
+
+    返回 ``(preflight, verdict)``。 ``login_preflight`` 为可直接写进产物的
+    结构,包含本轮 run_id/checked_at/session_id/逐平台结果/最终 verdict。
+    fail-closed:任一平台非 LOGGED_IN → verdict=failed;运行期会话失效 →
+    立即 break,剩余平台标 NOT_CHECKED,不再发命令。
+    """
+    project_root = str(opts.get("project_root") or "")
+    cdp_port = int(opts.get("cdp_port") or 9222)
+    lock_dir = opts.get("lock_dir")
+    login_gate_timeout = int(opts.get("login_gate_timeout_seconds") or 750)
+    login_gate_total = int(opts.get("login_gate_total_timeout_seconds") or 0)
+
+    checked_at = _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds")
+    session_id = ""
+    if session is not None:
+        session_id = str(getattr(session, "session_id", "") or "")
+    if not session_id:
+        session_id = uuid.uuid4().hex[:12]
+    preflight: dict[str, Any] = {
+        "enabled": True,
+        "run_id": uuid.uuid4().hex,
+        "checked_at": checked_at,
+        "session_id": session_id,
+        "platform_chain": list(platform_chain),
+        "results": [],
+        "failed_platforms": [],
+        "failure_categories": [],
+        "failure_scope": "",
+        "session": None,
+        "session_start": None,
+        "verdict": "pass",
+        "elapsed_ms": 0,
+    }
+
+    gate_started = time.monotonic()
+    gate_deadline = (
+        gate_started + login_gate_total if login_gate_total > 0 else None
+    )
+    gate_results: list[dict[str, Any]] = preflight["results"]
+    gate_failed_platforms: list[str] = preflight["failed_platforms"]
+    session_start_failure: Optional[dict[str, Any]] = None
+    runtime_session_lost = False
+
+    # 先给链上所有平台占位,便于会话失效时把未检查平台直接标 NOT_CHECKED。
+    pending = list(platform_chain)
+    for gate_platform in pending:
+        if runtime_session_lost:
+            gate_results.append(
+                {
+                    "platform": str(gate_platform),
+                    "state": _mc_client.MC_LOGIN_STATE_NOT_CHECKED,
+                    "login_attempted": False,
+                    "elapsed_ms": 0,
+                    "message": "not_checked_due_to_session_failure",
+                    "failure_scope": _mc_client.MC_FAILURE_SCOPE_SESSION,
+                    "reason": "session_unavailable",
+                }
+            )
+            continue
+        per_platform_timeout = login_gate_timeout
+        if gate_deadline is not None:
+            remaining_budget = gate_deadline - time.monotonic()
+            if remaining_budget <= 30:
+                gate_results.append(
+                    {
+                        "platform": str(gate_platform),
+                        "state": _mc_client.MC_LOGIN_STATE_CHECK_ERROR,
+                        "login_attempted": False,
+                        "elapsed_ms": 0,
+                        "message": "gate_total_budget_exhausted",
+                        "failure_category": _mc_client.MC_FAILURE_CATEGORY_TIMEOUT,
+                        "failure_scope": _mc_client.MC_FAILURE_SCOPE_TIMEOUT,
+                        "failure_code": "GATE_BUDGET_EXHAUSTED",
+                    }
+                )
+                gate_failed_platforms.append(str(gate_platform))
+                # 预算耗尽:链上后续平台同样没机会检查
+                for rest in pending[pending.index(gate_platform) + 1 :]:
+                    gate_results.append(
+                        {
+                            "platform": str(rest),
+                            "state": _mc_client.MC_LOGIN_STATE_NOT_CHECKED,
+                            "login_attempted": False,
+                            "elapsed_ms": 0,
+                            "message": "not_checked_due_to_budget_exhausted",
+                            "failure_scope": _mc_client.MC_FAILURE_SCOPE_TIMEOUT,
+                            "reason": "budget_exhausted",
+                        }
+                    )
+                break
+            per_platform_timeout = min(per_platform_timeout, int(remaining_budget))
+
+        gate_state, _gate_err, gate_message, gate_diag = verify_login(
+            platform=str(gate_platform),
+            project_root=project_root,
+            timeout_seconds=per_platform_timeout,
+            cdp_port=cdp_port,
+            lock_dir=lock_dir,
+            interactive=True,
+            on_event=(lambda ev: notify(ev)) if callable(notify) else None,
+        )
+        shared = _is_shared_session_failure(gate_diag)
+        runtime_lost = _is_runtime_session_lost(gate_diag)
+        if shared and session_start_failure is None:
+            browser = gate_diag.get("browser_session") or {}
+            session_start_failure = {
+                "state": "failed",
+                "failure_category": str(gate_diag.get("failure_category") or ""),
+                "failure_scope": str(
+                    gate_diag.get("failure_scope")
+                    or (_mc_client.MC_FAILURE_SCOPE_SESSION if shared else "")
+                ),
+                "failure_code": str(gate_diag.get("failure_code") or ""),
+                "phase": str(gate_diag.get("phase") or ""),
+                "returncode": gate_diag.get("returncode"),
+                "stderr_tail": str(gate_diag.get("stderr_tail") or "")[:2000],
+                "browser_launch_attempted": bool(browser.get("launch_count")),
+                "launch_count": int(browser.get("launch_count") or 0),
+            }
+        gate_results.append(
+            {
+                "platform": str(gate_platform),
+                "state": gate_state,
+                "login_attempted": bool(gate_diag.get("login_attempted")),
+                "elapsed_ms": int(gate_diag.get("elapsed_ms") or 0),
+                "message": str(gate_message or "")[:200],
+                "failure_category": str(gate_diag.get("failure_category") or ""),
+                "failure_scope": str(
+                    gate_diag.get("failure_scope")
+                    or (
+                        _mc_client.MC_FAILURE_SCOPE_SESSION
+                        if runtime_lost
+                        else (
+                            _mc_client.MC_FAILURE_SCOPE_PLATFORM
+                            if gate_state
+                            == _mc_client.MC_LOGIN_STATE_NOT_LOGGED_IN
+                            else ""
+                        )
+                    )
+                ),
+                "failure_code": str(gate_diag.get("failure_code") or ""),
+                "phase": str(gate_diag.get("phase") or "") if shared else "",
+                "shared_session_failure": shared,
+                "session_health": gate_diag.get("session_health"),
+            }
+        )
+        if gate_state != _mc_client.MC_LOGIN_STATE_LOGGED_IN:
+            gate_failed_platforms.append(str(gate_platform))
+        if runtime_lost:
+            # 运行期会话失效:立即停止,不再向 session 发后续平台命令(G-07)。
+            runtime_session_lost = True
+            for rest in pending[pending.index(gate_platform) + 1 :]:
+                gate_results.append(
+                    {
+                        "platform": str(rest),
+                        "state": _mc_client.MC_LOGIN_STATE_NOT_CHECKED,
+                        "login_attempted": False,
+                        "elapsed_ms": 0,
+                        "message": "not_checked_due_to_session_failure",
+                        "failure_scope": _mc_client.MC_FAILURE_SCOPE_SESSION,
+                        "failure_code": str(gate_diag.get("failure_code") or ""),
+                        "reason": "session_unavailable",
+                    }
+                )
+            break
+
+    gate_categories = [
+        str(item.get("failure_category") or "")
+        for item in gate_results
+        if str(item.get("failure_category") or "")
+    ]
+    preflight["failure_categories"] = sorted(set(gate_categories))
+    preflight["session_start"] = session_start_failure
+    preflight["elapsed_ms"] = int((time.monotonic() - gate_started) * 1000)
+    preflight["verdict"] = "pass" if not gate_failed_platforms else "failed"
+    if session is not None and hasattr(session, "summary"):
+        preflight["session"] = session.summary()
+    if session_start_failure is not None or runtime_session_lost:
+        preflight["failure_scope"] = _mc_client.MC_FAILURE_SCOPE_SESSION
+    elif gate_failed_platforms:
+        preflight["failure_scope"] = _mc_client.MC_FAILURE_SCOPE_PLATFORM
+    return preflight, preflight["verdict"]
+
+
+def open_mc_run_context(
+    *,
+    platform_chain: tuple[str, ...],
+    opts: dict[str, Any],
+    notify: Any = None,
+) -> dict[str, Any]:
+    """节点层调用:打开一个 MC 运行上下文并完成全链登录预检(第13期 §4.2/§4.3)。
+
+    返回 ``{"session": MCWebTopicSession, "preflight": dict, "verdict": str,
+    "verify_login": callable, "search_notes": callable, "close": callable}``。
+
+    - 一次节点执行只创建一个 session,锁覆盖预检→缓存决策→检索;
+    - 若闸门失败,调用方应直接返回 LOGIN_GATE_FAILED,并在 finally 调 close();
+    - 若 cache hit,不搜索但仍完成本轮预检,finally 调 close();
+    - 若 cache miss,把本对象作为 ``provider_options["mc_run_context"]`` 传给
+      ``search_web_topic``,能力层复用同一 session,不重复开浏览器/预检。
+    """
+    login_gate_total = int(opts.get("login_gate_total_timeout_seconds") or 0)
+    session = _mc_client.open_web_topic_session(
+        platform_chain=platform_chain,
+        project_root=str(opts.get("project_root") or ""),
+        save_root=str(opts.get("save_root") or ""),
+        cdp_port=int(opts.get("cdp_port") or 9222),
+        headless=bool(opts.get("headless") or False),
+        lock_dir=opts.get("lock_dir"),
+        notify=notify if callable(notify) else None,
+        lock_stale_seconds=max(7200, login_gate_total + 600),
+    )
+
+    def verify_login(**kwargs: Any) -> tuple[Any, Any, str, dict[str, Any]]:
+        return session.verify_login(
+            platform=kwargs["platform"],
+            timeout_seconds=kwargs["timeout_seconds"],
+            interactive=kwargs.get("interactive", True),
+            on_event=kwargs.get("on_event"),
+        )
+
+    def search_notes(**kwargs: Any) -> tuple[Any, Any, str, dict[str, Any]]:
+        return session.search_notes(
+            query=kwargs["query"],
+            max_results=kwargs["max_results"],
+            platform=kwargs["platform"],
+            timeout_seconds=kwargs["timeout_seconds"],
+        )
+
+    preflight, verdict = run_login_preflight(
+        platform_chain=platform_chain,
+        verify_login=verify_login,
+        opts=opts,
+        notify=notify,
+        session=session,
+    )
+    return {
+        "session": session,
+        "preflight": preflight,
+        "verdict": verdict,
+        "verify_login": verify_login,
+        "search_notes": search_notes,
+        "platform_chain": platform_chain,
     }
 
 
@@ -1542,7 +1832,19 @@ def search_web_topic(
         login_preflight: Optional[dict[str, Any]] = None
         browser_session_summary: Optional[dict[str, Any]] = None
         mc_session: Optional[_mc_client.MCWebTopicSession] = None
-        if str(opts.get("browser_session_mode") or "") == "single":
+        # 第13期 §4.2/§5.2.3:节点入口已完成本轮全链预检并持有 session 时,
+        # 复用同一个 run context —— 不重复开浏览器,也不重复预检。
+        injected_ctx: Optional[dict[str, Any]] = opts.get("mc_run_context")
+        owns_session = True
+        if injected_ctx and isinstance(injected_ctx, dict):
+            mc_session = injected_ctx.get("session")
+            injected_preflight = injected_ctx.get("preflight")
+            if isinstance(injected_preflight, dict):
+                login_preflight = injected_preflight
+            owns_session = False
+            verify_login = injected_ctx["verify_login"]
+            search_notes = injected_ctx["search_notes"]
+        elif str(opts.get("browser_session_mode") or "") == "single":
             mc_session = _mc_client.open_web_topic_session(
                 platform_chain=platform_chain,
                 project_root=str(opts.get("project_root")),
@@ -1578,119 +1880,30 @@ def search_web_topic(
             search_notes = _mc_client.search_notes
 
         try:
-            # ---- 登录预检闸门(2026-11-21 第10期审查修订版 §3/§4.3) ----
+            # ---- 登录预检闸门(2026-11-21 第10期审查修订版 §3/§4.3;
+            #      2026-12-09 第13期抽取为 run_login_preflight,统一节点/能力层) ----
             # 用户拍板:每次实际调用 MC 前,对 platform_chain 逐平台验证登录;
             # 未登录就地弹二维码扫码复检;全部通过才进检索链。闸门失败 = 不跑链、
             # 不回退 Bing(fail-closed),不得伪装成 NETWORK_ERROR/NO_RESULTS。
-            # 仅 cache miss 才走到这里(节点层缓存命中提前返回,不触 MC)。
-            if login_gate_enabled:
-                gate_started = time.monotonic()
-                gate_deadline = (
-                    gate_started + login_gate_total if login_gate_total > 0 else None
+            if login_gate_enabled and login_preflight is None:
+                # 节点入口预检模式:复用它已完成的 login_preflight,不重复跑链。
+                login_preflight, _verdict = run_login_preflight(
+                    platform_chain=platform_chain,
+                    verify_login=verify_login,
+                    opts=opts,
+                    notify=notify,
+                    session=mc_session,
                 )
-                gate_results: list[dict[str, Any]] = []
-                gate_failed_platforms: list[str] = []
-                session_start_failure: Optional[dict[str, Any]] = None
-                for gate_platform in platform_chain:
-                    per_platform_timeout = login_gate_timeout
-                    if gate_deadline is not None:
-                        remaining_budget = gate_deadline - time.monotonic()
-                        if remaining_budget <= 30:
-                            # 总预算不足以再完成一次有意义的探测:fail-closed
-                            gate_results.append(
-                                {
-                                    "platform": str(gate_platform),
-                                    "state": _mc_client.MC_LOGIN_STATE_CHECK_ERROR,
-                                    "login_attempted": False,
-                                    "elapsed_ms": 0,
-                                    "message": "gate_total_budget_exhausted",
-                                    # 第13期 §4.5:预算耗尽属超时类,不是登录问题
-                                    "failure_category": _mc_client.MC_FAILURE_CATEGORY_TIMEOUT,
-                                    "failure_code": "GATE_BUDGET_EXHAUSTED",
-                                }
-                            )
-                            gate_failed_platforms.append(str(gate_platform))
-                            break
-                        per_platform_timeout = min(
-                            per_platform_timeout, int(remaining_budget)
-                        )
-                    gate_state, _gate_err, gate_message, gate_diag = verify_login(
-                        platform=str(gate_platform),
-                        project_root=str(opts.get("project_root")),
-                        timeout_seconds=per_platform_timeout,
-                        cdp_port=int(opts.get("cdp_port") or 9222),
-                        lock_dir=opts.get("lock_dir"),
-                        interactive=True,
-                        on_event=(lambda ev: notify(ev)) if callable(notify) else None,
-                    )
-                    shared = _is_shared_session_failure(gate_diag)
-                    if shared and session_start_failure is None:
-                        # 一个共享会话启动故障被逐平台重复呈现:只记录一份 session
-                        # 级证据,不伪造四个平台各自的认证失败。
-                        browser = gate_diag.get("browser_session") or {}
-                        session_start_failure = {
-                            "state": "failed",
-                            "failure_category": str(
-                                gate_diag.get("failure_category") or ""
-                            ),
-                            "failure_code": str(gate_diag.get("failure_code") or ""),
-                            "phase": str(gate_diag.get("phase") or ""),
-                            "returncode": gate_diag.get("returncode"),
-                            "stderr_tail": str(gate_diag.get("stderr_tail") or "")[:2000],
-                            "browser_launch_attempted": bool(browser.get("launch_count")),
-                            "launch_count": int(browser.get("launch_count") or 0),
-                        }
-                    gate_results.append(
-                        {
-                            "platform": str(gate_platform),
-                            "state": gate_state,
-                            "login_attempted": bool(gate_diag.get("login_attempted")),
-                            "elapsed_ms": int(gate_diag.get("elapsed_ms") or 0),
-                            "message": str(gate_message or "")[:200],
-                            # 第13期 §4.5:结构化失败类别。旧产物没有这两个字段,
-                            # 读侧一律 .get 兼容(前端不得按字段必存在解析)。
-                            "failure_category": str(
-                                gate_diag.get("failure_category") or ""
-                            ),
-                            "failure_code": str(gate_diag.get("failure_code") or ""),
-                            # 第13期 §7.4.4:共享会话故障 ≠ 该平台未登录。
-                            "shared_session_failure": shared,
-                            "phase": (
-                                str(gate_diag.get("phase") or "") if shared else ""
-                            ),
-                        }
-                    )
-                    if gate_state != _mc_client.MC_LOGIN_STATE_LOGGED_IN:
-                        gate_failed_platforms.append(str(gate_platform))
-                gate_categories = [
-                    str(item.get("failure_category") or "")
-                    for item in gate_results
-                    if str(item.get("failure_category") or "")
-                ]
-                login_preflight = {
-                    "enabled": True,
-                    "verdict": "pass" if not gate_failed_platforms else "failed",
-                    "platform_chain": list(platform_chain),
-                    "results": gate_results,
-                    "failed_platforms": gate_failed_platforms,
-                    "failure_categories": sorted(set(gate_categories)),
-                    # 第13期 §7.4.4:兼容保留 failed_platforms,但明确 scope=session,
-                    # 让前端不把公共会话故障显示成四个账号都掉线。
-                    "failure_scope": (
-                        "session"
-                        if session_start_failure is not None
-                        else ("platform" if gate_failed_platforms else "")
-                    ),
-                    "session_start": session_start_failure,
-                    "elapsed_ms": int((time.monotonic() - gate_started) * 1000),
-                }
-                if login_preflight["verdict"] != "pass":
+            if login_gate_enabled and login_preflight is not None:
+                _verdict = str(login_preflight.get("verdict") or "failed")
+                if _verdict != "pass":
+                    gate_categories = list(login_preflight.get("failure_categories") or [])
                     failed_names = ", ".join(
                         f"{_mc_client.platform_label(p)}({p})"
-                        for p in gate_failed_platforms
+                        for p in login_preflight["failed_platforms"]
                     )
                     hint = _login_gate_failure_hint(gate_categories)
-                    if session_start_failure is not None:
+                    if login_preflight.get("session_start") is not None:
                         hint = (
                             "MediaCrawler 运行环境异常:登录检查尚未执行,"
                             "当前无需重新扫码;"
@@ -1717,6 +1930,7 @@ def search_web_topic(
             selected_items: list[dict[str, Any]] = []
             selected_platform = ""
             selected_label = ""
+            search_session_lost = False
             # 整链 deadline(审查修订版 §3.5):单平台 timeout 只是单次上限,预算
             # (chain_timeout_seconds)耗尽后不再启动下一平台,直接进 Bing。
             deadline = time.monotonic() + max(int(mc_chain_timeout), 1)
@@ -1789,6 +2003,11 @@ def search_web_topic(
                         "diagnostics": diag,
                     }
                 )
+                # 第13期 §4.5/§5.2.8:检索期间会话失效 → 立即停止后续平台,且
+                # 绝不回退 Bing(否则把共享浏览器失效伪装成可正常回退的普通故障)。
+                if _is_runtime_session_lost(diag):
+                    search_session_lost = True
+                    break
                 if attempt_error is None:
                     selected_items = items
                     selected_platform = platform
@@ -1796,10 +2015,14 @@ def search_web_topic(
                     break
         finally:
             if mc_session is not None:
-                mc_session.close()
                 browser_session_summary = mc_session.summary()
                 if login_preflight is not None:
                     login_preflight["browser_session"] = browser_session_summary
+                if owns_session:
+                    mc_session.close()
+                    browser_session_summary = mc_session.summary()
+                    if login_preflight is not None:
+                        login_preflight["browser_session"] = browser_session_summary
 
         diagnostics: dict[str, Any] = {
             "requested_provider": "mediacrawler",
@@ -1857,6 +2080,31 @@ def search_web_topic(
                     "reason": attempts[0].get("error_code") if attempts else None,
                 }
             return doc
+
+        # 第13期 §4.5:检索阶段会话失效 → fail-closed,不回退 Bing。
+        if search_session_lost:
+            lost_diag = (attempts[-1].get("diagnostics") if attempts else {}) or {}
+            lost_doc = _result(
+                items=[],
+                error_code="LOGIN_GATE_FAILED",
+                message=(
+                    "MediaCrawler 浏览器会话在检索阶段中断,已停止后续平台与 Bing 回退;"
+                    "请恢复浏览器会话后重试(不是账号掉线,无需扫码)"
+                ),
+                diagnostics=diagnostics,
+            )
+            lost_doc["request_hash"] = effective_request_hash
+            lost_doc["provider"] = "mediacrawler"
+            lost_doc["requested_provider"] = "mediacrawler"
+            lost_doc["engine"] = (
+                f"MediaCrawler({_mc_client.platform_label(str(mc_platform))})"
+            )
+            lost_doc["session_lost"] = {
+                "failure_scope": _mc_client.MC_FAILURE_SCOPE_SESSION,
+                "failure_code": str(lost_diag.get("failure_code") or ""),
+                "phase": str(lost_diag.get("phase") or ""),
+            }
+            return lost_doc
 
         # ---- 全链失败 → bing_html(审查 §6.4 回退矩阵;Bing 只调一次) ----
         primary_attempt = attempts[0] if attempts else {}

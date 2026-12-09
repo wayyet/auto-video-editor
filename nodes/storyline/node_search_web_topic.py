@@ -14,6 +14,7 @@ QA 重试回路内(设计方案 §4.3/§4.6)—— 同一 query_hash 的产物�
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 from pathlib import Path
@@ -37,6 +38,7 @@ from storyline_capabilities.mediacrawler_client import (
 from storyline_capabilities.search_web_topic import (
     build_request_hash,
     mediacrawler_request_provider,
+    open_mc_run_context,
     search_web_topic as cap_topic,
 )
 
@@ -156,6 +158,60 @@ def _status_tags_for(result: dict) -> list[str]:
     return tags
 
 
+def _open_mc_preflight(provider_options: dict, platform_chain: tuple, notify) -> dict:
+    """节点入口全链登录预检(第13期 §4.3)。
+
+    模块级 seam:单测可 patch 它注入 fake 预检结果,不触碰真实浏览器。
+    返回 ``open_mc_run_context`` 的句柄(session/preflight/verdict/...)。
+    """
+    return open_mc_run_context(
+        platform_chain=platform_chain,
+        opts=provider_options,
+        notify=notify,
+    )
+
+
+def _gate_failed_doc(
+    *, preflight: dict, engine: str, request_hash: str
+) -> dict:
+    """由本轮 preflight 构造 LOGIN_GATE_FAILED 产物(节点层,第13期 §5.1.4)。"""
+    failed = preflight.get("failed_platforms") or []
+    failed_names = ", ".join(failed) if failed else "unknown"
+    categories = preflight.get("failure_categories") or []
+    if preflight.get("failure_scope") == "session":
+        message = (
+            "MediaCrawler 登录预检未通过(共享会话故障,非账号掉线): "
+            f"{failed_names}; 本次已阻断节点,未读取缓存、未发起检索。"
+        )
+    elif "authentication" in categories:
+        message = (
+            "MediaCrawler 登录预检未通过: "
+            f"{failed_names}; 请在弹出的窗口完成扫码后重试。"
+        )
+    else:
+        message = (
+            "MediaCrawler 登录预检未通过: "
+            f"{failed_names}; 检查运行环境后重试(本次未读取缓存、未发起检索)。"
+        )
+    return {
+        "status": "failed",
+        "schema_version": 2,
+        "engine": engine,
+        "provider": "mediacrawler",
+        "requested_provider": "mediacrawler",
+        "search_web_topic": [],
+        "preview_urls": [],
+        "error_code": "LOGIN_GATE_FAILED",
+        "message": message,
+        "query": "",
+        "query_hash": "",
+        "request_hash": request_hash,
+        "searched_at": preflight.get("checked_at") or "",
+        # 本轮 fresh 预检,绝不复用缓存里的旧 preflight
+        "diagnostics": {"login_preflight": preflight},
+    }
+
+
 def storyline_search_web_topic_node(state: WorkflowState) -> dict:
     outputs_root = _resolve_outputs_root(state)
     out_dir = outputs_root / "storyline"
@@ -168,36 +224,28 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         )
         return {"status_log": append_status_tag(state, SKIPPED_STATUS_TAG)}
 
-    # 2026-11-14 依赖约简阶段5:节点每轮必跑(不踩 D10),开关关闭或检索词为空
-    # 在节点内部软跳过 —— 只落标签,不发网络请求、不写产物(§9 方案 1)。
-    if not config.STORYLINE_ENABLE_WEB_TOPIC:
-        return _skip()
-    query = build_web_topic_query(state)
-    if not query:
-        return _skip()
-
     # 2026-11-19 审查修订版 P2-01/P2-03:引擎/代理/诊断开关由 config 决定
     # (进程启动时读取,改后须重启进程;§5.1-5)。google_html 强制 socks5h://
     # 代理的校验在能力层(PROXY_ERROR),节点只透传。
-    # 2026-11-20 审查修订版阶段4:mediacrawler 分支 —— 平台/条数/上游 revision
-    # 编入缓存 hash(与能力层 mediacrawler_request_provider 同函数,两侧一致
-    # 才命中缓存);检索词过 normalize_query 规整英文逗号(审查 P2-05),产物
-    # query 记录的就是实际提交词。其余引擎行为逐字不变(max_results=10)。
     engine = str(config.STORYLINE_WEB_TOPIC_ENGINE)
     proxy_url = (config.STORYLINE_WEB_TOPIC_SOCKS5_PROXY or "").strip() or None
     debug_dir = out_dir if config.STORYLINE_WEB_TOPIC_DEBUG else None
     provider_options: dict | None = None
     max_results = 10
     hash_provider = engine
+    platform_chain: tuple[str, ...] = ()
+    mc_force_refresh = bool(state.get("web_topic_force_refresh"))
+
+    # 2026-12-09 第13期:MC 引擎先定形 query/hash 与平台链,为**节点入口预检**
+    # 做准备。预检必须在软跳过(cache_hit 之前)之外的一切逻辑之前发生。
     if engine == "mediacrawler":
         mc_platform = str(config.STORYLINE_WEB_TOPIC_MC_PLATFORM)
         mc_fallback_platforms = tuple(config.STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS)
+        platform_chain = (mc_platform, *mc_fallback_platforms)
         max_results = int(config.STORYLINE_WEB_TOPIC_MC_MAX_NOTES)
         mc_revision = detect_revision(config.STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT)
         provider_options = {
             "platform": mc_platform,
-            # 2026-11-21 审查修订版 P2/P3:平台回退链(顺序即执行顺序)与
-            # 整链时间预算透传给能力层
             "fallback_platforms": mc_fallback_platforms,
             "chain_timeout_seconds": int(config.STORYLINE_WEB_TOPIC_MC_CHAIN_TIMEOUT),
             "project_root": config.STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT,
@@ -206,7 +254,6 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             "headless": bool(config.STORYLINE_WEB_TOPIC_MC_HEADLESS),
             "browser_session_mode": "single",
             "mc_revision": mc_revision,
-            # 第10期审查修订版 §4.4:登录预检闸门配置与进度回调透传
             "login_gate_enabled": bool(config.STORYLINE_WEB_TOPIC_MC_LOGIN_GATE),
             "login_gate_timeout_seconds": int(
                 config.STORYLINE_WEB_TOPIC_MC_LOGIN_GATE_TIMEOUT
@@ -216,31 +263,119 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             ),
             "notify": _notify_login_gate,
         }
-        # 2026-11-21 审查修订版 §3.4:hash 编入**完整有序平台链**(与能力层
-        # 同一函数;链成员/顺序变化必 miss 缓存)
-        hash_provider = mediacrawler_request_provider(
-            (mc_platform, *mc_fallback_platforms), mc_revision
-        )
-        query = normalize_query(query)
-        if not query:
-            # 规整后为空(如检索词全由逗号/空白组成)→ 与空检索词同款软跳过
-            return _skip()
-    # query_hash 在检索词最终定形(含 MC 逗号规整)之后计算:必须与能力层
-    # 按同一 query 文本计算,否则 QA 重试缓存永远对不上。
+        hash_provider = mediacrawler_request_provider(platform_chain, mc_revision)
+
+    raw_query = build_web_topic_query(state)
+    if engine == "mediacrawler":
+        # 规整英文逗号后定形实际检索词(审查 P2-05)
+        query = normalize_query(raw_query) if raw_query else ""
+    else:
+        query = raw_query
+
+    # query_hash 在检索词最终定形之后计算(与能力层同文本)。MC 规整后为空时
+    # 仍用空串算 hash —— 预检发生在软跳过之前,空 query 不能成为跳过预检的借口。
     query_hash = hashlib.sha256(query.encode("utf-8")).hexdigest()
     request_hash = build_request_hash(
         query=query, provider=hash_provider, max_results=max_results
     )
 
+    # ===================================================================
+    # 第13期 §4.3:全链登录预检前移到**缓存读取与软跳过之前**(G-01/G-03)。
+    # 仅 mediacrawler 引擎需要;非 MC 引擎保持原有非 MC 行为(不启动浏览器)。
+    # run context 持有 session/lock,预检与 cache miss 检索复用同一会话(G-09)。
+    # ===================================================================
+    mc_run_context: dict | None = None
+    mc_preflight: dict | None = None
+    if engine == "mediacrawler":
+        try:
+            mc_run_context = _open_mc_preflight(
+                provider_options, platform_chain, _notify_login_gate
+            )
+        except Exception as e:  # noqa: BLE001
+            # 预检基础设施异常(会话无法打开等):fail-closed,不进 cache/检索
+            emit_web_topic_business_result(
+                "storyline_search_web_topic",
+                {"status": "failed", "error_code": "LOGIN_GATE_FAILED", "provider": engine},
+                message=type(e).__name__,
+            )
+            return {
+                "error_log": [
+                    *list(state.get("error_log", []) or []),
+                    f"[storyline:search_web_topic] LOGIN_GATE_FAILED(preflight open): {e!r}",
+                ],
+                "status_log": append_status_tag(
+                    state, "storyline_search_web_topic_login_gate_failed"
+                ),
+            }
+        mc_preflight = mc_run_context.get("preflight") or {}
+        preflight_verdict = str(mc_run_context.get("verdict") or "failed")
+        # 本轮 fresh 预检观测事件(第13期 §5.6)
+        _emit_monitor_event(
+            "登录预检已开始",
+            detail={"run_id": mc_preflight.get("run_id"), "platform_chain": list(platform_chain)},
+        )
+        if preflight_verdict != "pass":
+            gate_doc = _gate_failed_doc(
+                preflight=mc_preflight,
+                engine="MediaCrawler",
+                request_hash=request_hash,
+            )
+            gate_doc["query"] = query
+            gate_doc["query_hash"] = query_hash
+            _emit_monitor_event(
+                "登录预检闸门结果",
+                detail={
+                    "verdict": "failed",
+                    "failed_platforms": mc_preflight.get("failed_platforms") or [],
+                    "failure_scope": mc_preflight.get("failure_scope"),
+                },
+            )
+            if mc_run_context.get("session") is not None:
+                with contextlib.suppress(Exception):
+                    mc_run_context["session"].close()
+            out_path.write_text(
+                json.dumps(gate_doc, ensure_ascii=False, default=str), encoding="utf-8"
+            )
+            emit_web_topic_business_result("storyline_search_web_topic", gate_doc)
+            return {
+                "storyline_web_topic_artifact": str(out_path),
+                "error_log": append_error(
+                    state,
+                    node_kind="search_web_topic",
+                    error_code="LOGIN_GATE_FAILED",
+                    message=str(gate_doc.get("message") or ""),
+                ),
+                "status_log": append_status_tag(
+                    state, "storyline_search_web_topic_login_gate_failed"
+                ),
+            }
+        _emit_monitor_event("登录预检通过", detail={"verdict": "pass"})
+
+    # 2026-11-14 依赖约简阶段5:节点每轮必跑(不踩 D10),开关关闭或检索词为空
+    # 在节点内部软跳过 —— 只落标签,不发网络请求、不写产物(§9 方案 1)。
+    # 第13期 §4.3:MC 引擎的软跳过移到预检之后(预检通过才允许软跳过)。
+    if not config.STORYLINE_ENABLE_WEB_TOPIC:
+        if mc_run_context and mc_run_context.get("session"):
+            mc_run_context["session"].close()
+        return _skip()
+    if not query:
+        if mc_run_context and mc_run_context.get("session"):
+            mc_run_context["session"].close()
+        return _skip()
+
     # 2026-11-10 前置化阶段3:hash 一致且结构有效 → cache_hit 直接复用,不重复
     # 请求互联网(设计方案 §4.6);2026-11-19 升级为 request_hash 匹配(§4.5)。
-    # status 改写为 cache_hit 留痕,error_code / message / searched_at 原样保留,
-    # 标签仍按 error_code 映射。web_topic_force_refresh=true 显式绕过缓存重检索。
-    if not state.get("web_topic_force_refresh"):
+    # 第13期:cache 只复用**检索数据**,login_preflight 一律覆盖为本轮 fresh 结果。
+    if not mc_force_refresh:
         cached = _load_reusable_cache(state, query_hash, request_hash)
         if cached is not None:
             cached = dict(cached)
             cached["status"] = "cache_hit"
+            if engine == "mediacrawler" and mc_preflight is not None:
+                cached.setdefault("diagnostics", {})
+                cached["diagnostics"]["login_preflight"] = mc_preflight
+            if mc_run_context and mc_run_context.get("session"):
+                mc_run_context["session"].close()
             out_path.write_text(
                 json.dumps(cached, ensure_ascii=False, default=str), encoding="utf-8"
             )
@@ -252,6 +387,12 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
                 "status_log": append_status_tag(state, *_status_tags_for(cached)),
             }
 
+    # cache miss:把本轮 run context 交给能力层复用同一 session(不重复开浏览器/
+    # 不重复预检)。session 的关闭由能力层在 owns_session=False 时交给本节点 ——
+    # 见下方 finally。
+    if engine == "mediacrawler" and mc_run_context is not None:
+        provider_options["mc_run_context"] = mc_run_context
+
     try:
         result = cap_topic(
             query=query,
@@ -262,6 +403,10 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             provider_options=provider_options,
         )
     except Exception as e:  # noqa: BLE001
+        # 注入的 run context 由节点持有,能力层不会关闭 → 节点负责清理(G-09)
+        if mc_run_context and mc_run_context.get("session"):
+            with contextlib.suppress(Exception):
+                mc_run_context["session"].close()
         emit_web_topic_business_result(
             "storyline_search_web_topic",
             {
@@ -301,6 +446,12 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8"
     )
     emit_web_topic_business_result("storyline_search_web_topic", result)
+
+    # cache miss 检索完成(或失败)后关闭本轮 run context:能力层 owns_session=False
+    # 时不关闭,由节点统一清理,保证预检与检索全程同一 session/同一把锁(G-09)。
+    if mc_run_context and mc_run_context.get("session"):
+        with contextlib.suppress(Exception):
+            mc_run_context["session"].close()
 
     # 2026-11-10 阶段2:成功 / 无结果 / 失败三类分别落固定标签,error_log 只记失败。
     # 2026-11-20 审查阶段4:MC 回退 Bing 成功=检索成功(不标 failed),但追加

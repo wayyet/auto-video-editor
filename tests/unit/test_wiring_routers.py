@@ -25,6 +25,12 @@ from nodes.storyline import qa_gate as qa_gate_mod
 from nodes.storyline import _common as common_mod
 
 
+@pytest.fixture(autouse=True)
+def _web_topic_node_non_mc_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    """这些路由用例测的是节点软跳过/执行契约,固定非 MC 引擎避免触发浏览器预检。"""
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_ENGINE", "bing_html")
+
+
 # ---------------------------------------------------------------------------
 # web topic 节点内部判定(2026-11-14 依赖约简阶段5:每轮必跑 + 内部软跳过)
 # ---------------------------------------------------------------------------
