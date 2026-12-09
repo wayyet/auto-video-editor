@@ -44,7 +44,9 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import re
+import uuid
 from pathlib import Path
 from typing import Any
 
@@ -63,6 +65,8 @@ from nodes.storyline._common import (
 from state import WorkflowState
 from video_edit_capabilities import subtitle_style as sty
 from video_edit_capabilities.subtitle_scout import subtitle_scout
+
+logger = logging.getLogger(__name__)
 
 
 # Week 4 硬编码的 JianYing 字幕样式,借鉴 jianying-add-subtitles 已实测惯例。
@@ -882,19 +886,61 @@ def _style_from_scout(scout_report: dict | None) -> tuple[dict, list[str]]:
 
 
 def _run_subtitle_scout(video_path: str) -> dict | None:
-    """调 ``subtitle_scout`` 拿字幕排版建议;失败 / 异常 → 返回 ``None``。
+    """调 ``subtitle_scout`` 拿字幕排版建议;失败 / 异常 / ``SystemExit`` → ``None``。
 
     对照 9 工具迁移 §6.4 step 1:失败回退原样式,不抛异常(主链不阻塞)。
+
+    2026-12-10 SystemExit 修复(阶段 1/2/5,见第14期设计执行计划):
+    - 每次调用生成唯一 ``invocation_id``,帧目录与 JSON 报告都带该 ID,避免
+      同名视频 / 重复运行 / 并发 workflow 互相覆盖(D-06);
+    - 在 scout 边界**窄范围**捕获 ``SystemExit``(外部批量删除守卫会以
+      ``SystemExit(1)`` 终止调用),降级为 ``None`` 不传播到主链(D-01/D-04);
+      **不**捕获 ``KeyboardInterrupt`` / ``GeneratorExit``,也**不**用宽泛的
+      ``except BaseException``;
+    - 降级原因以固定错误类别 + 退出码 + 阶段 + invocation_id 写入 worker log;
+      完整 traceback 只进受控日志,不进 state / 事件 payload(D-09)。
     """
     if not video_path:
         return None
+
+    invocation_id = uuid.uuid4().hex
+    video_stem = Path(video_path).stem or "video"
+    frames_dir = f".video_agent/subtitle_scout/{video_stem}/{invocation_id}"
+    output_json = f"out/subtitle_scout/{invocation_id}.json"
+
     try:
         ctx = RunContext()
-        result = subtitle_scout({"video_path": video_path}, ctx=ctx)
+        result = subtitle_scout(
+            {
+                "video_path": video_path,
+                "frames_dir": frames_dir,
+                "output_json": output_json,
+            },
+            ctx=ctx,
+        )
+    except SystemExit as exc:
+        # 外部删除守卫(sitecustomize shim)拒绝 cleanup 时 raise SystemExit(1)。
+        # 这是可选侦察能力,按契约降级为默认样式,不把进程退出信号传播到工作流。
+        logger.warning(
+            "subtitle_scout_system_exit: invocation_id=%s stage=scout exit_code=%s",
+            invocation_id,
+            getattr(exc, "code", None),
+        )
+        return None
     except Exception:
-        # 任何异常(import error / scenedetect 未装 / ffmpeg 缺失等)→ 兜底
+        # 普通异常(import error / scenedetect 未装 / ffmpeg 缺失等)→ 兜底;
+        # traceback 只写受控 worker log,不进 state / 事件 payload。
+        logger.warning(
+            "subtitle_scout_runtime_error: invocation_id=%s stage=scout",
+            invocation_id,
+            exc_info=True,
+        )
         return None
     if result.text.startswith("[ERROR]"):
+        logger.warning(
+            "subtitle_scout_error_result: invocation_id=%s stage=scout",
+            invocation_id,
+        )
         return None
     # data 是 dict;若结构异常也兜底
     data = result.data if isinstance(result.data, dict) else None

@@ -457,6 +457,34 @@ def test_safe_write_draft_gc_keeps_recent_snapshots(tmp_path: Path) -> None:
     assert snaps[-1] > "2026-01-01T00-00-04Z"
 
 
+def test_safe_write_draft_gc_system_exit_does_not_fail_committed_write(
+    tmp_path: Path, monkeypatch
+) -> None:
+    """阶段 4:GC 被删除守卫以 SystemExit 拦截时,已提交的写入仍算成功。
+
+    rmtree(ignore_errors=True) 只吞 OSError;守卫的 SystemExit 会穿透它。GC 是
+    尽力而为的磁盘保护,不允许把成功写草稿误报为失败或中断调用方。
+    """
+    draft_dir = tmp_path / "draft"
+    draft_dir.mkdir()
+    (draft_dir / "draft_content.json").write_text('{"old": true}', encoding="utf-8")
+    (draft_dir / "draft_info.json").write_text('{"old": true}', encoding="utf-8")
+
+    def guard_rejects(*args, **kwargs):
+        raise SystemExit(1)
+
+    import draft_ops.safe_write_guard as swg
+
+    monkeypatch.setattr(swg, "cleanup_old_snapshots", guard_rejects)
+
+    result = safe_write_draft(draft_dir, {"new": True}, proc_checker=lambda: False)
+
+    assert result["ok"] is True
+    # 写入已提交:两份文件内容都是新值
+    assert '"new": true' in (draft_dir / "draft_content.json").read_text(encoding="utf-8")
+    assert '"new": true' in (draft_dir / "draft_info.json").read_text(encoding="utf-8")
+
+
 # ---------------------------------------------------------------------------
 # 默认进程门禁 unknown fail-closed(20261118 审查 P1-02)
 # ---------------------------------------------------------------------------

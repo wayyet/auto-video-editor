@@ -76,10 +76,13 @@ def subtitle_scout(args: dict, ctx: RunContext) -> ToolResult:
     timestamps = pick_timestamps(cuts, duration, max_frames)
 
     band = caption_band(style)
+    # 2026-12-10 SystemExit 修复(阶段 1):不再枚举并 unlink 目录下所有旧 JPG。
+    # 旧实现每次 scout 都先清空 work_dir/*.jpg,在 WorkBuddy 批量删除守卫下会抛
+    # SystemExit(1),且同名视频/并发运行会互相覆盖。改为:帧目录与报告路径由
+    # 调用方(_run_subtitle_scout)传入唯一值;本函数只 mkdir + 用 ffmpeg -y 写本轮帧。
+    # 本轮样本一律走显式 frames 列表,不 glob 目录,故残留旧帧不会混入本轮报告。
     work_dir = ctx.resolve(args.get("frames_dir") or f".video_agent/subtitle_scout/{video_path.stem}")
     work_dir.mkdir(parents=True, exist_ok=True)
-    for stale in work_dir.glob("*.jpg"):
-        stale.unlink()
 
     frames: list[tuple[float, Path]] = []
     for idx, ts in enumerate(timestamps):

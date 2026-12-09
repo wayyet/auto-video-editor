@@ -519,3 +519,36 @@ def test_business_result_does_not_leak_across_retry_or_failed_attempt() -> None:
     adapter.handle_task_start({"id": "t4", "name": "search", "triggers": []})
     adapter.handle_task_end({"id": "t4", "name": "search", "result": {}})
     assert "business_result" not in _by_type(events, "node.succeeded")[-1]["payload"]["summary"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-10 SystemExit 修复(阶段 3):fake graph 抛 SystemExit
+# ---------------------------------------------------------------------------
+class _SystemExitGraph:
+    """流开始后抛 SystemExit(1) 的假图,验证 runner 先发 run.failed 再上抛。"""
+
+    def stream(self, *args, **kwargs):
+        # 先产出一个 task.start,再在 flow 中抛 SystemExit(1)
+        yield {"type": "tasks", "data": {"id": "n1", "name": "boom", "triggers": []}}
+        raise SystemExit(1)
+
+
+def test_system_exit_emits_run_failed_then_reraises() -> None:
+    """阶段 3 核心契约:SystemExit 不再绕过 run.failed,且原样上抛保留非零退出。"""
+    store = _FakeStore()
+    events: list[dict[str, Any]] = []
+
+    with pytest.raises(SystemExit) as excinfo:
+        run_with_events_sync(
+            _SystemExitGraph(), {}, _config("t-sync-systemexit"),
+            on_event=events.append, store=store,
+        )
+
+    assert excinfo.value.code == 1
+    assert _types(events)[0] == "run.started"
+    run_failed = _by_type(events, "run.failed")
+    assert len(run_failed) == 1
+    assert run_failed[0]["payload"]["reason"] == "graph execution raised SystemExit"
+    assert run_failed[0]["payload"]["error"]["type"] == "SystemExit"
+    assert _types(events)[-1] == "run.failed"
+    assert not _by_type(events, "run.completed")

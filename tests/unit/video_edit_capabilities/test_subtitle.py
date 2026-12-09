@@ -103,6 +103,62 @@ def test_scout_returns_style_and_shot_cuts(ctx, sample_video):
 
 
 # ---------------------------------------------------------------------------
+# 2026-12-10 SystemExit 修复:阶段 1 不删旧帧 + 目录/报告隔离
+# ---------------------------------------------------------------------------
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_scout_does_not_unlink_stale_jpg(ctx, sample_video, monkeypatch):
+    """真实进入 scout 目录准备阶段:旧 JPG 必须原样保留(删除循环已移除)。
+
+    锁定的是"subtitle_scout() 内部不再 unlink work_dir/*.jpg"这一契约 —— 这正是
+    外部批量删除守卫抛 SystemExit 的触发点。用真实 ffmpeg 抽帧,在 work_dir 里
+    预置一枚哨兵旧帧,执行后断言它仍在且未被删除。
+    """
+    frames_dir = ctx.resolve("frames/scout-stale")
+    frames_dir.mkdir(parents=True, exist_ok=True)
+    stale = frames_dir / "f099.jpg"
+    stale.write_bytes(b"stale-sentinel")
+
+    res = subtitle_scout(
+        {"video_path": str(sample_video), "frames_dir": str(frames_dir),
+         "output_json": "out/scout-stale/report.json", "max_frames": 4},
+        ctx,
+    )
+    assert not res.text.startswith("[ERROR]"), res.text
+    assert stale.read_bytes() == b"stale-sentinel", "旧帧必须保留,不得被 unlink"
+
+
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg required")
+def test_scout_two_invocations_use_isolated_frames_and_reports(ctx, sample_video):
+    """同名视频两次 scout 用不同 frames_dir / output_json → 产物互不覆盖。
+
+    ``_run_subtitle_scout`` 每次生成唯一 invocation_id 并据此构造两条路径;这里
+    直接验证不同 paths 传入后 scout 产物落在各自目录、报告只含本轮帧。
+    """
+    args_a = {"video_path": str(sample_video), "frames_dir": "frames/inv-a",
+              "output_json": "out/inv-a/report.json", "max_frames": 4}
+    args_b = {"video_path": str(sample_video), "frames_dir": "frames/inv-b",
+              "output_json": "out/inv-b/report.json", "max_frames": 4}
+    res_a = subtitle_scout(args_a, ctx)
+    res_b = subtitle_scout(args_b, ctx)
+    assert not res_a.text.startswith("[ERROR]"), res_a.text
+    assert not res_b.text.startswith("[ERROR]"), res_b.text
+
+    dir_a = ctx.resolve("frames/inv-a")
+    dir_b = ctx.resolve("frames/inv-b")
+    assert dir_a != dir_b
+    # 各自报告都写到指定独立路径
+    assert ctx.resolve("out/inv-a/report.json").is_file()
+    assert ctx.resolve("out/inv-b/report.json").is_file()
+    # 两份报告的 images 都指向本轮帧目录,报告 data 不含另一轮的帧路径
+    for res, d in ((res_a, dir_a), (res_b, dir_b)):
+        for img in res.data["images"].values():
+            assert Path(img).parent == d
+        sampled = res.data["sampled_timestamps"]
+        # 本轮只采样本轮抽出的帧;两轮用相同素材,样本集合一致但各自独立
+        assert isinstance(sampled, list) and sampled
+
+
+# ---------------------------------------------------------------------------
 # subtitle_build
 # ---------------------------------------------------------------------------
 def test_build_missing_video_path_returns_error(ctx, sample_transcript):

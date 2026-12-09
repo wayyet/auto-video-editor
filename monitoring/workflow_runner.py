@@ -615,6 +615,19 @@ async def run_with_events(
             elif chunk_type == "custom":
                 adapter.handle_custom(data)
             # updates:与 tasks.end 双现(§4.6 契约 3/7),以 tasks 为准,忽略
+    except SystemExit as exc:
+        # 2026-12-10 SystemExit 修复(阶段 3, D-05):SystemExit 属于 BaseException,
+        # 不进下面的 except Exception 分支,原本会绕过 run.failed 直接退出。这里在
+        # 向上抛出前尽力发布 run.failed;emit() 内部已对存储/订阅异常降级,事件写入
+        # 失败不会覆盖原始退出原因。保留非零退出语义 —— 只上报,不吞。
+        emit(
+            EVENT_RUN_FAILED,
+            payload={
+                "error": sanitize_exception(exc),
+                "reason": "graph execution raised SystemExit",
+            },
+        )
+        raise
     except Exception as e:
         emit(
             EVENT_RUN_FAILED,
@@ -776,6 +789,17 @@ def run_with_events_sync(
             elif chunk_type == "custom":
                 adapter.handle_custom(data)
             # updates:与 tasks.end 双现,以 tasks 为准,忽略
+    except SystemExit as exc:
+        # 2026-12-10 SystemExit 修复(阶段 3, D-05):同步入口同样在 SystemExit
+        # 退出前发布 run.failed,再原样抛出,保留非零退出语义(只上报,不吞)。
+        emit(
+            EVENT_RUN_FAILED,
+            payload={
+                "error": sanitize_exception(exc),
+                "reason": "graph execution raised SystemExit",
+            },
+        )
+        raise
     except Exception as e:
         emit(
             EVENT_RUN_FAILED,

@@ -165,6 +165,28 @@ def test_add_subtitles_scout_exception_falls_back_to_default_style(
     assert "node_08_add_subtitles_done" in out["status_log"]
 
 
+def test_add_subtitles_scout_system_exit_falls_back_to_default_style(
+    tmp_draft: Path,
+) -> None:
+    """阶段 2:现场 scout(audio 无预热报告)抛 SystemExit → 默认样式,主职责继续完成。
+
+    这是文档 R-02 的关键验收:预热降级后 node_08 会再次现场调用 scout,若同一
+    守卫故障再次抛 SystemExit,必须在这里(共享 helper 边界)被吞掉,不得逃逸。
+    """
+    from unittest.mock import patch
+
+    def boom(*args, **kwargs):
+        raise SystemExit(1)
+
+    with patch("nodes.node_08_add_subtitles.subtitle_scout", side_effect=boom):
+        out = add_subtitles(_state(tmp_draft))
+
+    assert "subtitle_scout_report" not in out
+    assert "node_08_add_subtitles_done" in out["status_log"]
+    log_text = " | ".join(out["status_log"])
+    assert "scout 失败" in log_text
+
+
 def test_add_subtitles_scout_success_writes_report_to_state(
     tmp_draft: Path,
     scout_style,

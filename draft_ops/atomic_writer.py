@@ -304,10 +304,18 @@ def safe_write_draft(
     # 成功提交后 GC:只保留最近 SNAPSHOT_KEEP 个快照。失败回退永远取最新快照
     # (restore_from_snapshot 按字典序取最新),清理最旧的不影响回滚路径;
     # GC 自身失败不影响已提交的写入结果。
+    # 2026-12-10 SystemExit 修复(阶段 4):cleanup_old_snapshots 用
+    # shutil.rmtree(ignore_errors=True),但 ignore_errors 只吞 OSError —— 外部
+    # 批量删除守卫抛出的 SystemExit 会穿透它。草稿此时已 os.replace 提交成功,
+    # 若让 SystemExit 逃逸会把一次成功写入误报为失败并中断调用方。GC 是尽力
+    # 而为的磁盘保护,SystemExit 同样降级为"空间暂时增长";不吞
+    # KeyboardInterrupt / GeneratorExit。
     try:
         from draft_ops.safe_write_guard import cleanup_old_snapshots
 
         cleanup_old_snapshots(draft_dir, keep=SNAPSHOT_KEEP)
+    except SystemExit:  # pragma: no cover - 删除守卫拦截,空间暂时增长可接受
+        pass
     except Exception:  # pragma: no cover - GC 是尽力而为的磁盘保护
         pass
 

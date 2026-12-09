@@ -73,6 +73,47 @@ def test_scout_exception_is_fail_open(monkeypatch: pytest.MonkeyPatch) -> None:
     }
 
 
+def test_scout_system_exit_is_fail_open(monkeypatch: pytest.MonkeyPatch) -> None:
+    """阶段 2:节点级防御 —— helper 边界上游出的 SystemExit 也不传播。"""
+    monkeypatch.setattr(config, "SUBTITLE_SCOUT_PREWARM_ENABLED", True)
+    with patch(
+        "nodes.node_08_add_subtitles._run_subtitle_scout",
+        side_effect=SystemExit(1),
+    ):
+        out = prewarm_subtitle_scout_node(_state())
+
+    assert out == {
+        "subtitle_scout_report": None,
+        "status_log": ["prewarm_subtitle_scout_skipped"],
+    }
+
+
+def test_scout_helper_returns_none_returns_skipped(monkeypatch: pytest.MonkeyPatch) -> None:
+    """阶段 2:helper 返回 None(任意降级)→ skipped,节点正常完成。"""
+    monkeypatch.setattr(config, "SUBTITLE_SCOUT_PREWARM_ENABLED", True)
+    with patch(
+        "nodes.node_08_add_subtitles._run_subtitle_scout",
+        return_value=None,
+    ):
+        out = prewarm_subtitle_scout_node(_state())
+
+    assert out == {
+        "subtitle_scout_report": None,
+        "status_log": ["prewarm_subtitle_scout_skipped"],
+    }
+
+
+def test_scout_keyboard_interrupt_propagates(monkeypatch: pytest.MonkeyPatch) -> None:
+    """阶段 2 防过度捕获:KeyboardInterrupt 不得被吞成 skipped。"""
+    monkeypatch.setattr(config, "SUBTITLE_SCOUT_PREWARM_ENABLED", True)
+    with patch(
+        "nodes.node_08_add_subtitles._run_subtitle_scout",
+        side_effect=KeyboardInterrupt(),
+    ):
+        with pytest.raises(KeyboardInterrupt):
+            prewarm_subtitle_scout_node(_state())
+
+
 @pytest.mark.parametrize("mode", ["flag_off", "exception"])
 def test_scout_overwrites_stale_report(
     monkeypatch: pytest.MonkeyPatch, mode: str
