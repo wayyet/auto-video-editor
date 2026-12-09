@@ -28,7 +28,9 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
 from agent_gate.agent_bin import resolve_agent_bin, resolve_qoder_cli_bin
+from agent_gate.cli_trace import CallTrace, current_trace, reset_trace, set_trace
 from agent_gate.media import extract_frames, is_image
+from agent_gate.proc_tree import ProcessTreeGuard, snapshot_tree, terminate_and_verify
 from agent_gate.validate import NotJSON, parse_json_value, validate_result
 
 
@@ -38,6 +40,15 @@ class CLIBackendError(Exception):
 
 class CLIBackendTimeout(CLIBackendError):
     """CLI 进程超时(已杀掉整个进程树)。"""
+
+
+class CLIBackendLockTimeout(CLIBackendError):
+    """等待进程内 mcode 串行锁超时。
+
+    与 :class:`CLIBackendTimeout` 区分：前者在 ``Popen`` 之前排队等锁，
+    后者是 CLI 子进程执行超时。两者预算独立，不可混为一谈
+    （复核修复阶段 3.2：禁止把锁等待误判成模型响应超时）。
+    """
 
 
 class CLIBackendFailed(CLIBackendError):
@@ -136,6 +147,7 @@ def run_process(cmd: list[str], stdin_text: str, *, cwd: str, env: dict[str, str
         kw["creationflags"] = subprocess.CREATE_NEW_PROCESS_GROUP
     else:
         kw["start_new_session"] = True
+    t_spawn = time.monotonic()
     try:
         p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                              stderr=subprocess.PIPE, cwd=cwd, env=env, **kw)
@@ -143,6 +155,15 @@ def run_process(cmd: list[str], stdin_text: str, *, cwd: str, env: dict[str, str
         raise CLIBackendFailed(f"找不到可执行文件 {cmd[0]!r}:{e}") from e
     if on_start is not None:
         on_start(p)
+    # 阶段 3.1：Popen 后立刻纳入进程树守护（Windows Job Object / POSIX 进程组）。
+    # 无论后续成功、超时还是取消，finally 都会 close() → 整树终止并核验。
+    guard = ProcessTreeGuard(p.pid)
+    trace = current_trace()
+    timing = trace.last_attempt if trace is not None else None
+    proc_start = time.monotonic()
+    if timing is not None:
+        timing.pid = p.pid
+        timing.parent_pid = os.getpid()
     out_chunks: list[bytes] = []
     err_chunks: list[bytes] = []
 
@@ -172,34 +193,52 @@ def run_process(cmd: list[str], stdin_text: str, *, cwd: str, env: dict[str, str
     deadline = time.monotonic() + max(0.1, float(timeout_s))
     cancelled = False
     timed_out = False
-    while p.poll() is None:
-        if stop_event is not None and stop_event.is_set():
-            cancelled = True
-            _signal_tree(p, force=False)
-            try:
-                p.wait(timeout=3)
-            except Exception:
-                _signal_tree(p, force=True)
-            break
-        if time.monotonic() >= deadline:
-            timed_out = True
-            _signal_tree(p, force=False)
-            try:
-                p.wait(timeout=3)
-            except Exception:
-                _signal_tree(p, force=True)
-            break
-        if stop_event is not None:
-            stop_event.wait(0.1)
-        else:
-            time.sleep(0.1)
-    for thread in readers:
-        thread.join(timeout=5)
+    snapshot: list[int] = []
+    cleanup_ms = 0.0
+    cleanup_error = ""
+    cleanup_method = ""
+    try:
+        while p.poll() is None:
+            if stop_event is not None and stop_event.is_set():
+                cancelled = True
+                snapshot = snapshot_tree(p.pid)          # 先记 PID 树，再整树终止
+                cleanup_method = terminate_and_verify(guard, snapshot, settle_s=0.3)
+                break
+            if time.monotonic() >= deadline:
+                timed_out = True
+                snapshot = snapshot_tree(p.pid)
+                cleanup_method = terminate_and_verify(guard, snapshot, settle_s=0.3)
+                break
+            if stop_event is not None:
+                stop_event.wait(0.1)
+            else:
+                time.sleep(0.1)
+        for thread in readers:
+            thread.join(timeout=5)
+    finally:
+        # 成功路径同样关闭守护：清理 mcode 主进程退出后遗留的孤儿后代。
+        # guard.close() 幂等，超时路径已终止时这里是 no-op。
+        t_cleanup = time.monotonic()
+        if not guard.closed:
+            cleanup_method = terminate_and_verify(guard, snapshot, settle_s=0.0)
+        cleanup_ms = (time.monotonic() - t_cleanup) * 1000
+        cleanup_error = ";".join(guard.errors)
+        if timing is not None:
+            timing.process_ms = max(0.0, (t_cleanup - proc_start) * 1000)
+            timing.spawn_ms = (proc_start - t_spawn) * 1000
+            timing.cleanup_ms = cleanup_ms
+            timing.cleanup_error = cleanup_error
+            timing.descendant_pids = snapshot
+            timing.exit_code = p.returncode
+            timing.backend_status = timing.backend_status or cleanup_method
+        if trace is not None:
+            trace.event("tree_cleanup", method=cleanup_method or "none",
+                        descendants=len(snapshot),
+                        orphan=cleanup_error or None)
+
     if timed_out:
         raise CLIBackendTimeout(f"{label} 超过 {timeout_s:.0f}s 未结束")
     # 取消不是后端失败：drive 会把自己的 outcome 映射为 cancelled。
-    if cancelled and p.returncode not in (0, None):
-        return p.returncode, b"".join(out_chunks).decode("utf-8", "replace"), b"".join(err_chunks).decode("utf-8", "replace")
     return p.returncode, b"".join(out_chunks).decode("utf-8", "replace"), b"".join(err_chunks).decode("utf-8", "replace")
 
 
@@ -216,8 +255,38 @@ QODER_ENV_KEEP = frozenset({
     "QODER_PERSONAL_ACCESS_TOKEN", "QODER_CONFIG_DIR",
 })
 
+#: WorkBuddy 注入到 Node 进程的 safe-delete shim 变量。mcode runtime 退出时
+#: 会清理大量短期 .lock/.owner，shim 的 bulk guard 达到阈值即拒绝，导致
+#: local-runtime-v2 close failed（2026-12-08/09 启动阻塞事件）。
+#: 复核修复阶段 4 的**精确绕行**：只对 mcode 子进程剥离这两个变量，
+#: 不关闭全局 shim、不调阈值、不改用户/系统环境变量。
+#: 开关 AGENT_GATE_MCODE_STRIP_SHIM=0 可关闭此绕行（回滚用）。
+_SHIM_INJECT_VARS = frozenset({"NODE_OPTIONS", "CODEBUDDY_SAFE_DELETE_BULK_GUARD"})
+
+
+def _mcode_strip_shim_enabled() -> bool:
+    return os.environ.get("AGENT_GATE_MCODE_STRIP_SHIM", "1").strip() not in ("0", "false", "False")
+
+
 #: mcode 0.8 的多个进程共享同一 HOME/runtime SQLite；并行启动会互相争用迁移锁。
+#: 这是**进程内**线程锁，不是跨 Python 进程的互斥（复核修复阶段 3.2 明确此边界）。
 _MCODE_PROCESS_LOCK = threading.Lock()
+
+#: 等待进程内串行锁的独立预算（与 CLI 执行 timeout 分开）。
+#: 默认等于 CLI timeout，可用 AGENT_GATE_MCODE_LOCK_WAIT_S 覆盖。
+_DEFAULT_LOCK_WAIT_S: Optional[float] = None
+
+
+def _lock_wait_budget(cli_timeout_s: float) -> float:
+    if _DEFAULT_LOCK_WAIT_S is not None:
+        return float(_DEFAULT_LOCK_WAIT_S)
+    raw = os.environ.get("AGENT_GATE_MCODE_LOCK_WAIT_S")
+    if raw:
+        try:
+            return max(0.1, float(raw))
+        except ValueError:
+            pass
+    return max(0.1, float(cli_timeout_s))
 
 
 def build_agent_env(
@@ -289,6 +358,11 @@ class _CLIClient:
         max_tokens: int = 4096,     # CLI 不支持,忽略
     ) -> str:
         tmp = Path(tempfile.mkdtemp(prefix="agent_gate_cli_"))
+        # 阶段 3.3：每次调用一个 call_id，贯穿 attempt / PID / 超时阶段；
+        # 只有设置 AGENT_GATE_CLI_TRACE_FILE 才落 JSONL，默认零开销对外无感。
+        trace = CallTrace(backend=self.backend_name, max_attempts=self.max_attempts,
+                          timeout_budget_ms=self.timeout_s * 1000)
+        trace_ctx = set_trace(trace)
         try:
             images = self._collect_images(media or [], tmp / "frames")
             hint = ""
@@ -300,6 +374,7 @@ class _CLIClient:
             for i in range(self.max_attempts):
                 rec: dict[str, Any] = {"cli_attempt": i + 1}
                 attempts.append(rec)
+                trace.begin_attempt(i + 1)   # 与 run_process 的 timing 槽位对齐
                 try:
                     out = self._invoke(system_prompt, user_prompt + hint, images, json_schema, tmp)
                     rec["status"] = "returned"
@@ -328,9 +403,17 @@ class _CLIClient:
                 except CLIBackendError as e:
                     # 传播路径(mcode transport 失败 / claude 结构化重试耗尽等):
                     # 记录本次尝试后原样上抛 —— 控制流与历史行为一致,只是多了取证。
-                    rec["status"] = "backend_error"
+                    # 阶段 3.4：后端传输/超时/锁等待不属于 schema 重试，
+                    # 原样上抛而非再等下一轮，状态按类型细分。
+                    rec["status"] = ("lock_wait_timeout"
+                                     if isinstance(e, CLIBackendLockTimeout)
+                                     else "backend_error")
                     rec["validation_error"] = _clip_error(str(e))
                     e.attempts = attempts  # type: ignore[attr-defined]
+                    if isinstance(e, CLIBackendTimeout):
+                        trace.timeout_stage = trace.timeout_stage or "cli_process"
+                    trace.backend_status = rec["status"]
+                    trace.sanitized_error = str(e)
                     raise
                 hint = f"\n\n【上一次的答案不合格:{last}。请只输出符合 JSON Schema 的 JSON。】"
             raise CLIBackendInvalid(
@@ -338,6 +421,9 @@ class _CLIClient:
                 attempts=attempts,
             )
         finally:
+            trace.backend_status = trace.backend_status or "completed"
+            trace.emit()
+            reset_trace(trace_ctx)
             shutil.rmtree(tmp, ignore_errors=True)
 
     # ---- 内部 ----
@@ -473,6 +559,20 @@ class McodeCLIClient(_CLIClient):
         self.max_steps = max_steps
         self.lightweight = lightweight
 
+    def _env(self) -> dict[str, str]:
+        """阶段 4 精确绕行：仅剥离 mcode 子进程的 shim 注入变量。
+
+        生产脚本用默认环境（clean_env=False）启动 mcode，会继承 WorkBuddy
+        注入的 NODE_OPTIONS / CODEBUDDY_SAFE_DELETE_BULK_GUARD，触发 bulk guard
+        拒绝 runtime 清理。这里只从 mcode 子进程环境里移除这两个变量；
+        全局 shim、阈值、调用方进程环境均不变。
+        """
+        env = super()._env()
+        if _mcode_strip_shim_enabled():
+            for name in _SHIM_INJECT_VARS:
+                env.pop(name, None)
+        return env
+
     def compose_prompt(self, system_prompt: str, prompt: str) -> str:
         if self.lightweight and system_prompt:
             return f"【角色与规则】\n{system_prompt}\n\n【任务】\n{prompt}"
@@ -500,8 +600,26 @@ class McodeCLIClient(_CLIClient):
         return cmd + self.extra_args
 
     def _run(self, cmd: list[str], stdin_text: str, cwd: Path) -> tuple[int, str, str]:
-        with _MCODE_PROCESS_LOCK:
+        # 阶段 3.2：锁等待有独立预算，超时抛专用异常，不计入 CLI 执行 timeout。
+        budget = _lock_wait_budget(self.timeout_s)
+        t_acquire = time.monotonic()
+        acquired = _MCODE_PROCESS_LOCK.acquire(timeout=budget)
+        lock_wait_ms = (time.monotonic() - t_acquire) * 1000
+        timing = current_trace()
+        if timing is not None:
+            if timing.last_attempt is not None:
+                timing.last_attempt.lock_wait_ms = lock_wait_ms
+            timing.event("lock_acquired", wait_ms=round(lock_wait_ms, 1))
+        if not acquired:
+            if timing is not None:
+                timing.event("lock_wait_timeout", budget_ms=round(budget * 1000, 1))
+                timing.timeout_stage = "mcode_lock_wait"
+            raise CLIBackendLockTimeout(
+                f"mcode 进程内串行锁等待超过 {budget:.1f}s 未获取")
+        try:
             return super()._run(cmd, stdin_text, cwd)
+        finally:
+            _MCODE_PROCESS_LOCK.release()
 
     def _invoke(self, system_prompt: str, prompt: str, images: list[str],
                 json_schema: Optional[dict[str, Any]], tmp: Path) -> Any:
