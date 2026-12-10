@@ -131,7 +131,14 @@ def test_search_web_topic_runs_every_round_into_the_script_barrier() -> None:
     edges = _edge_pairs(g)
     normal_ins = {s for s, t in edges if t == _WT}
     outs = {t for s, t in edges if s == _WT}
-    assert normal_ins == {_GC}, f"search_web_topic 入边应恰为 group_clips,实际 {sorted(normal_ins)}"
+    # 第14期:login_gate 插入 GC 与 search_web_topic 之间。search_web_topic 的
+    # 直接入边现在是 login_gate,而 login_gate 的入边是 GC —— 屏障语义不变。
+    assert normal_ins == {"storyline_login_gate"}, (
+        f"search_web_topic 入边应恰为 storyline_login_gate,实际 {sorted(normal_ins)}"
+    )
+    assert ("storyline_group_clips", "storyline_login_gate") in edges, (
+        "group_clips 应经 storyline_login_gate 进入检索"
+    )
     assert outs == set(), f"search_web_topic 不应有普通出边(以屏障源汇入 GS),实际 {sorted(outs)}"
     # 检索节点不得再有任何条件路由挂点(条件路由已整体删除)
     assert not any(

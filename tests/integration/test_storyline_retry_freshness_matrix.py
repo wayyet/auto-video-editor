@@ -31,6 +31,7 @@ _SS = "storyline_split_shots"
 _UC = "storyline_understand_clips"
 _FC = "storyline_filter_clips"
 _GC = "storyline_group_clips"
+_LG = "storyline_login_gate"  # 第14期 Phase 3:GC→LG→SW,登录门禁每轮必跑
 _STR = "storyline_script_template_recommendation"
 _SW = "storyline_search_web_topic"
 _SW_EN = "storyline_search_web_topic_en"
@@ -56,6 +57,7 @@ _TARGETS: dict[str, tuple[object, str]] = {
     _UC: (graph_module, "storyline_understand_clips_node"),
     _FC: (graph_module, "storyline_filter_clips_node"),
     _GC: (graph_module, "storyline_group_clips_node"),
+    _LG: (graph_module, "storyline_login_gate_node"),
     _STR: (graph_module, "storyline_script_template_recommendation_node"),
     _SW: (graph_module, "storyline_search_web_topic_node"),
     _SW_EN: (graph_module, "storyline_search_web_topic_en_node"),
@@ -79,6 +81,7 @@ _PRODUCES = {
     _UC: "storyline_understanding_artifact",
     _FC: "storyline_filtered_clips",
     _GC: "storyline_groups_artifact",
+    _LG: "storyline_login_gate_artifact",  # 桩专用产出键,无消费者,不进 _CONSUMES
     _STR: "storyline_script_template_artifact",
     _SW: "storyline_web_topic_artifact",
     _SW_EN: "storyline_web_topic_en_artifact",
@@ -117,7 +120,7 @@ _CONSUMES = {
 }
 
 #: 每轮必跑的回路节点(SW_EN 由 GC 并行 fan-out,每轮必跑)
-_LOOP_BASE = [_GC, _STR, _SW, _SW_EN, _GS, _GV, _TXT, _SB, _RTR, _PTP, _QA]
+_LOOP_BASE = [_GC, _LG, _STR, _SW, _SW_EN, _GS, _GV, _TXT, _SB, _RTR, _PTP, _QA]
 _ONCE = [_LM, _SS, _UC, _FC, _SCOUT]
 
 

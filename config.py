@@ -293,6 +293,42 @@ if _raw_mc_login_gate_total != 0 and not 60 <= _raw_mc_login_gate_total <= 7200:
     )
 STORYLINE_WEB_TOPIC_MC_LOGIN_GATE_TOTAL_TIMEOUT: int = _raw_mc_login_gate_total
 
+# 1.2.2) 第14期人工登录关卡模式(2026-12-10):
+#   required    = 每轮中文 MC 检索前展示人工确认页面(默认);
+#   auto_on_fail= 自动预检全绿时跳过人工,明确 NOT_LOGGED_IN 才进入人工关卡;
+#                CHECK_ERROR / NOT_CHECKED 仍 fail-closed,不进入检索;
+#   off         = 新增人工 gate 节点 no-op,旧搜索节点保留原技术预检路径。
+#   **任何模式都不关闭技术认证闸门 STORYLINE_WEB_TOPIC_MC_LOGIN_GATE**;
+#   off 只是不展示人工确认页,不是"已认证"。非法值导入期 fail-fast。
+_raw_login_human_gate = os.environ.get(
+    "STORYLINE_LOGIN_HUMAN_GATE", "required"
+).strip().lower()
+_LOGIN_HUMAN_GATE_MODES = ("required", "auto_on_fail", "off")
+if _raw_login_human_gate not in _LOGIN_HUMAN_GATE_MODES:
+    raise ValueError(
+        f"STORYLINE_LOGIN_HUMAN_GATE={_raw_login_human_gate!r} 非法；"
+        f"允许值: {', '.join(_LOGIN_HUMAN_GATE_MODES)}"
+    )
+STORYLINE_LOGIN_HUMAN_GATE: str = _raw_login_human_gate
+
+# 人工关卡窗口租约/新鲜度/截图/override 上限(第14期 §6)。v1:
+# 截图默认关闭;override 上限 0(禁止通用 runtime override);提醒间隔仅登记不启用。
+_raw_login_gate_ttl_min = int(
+    os.environ.get("STORYLINE_LOGIN_GATE_WINDOW_TTL_MIN", "30").strip() or "30"
+)
+STORYLINE_LOGIN_GATE_WINDOW_TTL_MIN: int = max(1, min(_raw_login_gate_ttl_min, 240))
+_raw_login_gate_fresh_min = int(
+    os.environ.get("STORYLINE_LOGIN_GATE_FRESH_MIN", "15").strip() or "15"
+)
+STORYLINE_LOGIN_GATE_FRESH_MIN: int = max(1, min(_raw_login_gate_fresh_min, 240))
+STORYLINE_LOGIN_GATE_REMIND_MIN: int = max(
+    1, min(int(os.environ.get("STORYLINE_LOGIN_GATE_REMIND_MIN", "30").strip() or "30"), 240)
+)
+STORYLINE_LOGIN_GATE_CAPTURE: bool = os.environ.get(
+    "STORYLINE_LOGIN_GATE_CAPTURE", "0"
+).lower().strip() in ("1", "true", "yes")
+STORYLINE_LOGIN_GATE_OVERRIDE_MAX: int = 0  # v1 禁止通用 runtime override
+
 STORYLINE_WEB_TOPIC_SOCKS5_PROXY: str = os.environ.get(
     "STORYLINE_WEB_TOPIC_SOCKS5_PROXY", ""
 ).strip()

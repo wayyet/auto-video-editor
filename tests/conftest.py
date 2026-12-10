@@ -24,6 +24,32 @@ os.environ.setdefault("JY_DRAFT_PUBLISH_ENABLED", "0")
 # ``config.HISTORY_CATALOG_ENABLED = True``。
 os.environ.setdefault("HISTORY_CATALOG_ENABLED", "0")
 
+# 第十四期:登录人工关卡生产默认 required(计划 §6),但测试进程绝不能启动
+# 真实 supervisor / 拉起浏览器握手 —— 任何走全图的回归用例都会在 login_gate
+# 节点卡死。测试统一隔离为 off(等价于第13期旧路径:节点 no-op、搜索节点自预检)。
+# 需要验证 required/auto_on_fail 决策的专项用例显式传 mode 参数给纯函数,
+# 或自行 monkeypatch config.STORYLINE_LOGIN_HUMAN_GATE。
+os.environ.setdefault("STORYLINE_LOGIN_HUMAN_GATE", "off")
+
+# 第十四期:测试进程把 PG 连接超时压到 1s。事件库 append_event 有降级(失败返回
+# None,不影响断言),但本机 Docker/PG 未起时每次写事件默认等 10s,全量套件累积
+# 成数十分钟假卡死。降级语义不变,只缩短等待;生产默认 10s 不受影响。
+os.environ.setdefault("POSTGRES_CONNECT_TIMEOUT", "1")
+
+
+@pytest.fixture(autouse=True)
+def _isolate_login_human_gate(monkeypatch: pytest.MonkeyPatch) -> None:
+    """无论 config 何时被 import,测试进程一律把人工关卡钳制为 off。
+
+    ``conftest`` 顶部的 setdefault 只在 config 尚未导入时生效;test 模块可能在
+    收集阶段已 import config(模块导入期读环境变量并 fail-fast)。因此这里用
+    autouse fixture 直接覆写 config 属性兜底。需要 required 的专项用例在函数
+    内再次 monkeypatch 即可覆盖(fixture 先于测试函数执行)。
+    """
+    import config
+
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_HUMAN_GATE", "off", raising=False)
+
 
 @pytest.fixture(scope="session", autouse=True)
 def _ffmpeg_on_test_path() -> None:

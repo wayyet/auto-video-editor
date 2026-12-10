@@ -30,6 +30,7 @@ _SS = "storyline_split_shots"
 _UC = "storyline_understand_clips"
 _FC = "storyline_filter_clips"
 _GC = "storyline_group_clips"
+_LG = "storyline_login_gate"  # 第14期 Phase 3:GC→LG→SW,login_gate 是 WT 前置门禁
 _STR = "storyline_script_template_recommendation"
 _SW = "storyline_search_web_topic"
 _GS = "storyline_generate_script"
@@ -262,8 +263,10 @@ def _m_ptp_independent(g):
 
 
 def _m_sw_conditional_in_barrier(g):  # D10:检索节点改回条件触发,却仍留在 [STR,SW]→GS
-    g.edges.discard((_GC, _SW))
-    g.add_conditional_edges(_GC, lambda state: _SW, {_SW: _SW, END: END})
+    # 第14期拓扑 GC→LG→SW:login_gate 是 WT 的唯一前置,把 GC→LG 改为条件出口
+    # 即等价于 SW 只经条件出口触发(不再每轮必跑),守卫必须抓到。
+    g.edges.discard((_GC, _LG))
+    g.add_conditional_edges(_GC, lambda state: _LG, {_LG: _LG, END: END})
 
 
 def _m_ss_in_barrier(g):  # 历史 D10 事故:重试点上游节点(SS)进屏障

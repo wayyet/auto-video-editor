@@ -39,6 +39,15 @@ GATE_META: dict[str, dict[str, str]] = {
             "英文分支草稿(人工不必在两份草稿里重复添加)。"
         ),
     },
+    # 第14期 Phase 4:登录人工关卡(独立 checkpoint,不是已下线的③)。
+    "login_gate": {
+        "title": "登录态人工确认",
+        "node": "storyline_login_gate",
+        "action_hint": (
+            "在可见浏览器页面逐平台完成登录,按五项检查逐项核对后提交。"
+            "放行仍需服务端在同一会话完成认证复核;终止任务请用「终止任务」按钮。"
+        ),
+    },
 }
 
 #: 未知 checkpoint 的兜底元数据(payload 契约字段被改动时 UI 不至于全空)
@@ -133,6 +142,51 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
         except OSError:  # pragma: no cover — 非法路径直接忽略
             continue
     gate["assembly_artifact_dirs"] = sorted(set(artifact_dirs))
+
+    # 第14期 Phase 4:login_gate 专用字段白名单。只透传展示所需字段,
+    # 并对未知平台/错误类型/过长文案清洗,绝不传 Cookie/凭据/Profile 绝对路径。
+    if cp == "login_gate":
+        from nodes.storyline.node_login_gate import (
+            CHECKLIST_ITEMS,
+            CHECKLIST_SCHEMA_VERSION,
+            PLATFORM_URLS,
+        )
+
+        gate["gate_kind"] = "login_gate"
+        gate["gate_id"] = str(payload.get("gate_id") or "login_gate")[:64]
+        # nonce 只送到前端用于回传校验,不参与授权(服务端从 checkpoint 读权威值)
+        gate["gate_nonce"] = str(payload.get("gate_nonce") or "")[:128]
+        required = payload.get("required_platforms")
+        required_clean = [
+            str(p) for p in required
+            if isinstance(p, str) and p in PLATFORM_URLS
+        ] if isinstance(required, list) else []
+        gate["required_platforms"] = required_clean
+        gate["platform_urls"] = {p: PLATFORM_URLS[p] for p in required_clean}
+        gate["checklist_schema_version"] = CHECKLIST_SCHEMA_VERSION
+        gate["checklist_items"] = list(CHECKLIST_ITEMS)
+        preflight = payload.get("preflight")
+        if isinstance(preflight, dict):
+            gate["preflight"] = {
+                "verdict": str(preflight.get("verdict") or "")[:40],
+                "interactive": bool(preflight.get("interactive", False)),
+                "checked_at": str(preflight.get("checked_at") or "")[:40],
+                "results": [
+                    {
+                        "platform": str(r.get("platform") or "")[:20],
+                        "state": str(r.get("state") or "")[:20],
+                        "failure_category": str(r.get("failure_category") or "")[:40],
+                        "failure_code": str(r.get("failure_code") or "")[:60],
+                    }
+                    for r in (preflight.get("results") or [])
+                    if isinstance(r, dict)
+                ][:20],
+            }
+        else:
+            gate["preflight"] = {"verdict": "", "results": []}
+        # 不展示草稿路径等无关字段(登录关卡无草稿)
+        gate["draft_paths"] = []
+        gate["draft_dirs"] = []
     return gate
 
 

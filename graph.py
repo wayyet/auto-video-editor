@@ -185,6 +185,7 @@ from nodes.storyline import (
     join_storyline as _join_storyline_mod,
 )
 from nodes.storyline.node_load_media import storyline_load_media_node
+from nodes.storyline.node_login_gate import storyline_login_gate_node
 from nodes.storyline.node_search_web_topic import storyline_search_web_topic_node
 from nodes.storyline.node_search_web_topic_en import (
     storyline_search_web_topic_en_node,
@@ -559,6 +560,9 @@ def _build_state_graph():
     # 检索节点:2026-11-14 依赖约简阶段5 起每轮必跑(与模板推荐并行 fan-out,
     # 开关关/无检索词时节点内部软跳过);历史:2026-11-10 前置化阶段3 条件前置、
     # 2026-11-12 noop 治理阶段1 条件路由挂模板推荐出口 —— 均已随并行化删除
+    # 第14期 Phase 3:登录人工关卡节点(中文检索前置门禁)。off 模式 no-op,
+    # 其它模式挂 checkpoint="login_gate";只替换 GC→WT 入边,不动 STR/英文并行。
+    g.add_node("storyline_login_gate", storyline_login_gate_node)
     g.add_node("storyline_search_web_topic", storyline_search_web_topic_node)
     # 英文线检索节点(2026-11-20 第九期):reach-mcp 海外检索,独立开关/产物/
     # 缓存;每轮必跑(开关关/Mock 翻译器 → 节点内部写 skipped 产物,零网络)
@@ -757,7 +761,10 @@ def _build_state_graph():
     #   C) plan_timeline_pro:不再直接依赖 GC —— 2026-11-14 约简后 PTP 屏障
     #      只含 [RTR, TXT],GC 由 RTR 祖先链传递保证。
     g.add_edge("storyline_group_clips", "storyline_script_template_recommendation")
-    g.add_edge("storyline_group_clips", "storyline_search_web_topic")
+    # 第14期 Phase 3:中文检索入边替换为经过登录关卡。login_gate 只是 WT 的
+    # 前置门禁,不加入 [STR, WT]→GS 屏障(屏障仍以 search_web_topic 为源)。
+    g.add_edge("storyline_group_clips", "storyline_login_gate")
+    g.add_edge("storyline_login_gate", "storyline_search_web_topic")
     # 英文线(2026-11-20 第九期,审查修订版 §6.4):与中文检索**并行**启动,
     # **不进** [STR, WT]→GS 双源屏障 —— 延迟隔离:英文搜索的等待时间不拖慢
     # 文案生成(错误隔离由节点内 fail-closed 保证);消费者(node_15 封面标题 /

@@ -107,13 +107,15 @@ _PREFIX = [
 ]
 _CYCLE = [
     ["storyline_group_clips"],
-    # 2026-11-20 第九期:英文线检索节点与中文检索/模板推荐同超步并行
-    # (GC 三出边;en 不进 GS 屏障,Mock 翻译器下内部 skipped,零网络请求)
+    # 2026-12-10 第14期 Phase 3:GC 三出边 = login_gate + 模板推荐 + 英文检索
+    # (en 不进 GS 屏障,Mock 翻译器下内部 skipped,零网络请求)。
+    # 中文检索 SW 移到下一超步(GC→LG→SW,LG 只是 WT 前置门禁)。
     [
+        "storyline_login_gate",
         "storyline_script_template_recommendation",
-        "storyline_search_web_topic",
         "storyline_search_web_topic_en",
     ],
+    ["storyline_search_web_topic"],
     ["storyline_generate_script"],
     ["storyline_generate_voiceover", "storyline_recommend_text"],
     ["storyline_select_bgm"],
@@ -164,9 +166,12 @@ NEIGHBORS: dict[str, tuple[set[str], set[str]]] = {
     # 主链前置节点(原出口条件路由已删);无普通出边(以屏障源身份汇入 GS,
     # 编译图把屏障源渲染成普通边)
     "storyline_script_template_recommendation": ({_GC}, {_GS}),
-    # 2026-11-14 依赖约简阶段5:检索节点改并行 fan-out(入边=GC 普通边,原挂
-    # STR 条件出口已删);出边 = GS 屏障源(每轮必跑,进屏障不踩 D10)
-    "storyline_search_web_topic": ({_GC}, {_GS}),
+    # 2026-11-14 依赖约简阶段5:检索节点改并行 fan-out(原挂 STR 条件出口已删);
+    # 2026-12-10 第14期 Phase 3:入边经 login_gate(GC→LG→SW,LG 只是 WT 前置门禁);
+    # 出边 = GS 屏障源(每轮必跑,进屏障不踩 D10)
+    "storyline_search_web_topic": ({"storyline_login_gate"}, {_GS}),
+    # 第14期新增:登录人工关卡,GC→LG→SW,每轮必跑(off 模式 no-op)
+    "storyline_login_gate": ({_GC}, {"storyline_search_web_topic"}),
     # 2026-11-20 第九期(审查修订版 §6.4):reach-mcp 英文线 —— 并行启动,
     # **不进** GS 屏障(延迟隔离);出边 = 两个消费者普通单源边(有界等待)
     "storyline_search_web_topic_en": (
@@ -547,6 +552,27 @@ def run_auto(
     生产默认一致)。``ai_provider_fails``:Provider 每次调用都失败(降级路径)。
     """
     # ---- 开关 ----
+    # 第13期技术登录闸门(commit 5c26500):本文件的检索能力用 cap_topic 桩注入,
+    # 不触碰真实浏览器。节点级 seam `_open_mc_preflight` 的设计契约就是"单测可
+    # patch 注入 fake 预检",这里钉成 pass,否则真实 MC 预检会 lock/账号失败并
+    # fail-closed,使 cap_topic 桩永远走不到(与第14期新增 login_gate 无关)。
+    def _fake_mc_preflight(provider_options, platform_chain, notify):
+        return {
+            "session": None,
+            "verdict": "pass",
+            "platform_chain": tuple(platform_chain),
+            "preflight": {
+                "verdict": "pass",
+                "results": [{"platform": p, "state": "LOGGED_IN"} for p in platform_chain],
+                "failed_platforms": [],
+                "failure_categories": [],
+                "checked_at": "2026-12-11T00:00:00Z",
+            },
+        }
+
+    monkeypatch.setattr(
+        "nodes.storyline.node_search_web_topic._open_mc_preflight", _fake_mc_preflight
+    )
     monkeypatch.setattr(config, "STORYLINE_ENABLE_WEB_TOPIC", web)
     # 英文线开关独立钉住(第九期 P1-12:英文线不依赖中文开关控制流;默认
     # True=节点每轮必跑,Mock 翻译器下内部 skipped 零网络,轨迹已并入
@@ -911,15 +937,19 @@ def test_defaults_run_all_wired_nodes_with_expected_shape(
     # 阶段3 auto-only:第一个任务就是 storyline_load_media(START 直连)
     assert run.order[0][1] == "storyline_load_media"
 
-    # 2026-11-14 依赖约简阶段5:模板推荐与检索并行 fan-out,同超步触发;
-    # 文案紧跟两者的双源屏障(每轮各恰 1 次)
+    # 2026-12-10 第14期 Phase 3:GC 三出边 = login_gate + 模板推荐 + 英文检索
+    # 同超步;中文检索 SW 经 LG 前置晚一超步(GC→LG→SW),文案仍紧跟 [STR,WT]
+    # 双源屏障(每轮各恰 1 次)。STR 与 SW 无数据依赖、同进屏障的语义不变,
+    # 只是新门禁节点在超步上多占一层。
     gc_steps = run.steps_of(_GC)
     str_steps = run.steps_of("storyline_script_template_recommendation")
     search_steps = run.steps_of("storyline_search_web_topic")
     script_steps = run.steps_of(_GS)
     assert str_steps == [s + 1 for s in gc_steps], "模板推荐应紧跟每轮 group_clips"
-    assert search_steps == str_steps, "检索应与模板推荐同超步并行触发(阶段5)"
-    assert script_steps == [s + 1 for s in str_steps], "文案应紧跟模板推荐+检索的双源屏障"
+    assert search_steps == [s + 1 for s in str_steps], (
+        "检索应紧跟 login_gate 一步(第14期 GC→LG→SW,LG 与模板推荐同超步)"
+    )
+    assert script_steps == [s + 1 for s in search_steps], "文案应紧跟模板推荐+检索的双源屏障"
     assert run.count("storyline_search_web_topic") == run.count(_GC), (
         "检索节点每轮必跑(并行 fan-out 后进必需屏障,不得漏跑)"
     )

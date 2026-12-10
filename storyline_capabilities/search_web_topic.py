@@ -413,6 +413,7 @@ def run_login_preflight(
     opts: dict[str, Any],
     notify: Any = None,
     session: Any = None,
+    interactive: bool = True,
 ) -> tuple[dict[str, Any], str]:
     """对有效平台链执行本轮全量登录预检(第13期核心)。
 
@@ -420,6 +421,10 @@ def run_login_preflight(
     结构,包含本轮 run_id/checked_at/session_id/逐平台结果/最终 verdict。
     fail-closed:任一平台非 LOGGED_IN → verdict=failed;运行期会话失效 →
     立即 break,剩余平台标 NOT_CHECKED,不再发命令。
+
+    第14期 Phase 3(I-06):``interactive`` 改为显式参数 —— 登录人工关卡以
+    ``interactive=False`` 只采集结构化证据,不在此处自动等待扫码 750s/平台;
+    旧调用方不传 → 仍为 True,行为不变。预检载荷记录本轮模式便于审计。
     """
     project_root = str(opts.get("project_root") or "")
     cdp_port = int(opts.get("cdp_port") or 9222)
@@ -435,6 +440,7 @@ def run_login_preflight(
         session_id = uuid.uuid4().hex[:12]
     preflight: dict[str, Any] = {
         "enabled": True,
+        "interactive": bool(interactive),  # 第14期:非交互采证 vs 旧版自动扫码
         "run_id": uuid.uuid4().hex,
         "checked_at": checked_at,
         "session_id": session_id,
@@ -513,7 +519,7 @@ def run_login_preflight(
             timeout_seconds=per_platform_timeout,
             cdp_port=cdp_port,
             lock_dir=lock_dir,
-            interactive=True,
+            interactive=bool(interactive),  # 第14期 I-06:登录关卡非交互采证
             on_event=(lambda ev: notify(ev)) if callable(notify) else None,
         )
         shared = _is_shared_session_failure(gate_diag)

@@ -1319,10 +1319,92 @@
       return `<div style="margin-top:4px"><span class="hint">${label}:</span> ` +
         `<code style="word-break:break-all">${esc(p)}</code></div>`;
     }
+    // 第14期:login_gate 专用渲染状态(控件 → 结构化 resume value)
+    let loginGateMeta = null;
+    function renderLoginGateCard(g, single) {
+      const card = document.createElement("fieldset");
+      card.style.cssText = "margin:6px 0;padding:8px;border:1px solid var(--st-wait);border-radius:6px";
+      const required = Array.isArray(g.required_platforms) ? g.required_platforms : [];
+      const items = Array.isArray(g.checklist_items) ? g.checklist_items : [];
+      const urls = g.platform_urls || {};
+      const pf = g.preflight || {};
+      const pfByPlatform = {};
+      for (const r of (Array.isArray(pf.results) ? pf.results : [])) {
+        if (r && r.platform) pfByPlatform[r.platform] = r;
+      }
+      let rows = "";
+      for (const p of required) {
+        const r = pfByPlatform[p] || {};
+        const state = esc(r.state || "NOT_CHECKED");
+        const code = esc(r.failure_code || "");
+        const url = esc(urls[p] || "");
+        const checks = items.map((label, i) =>
+          `<label style="display:block;font-size:12px"><input type="checkbox" ` +
+          `class="lg-check" data-platform="${esc(p)}" data-index="${i}" /> ${esc(label)}</label>`
+        ).join("");
+        rows +=
+          `<div style="margin:8px 0;padding:6px;border:1px dashed var(--st-wait);border-radius:4px">` +
+          `<strong>${esc(p)}</strong> <span class="hint">预检:${state}${code ? " / " + code : ""}</span>` +
+          (url ? `<div class="hint"><a href="${url}" target="_blank" rel="noopener">打开登录确认页</a></div>` : "") +
+          checks +
+          `</div>`;
+      }
+      card.innerHTML =
+        `<legend><label style="cursor:pointer">` +
+        `<input type="radio" name="gateRadio" value="login_gate" ${single ? "checked" : ""} /> ` +
+        `<strong>${esc(g.title || "登录态人工确认")}</strong></label> ` +
+        `<span class="hint">${esc(g.node || "")}</span></legend>` +
+        (g.instructions ? `<div>${esc(g.instructions)}</div>` : "") +
+        `<div class="hint" style="margin-top:4px">${esc(g.action_hint || "")}</div>` +
+        rows +
+        `<div style="margin-top:6px">` +
+        `<label>操作员标识(自报)<input class="lg-operator" maxlength="120" placeholder="operator" /></label>` +
+        `<label>操作备注<textarea class="lg-note" maxlength="1000" rows="2" placeholder="已逐页检查,快手已完成扫码"></textarea></label>` +
+        `</div>`;
+      return card;
+    }
+
+    function buildLoginGateResumeValue() {
+      if (!loginGateMeta) return { ok: false, error: "登录关卡载荷未就绪" };
+      const required = Array.isArray(loginGateMeta.required_platforms) ? loginGateMeta.required_platforms : [];
+      const itemCount = Array.isArray(loginGateMeta.checklist_items) ? loginGateMeta.checklist_items.length : 5;
+      const checks = {};
+      for (const p of required) checks[p] = [];
+      gateCards.querySelectorAll(".lg-check").forEach((el) => {
+        const p = el.dataset.platform, i = parseInt(el.dataset.index, 10);
+        if (checks[p] && Number.isInteger(i)) checks[p][i] = el.checked;
+      });
+      // 前端只做交互提示;服务端才是授权边界(漏选/错项由后端拒绝)。
+      const value = {
+        checkpoint: "login_gate",
+        gate_id: loginGateMeta.gate_id || "login_gate",
+        gate_nonce: loginGateMeta.gate_nonce || "",
+        confirmed: required.slice(),
+        checks,
+        operator_label: (gateCards.querySelector(".lg-operator")?.value || "").trim(),
+        operator_note: gateCards.querySelector(".lg-note")?.value || "",
+      };
+      return { ok: true, value };
+    }
+
     function renderGateCards(gates, commonNote) {
       gateCards.innerHTML = "";
+      loginGateMeta = null;
       if (!gates.length) return;
       const single = gates.length === 1;
+      // 登录关卡专用:每个平台五项勾选 + 操作员字段;放行值由控件构造。
+      const loginGates = gates.filter((g) => g && g.gate_kind === "login_gate");
+      if (loginGates.length === 1) {
+        loginGateMeta = loginGates[0];
+        const card = renderLoginGateCard(loginGates[0], true);
+        gateCards.appendChild(card);
+        resumeCheckpoint.value = "login_gate";
+        resumeValue.style.display = "none";
+        checkpointField.style.display = "none";
+        resumeNote.textContent =
+          "逐平台完成登录并勾选五项检查后点击「继续运行」;服务端会在同一会话复核认证。";
+        return;
+      }
       const frag = document.createElement("div");
       frag.appendChild(Object.assign(document.createElement("div"),
         { textContent: `挂起人工关卡 ×${gates.length}` + (single ? "(已自动选中)" : "(多关卡:必须明确选择)") }));
@@ -1373,6 +1455,7 @@
       gateCards.appendChild(frag);
       // 单关卡自动选中;多关卡不默认选(防误恢复错误关卡)
       resumeCheckpoint.value = single ? String(gates[0].checkpoint || "") : "";
+      resumeValue.style.display = "";  // 非登录关卡恢复显示通用 JSON 放行值输入
       checkpointField.style.display = "none";  // 有卡片时隐藏手动输入(恢复值仍由此 input 提交)
       resumeNote.textContent = single
         ? "已自动选中唯一挂起关卡;确认恢复只继续工作流,不会自动完成剪辑。"
@@ -1413,7 +1496,11 @@
     btnResume.addEventListener("click", async () => {
       const tid = liveThreadId;
       if (!tid) return;
-      const parsed = parseResumeValue(resumeValue.value);
+      // 第14期:login_gate 用五项勾选控件构造结构化放行值(服务端强校验为准)。
+      const isLoginGate = resumeCheckpoint.value.trim() === "login_gate";
+      const parsed = isLoginGate
+        ? buildLoginGateResumeValue()
+        : parseResumeValue(resumeValue.value);
       if (!parsed.ok) { resumeErr.textContent = parsed.error; return; }
       btnResume.disabled = true;
       resumeErr.textContent = "";

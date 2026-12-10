@@ -55,10 +55,11 @@ _PTAT = "storyline_plan_timeline_ai_transition"
 _QA = "storyline_qa_gate"
 _JOIN = "storyline_join"
 _SCOUT = "prewarm_subtitle_scout"
+_LG = "storyline_login_gate"  # 第14期:GC 与中文检索之间的登录人工关卡
 
 STORYLINE_NODES: set[str] = {
     _LM, _WT, _WT_EN, _SS, _GAT, _UC, _FC, _GC, _GS, _STR,
-    _GV, _SB, _RTR, _TXT, _PTP, _PTAT, _QA, _JOIN,
+    _GV, _SB, _RTR, _TXT, _PTP, _PTAT, _QA, _JOIN, _LG,
 }
 
 #: 素材主链 + 模板前置 + 检索并行 fan-out + 文案 fan-out + 约简后的单源链
@@ -72,7 +73,9 @@ _STORYLINE_NORMAL_EDGES_BASE: set[tuple[str, str]] = {
     (_SS, _UC),
     (_UC, _FC),
     (_GC, _STR),
-    (_GC, _WT),   # 2026-11-14 依赖约简阶段5:检索并行 fan-out
+    # 第14期:登录人工关卡插在 GC 与中文检索之间(GC→LG→WT);屏障语义不变
+    (_GC, _LG),
+    (_LG, _WT),   # 2026-11-14 依赖约简阶段5:检索并行 fan-out
     (_GC, _WT_EN),  # 2026-11-20 第九期:英文线并行 fan-out(不进 GS 屏障,
     #   消费者经 [node_14, WT_EN]→node_15 与 [fork, WT_EN]→node_16a 两源屏障
     #   连接 —— 目标非 storyline_ 前缀,不在本快照范围,由 wiring 集成测试锁定)

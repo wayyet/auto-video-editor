@@ -1,0 +1,577 @@
+"""登录浏览器会话 Supervisor（第14期 Phase 2 原型）。
+
+解决的核心问题（计划 §4.3 / I-02 / I-04）：
+  现有 MCWebTopicSession 把浏览器生命周期绑在 worker 父 PID 上
+  （web_topic_session.py::ParentWatch），LangGraph interrupt() 后 worker 重启
+  会清理浏览器 → 会话无法跨人工等待恢复，也无法满足 launch_count=1。
+
+设计：
+  - 独立进程（CLI: ``python -m login_gate.session_supervisor serve``）持有
+    唯一的 MC WebTopicSession 后端；不依赖任何节点调用栈。
+  - 文件 mailbox IPC：调用方写 ``<root>/requests/<id>.json``，轮询
+    ``<root>/responses/<id>.json``。worker 重启后只凭 mailbox 路径即可重连。
+  - 幂等：create_or_get 先查注册表；相同 thread_id+gate_id 若会话存活直接
+    返回同一 session_id，绝不启动第二个浏览器。
+  - 身份：PID + 随机 identity token 双校验；只凭 PID 相同不足以复用。
+  - 状态机：starting→ready→waiting→verified→expired/unavailable→closed。
+  - 单一 Profile owner：注册表锁 + token；进程退出/锁被外部占用返回结构化错误。
+  - 可序列化：只写 session_id / 脱敏 profile_id / PID / token 摘要，不写
+    Cookie / CDP WebSocket 全 URL / 本机绝对路径到 state 或前端载荷。
+
+本模块不 import config（保持可独立 CLI 运行）；参数由调用方显式传入。
+后端通过 ``backend_factory`` 注入，测试用 FakeBackend，生产见
+``MediacrawlerSessionBackend``（延迟 import，避免单测依赖外部 MC）。
+"""
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import secrets
+import sys
+import time
+import uuid
+from pathlib import Path
+from typing import Any, Callable, Optional
+
+PROTOCOL_VERSION = 1
+
+# 状态机
+STATE_STARTING = "starting"
+STATE_READY = "ready"
+STATE_WAITING = "waiting"
+STATE_VERIFIED = "verified"
+STATE_EXPIRED = "expired"
+STATE_UNAVAILABLE = "unavailable"
+STATE_CLOSED = "closed"
+ACTIVE_STATES = (STATE_STARTING, STATE_READY, STATE_WAITING, STATE_VERIFIED)
+
+# 结构化错误码
+ERR_SESSION_BUSY = "SESSION_LOCK_BUSY"
+ERR_INVALID_TOKEN = "SESSION_IDENTITY_MISMATCH"
+ERR_SESSION_NOT_FOUND = "SESSION_NOT_FOUND"
+ERR_PROFILE_OCCUPIED = "PROFILE_OWNER_CONFLICT"
+ERR_BACKEND_FAILED = "SESSION_BACKEND_FAILED"
+ERR_EXPIRED = "SESSION_EXPIRED"
+ERR_UNKNOWN_COMMAND = "UNKNOWN_COMMAND"
+
+
+def _utc_now() -> str:
+    import datetime as _dt
+
+    return _dt.datetime.now(_dt.timezone.utc).isoformat()
+
+
+def _short_id(value: str) -> str:
+    return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
+
+
+def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    with tmp.open("w", encoding="utf-8", newline="\n") as fh:
+        json.dump(payload, fh, ensure_ascii=False, sort_keys=True, default=str)
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(str(tmp), str(path))
+
+
+def _read_json(path: Path) -> Optional[dict[str, Any]]:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+class SessionBackend:
+    """后端协议（测试可注入 fake；生产对接 MC WebTopicSession）。"""
+
+    def start(self, *, session_id: str, platform_chain: tuple[str, ...],
+              headless: bool, cdp_port: int, save_root: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def health(self, *, session_id: str) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def open_tabs(self, *, session_id: str, platforms: list[str]) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def verify_login(self, *, session_id: str, platform: str,
+                     interactive: bool) -> dict[str, Any]:
+        raise NotImplementedError
+
+    def close(self, *, session_id: str) -> None:
+        raise NotImplementedError
+
+
+class FakeBackend(SessionBackend):
+    """内存后端：证明生命周期/幂等/PID token 契约，不启动真实浏览器。"""
+
+    def __init__(self) -> None:
+        self.sessions: dict[str, dict[str, Any]] = {}
+        self.launch_count = 0
+
+    def start(self, *, session_id, platform_chain, headless, cdp_port, save_root):
+        self.launch_count += 1
+        self.sessions[session_id] = {
+            "pid": os.getpid(),
+            "platforms": list(platform_chain),
+            "tabs": {},
+            "closed": False,
+        }
+        return {
+            "state": STATE_READY,
+            "browser_pid": os.getpid(),
+            "profile_id": _short_id(save_root),
+            "launch_count": self.launch_count,
+        }
+
+    def health(self, *, session_id):
+        s = self.sessions.get(session_id)
+        alive = bool(s and not s["closed"])
+        return {
+            "state": "active" if alive else "lost",
+            "process_alive": alive,
+            "cdp_connected": alive,
+            "browser_context_usable": alive,
+        }
+
+    def open_tabs(self, *, session_id, platforms):
+        s = self.sessions.get(session_id)
+        if not s or s["closed"]:
+            return {"ok": False, "error": ERR_SESSION_NOT_FOUND}
+        for p in platforms:
+            s["tabs"][p] = {"ready": True, "url": f"https://example.invalid/{p}"}
+        return {"ok": True, "platforms": {p: s["tabs"][p] for p in platforms}}
+
+    def verify_login(self, *, session_id, platform, interactive):
+        s = self.sessions.get(session_id)
+        if not s or s["closed"]:
+            return {"state": "CHECK_ERROR", "message": ERR_SESSION_NOT_FOUND}
+        return {
+            "state": s["tabs"].get(platform, {}).get("state", "LOGGED_IN"),
+            "login_attempted": bool(interactive),
+            "message": "fake verify",
+        }
+
+    def close(self, *, session_id):
+        s = self.sessions.get(session_id)
+        if s is not None:
+            s["closed"] = True
+
+
+class SessionSupervisor:
+    """会话注册表 + 状态机（进程内；由 serve() 在独立进程中持有）。"""
+
+    def __init__(self, *, state_dir: Path, backend: SessionBackend,
+                 session_ttl_s: int = 1800) -> None:
+        self.state_dir = Path(state_dir)
+        self.registry_path = self.state_dir / "registry.json"
+        self.backend = backend
+        self.session_ttl_s = int(session_ttl_s)
+        # 进程身份：PID + 随机 token；worker 只凭 PID 不足以复用会话。
+        self.owner_pid = os.getpid()
+        self.identity_token = secrets.token_hex(16)
+        self._registry: dict[str, dict[str, Any]] = self._load_registry()
+
+    # ---- 注册表持久化 ----
+    def _load_registry(self) -> dict[str, dict[str, Any]]:
+        data = _read_json(self.registry_path)
+        if isinstance(data, dict) and isinstance(data.get("sessions"), dict):
+            return data["sessions"]
+        return {}
+
+    def _persist(self) -> None:
+        _atomic_write(
+            self.registry_path,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "owner_pid": self.owner_pid,
+                "owner_token_digest": _short_id(self.identity_token),
+                "sessions": self._registry,
+            },
+        )
+
+    @staticmethod
+    def _key(thread_id: str, gate_id: str) -> str:
+        return f"{thread_id}::{gate_id}"
+
+    def _expire_if_due(self, rec: dict[str, Any]) -> dict[str, Any]:
+        if rec["state"] not in ACTIVE_STATES:
+            return rec
+        try:
+            due = _dt_parse(rec["expires_at"]) <= time.time()
+        except (KeyError, ValueError, TypeError):
+            due = False
+        if due:
+            rec["state"] = STATE_EXPIRED
+            rec["last_error"] = ERR_EXPIRED
+            self._persist()
+        return rec
+
+    # ---- 协议方法 ----
+    def ping(self) -> dict[str, Any]:
+        """存活探测：worker 重启后据此判定 supervisor 是否仍在。"""
+        return {
+            "ok": True,
+            "pong": True,
+            "supervisor_pid": self.owner_pid,
+            "identity_token_digest": _short_id(self.identity_token),
+        }
+
+    def create_or_get(self, *, thread_id: str, gate_id: str,
+                      platform_chain: list[str], headless: bool,
+                      cdp_port: int, save_root: str,
+                      identity_token: Optional[str] = None) -> dict[str, Any]:
+        key = self._key(thread_id, gate_id)
+        rec = self._registry.get(key)
+        if rec is not None:
+            rec = self._expire_if_due(rec)
+            if rec["state"] in ACTIVE_STATES and rec.get("process_alive"):
+                # 幂等命中：只有 token 校验通过才复用；token 错误一律拒绝，
+                # 不启动第二个浏览器（fail-closed，不静默新建）。
+                if identity_token is not None and identity_token != rec["identity_token"]:
+                    return self._err(ERR_INVALID_TOKEN)
+                return {
+                    "ok": True,
+                    "session_id": rec["session_id"],
+                    "reused": True,
+                    "launch_count": rec["launch_count"],
+                    "state": rec["state"],
+                    "identity_token": rec["identity_token"],  # 重连/幂等都返回，便于 worker 重建句柄
+                    "profile_id": rec["profile_id"],
+                    "browser_pid": rec["browser_pid"],
+                }
+            if rec["state"] == STATE_CLOSED:
+                # 明确关闭后不允许同 key 自动重建（避免绕过人工/TTL 规则）。
+                return self._err(ERR_PROFILE_OCCUPIED)
+
+        # 单一 session_id 生成点：backend 与注册表必须持有同一个 id，
+        # 否则健康检查查不到会话（Phase 2 集成测试实测发现并修复）。
+        session_id = f"{thread_id}-{gate_id}-{uuid.uuid4().hex[:8]}"
+        try:
+            started = self.backend.start(
+                session_id=session_id,
+                platform_chain=tuple(platform_chain),
+                headless=bool(headless),
+                cdp_port=int(cdp_port),
+                save_root=str(save_root),
+            )
+        except Exception as exc:  # noqa: BLE001  后端异常统一结构化
+            return self._err(ERR_BACKEND_FAILED, message=f"{type(exc).__name__}")
+        # 后端若显式返回 session_id，以注册表生成为准，避免两者不一致。
+        rec = {
+            "schema_version": 1,
+            "session_id": session_id,
+            "thread_id": thread_id,
+            "gate_id": gate_id,
+            "state": STATE_READY,
+            "platform_chain": list(platform_chain),
+            "profile_id": _short_id(started.get("profile_id", save_root)),
+            "browser_pid": int(started.get("browser_pid", 0)),
+            "process_alive": True,
+            "launch_count": int(started.get("launch_count", 1)),
+            "identity_token": secrets.token_hex(16),
+            "owner_pid": self.owner_pid,
+            "created_at": _utc_now(),
+            "expires_at": _dt_now_plus(self.session_ttl_s),
+            "last_error": "",
+        }
+        self._registry[key] = rec
+        self._persist()
+        return {
+            "ok": True,
+            "session_id": session_id,
+            "reused": False,
+            "launch_count": rec["launch_count"],
+            "state": rec["state"],
+            "profile_id": rec["profile_id"],
+            "browser_pid": rec["browser_pid"],
+            "identity_token": rec["identity_token"],
+        }
+
+    def _resolve(self, *, thread_id: str, gate_id: str,
+                 session_id: str, identity_token: Optional[str]) -> tuple[Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        key = self._key(thread_id, gate_id)
+        rec = self._registry.get(key)
+        if rec is None:
+            return None, self._err(ERR_SESSION_NOT_FOUND)
+        rec = self._expire_if_due(rec)
+        if rec["session_id"] != session_id:
+            return None, self._err(ERR_SESSION_NOT_FOUND)
+        if identity_token is not None and identity_token != rec["identity_token"]:
+            return None, self._err(ERR_INVALID_TOKEN)
+        if rec["state"] in (STATE_EXPIRED, STATE_UNAVAILABLE, STATE_CLOSED):
+            return None, self._err(ERR_EXPIRED if rec["state"] == STATE_EXPIRED else ERR_PROFILE_OCCUPIED)
+        health = self.backend.health(session_id=session_id)
+        if not health.get("process_alive") or not health.get("cdp_connected"):
+            rec["process_alive"] = False
+            rec["state"] = STATE_UNAVAILABLE
+            rec["last_error"] = ERR_BACKEND_FAILED
+            self._persist()
+            return None, self._err(ERR_BACKEND_FAILED)
+        return rec, None
+
+    def open_platform_tabs(self, *, thread_id, gate_id, session_id,
+                           identity_token, platforms) -> dict[str, Any]:
+        _, err = self._resolve(thread_id=thread_id, gate_id=gate_id,
+                               session_id=session_id, identity_token=identity_token)
+        if err is not None:
+            return err
+        result = self.backend.open_tabs(session_id=session_id, platforms=list(platforms))
+        if not result.get("ok", True):
+            return self._err(ERR_BACKEND_FAILED, message=str(result.get("error", "")))
+        return {"ok": True, "platforms": result.get("platforms", {})}
+
+    def health(self, *, thread_id, gate_id, session_id,
+               identity_token) -> dict[str, Any]:
+        rec, err = self._resolve(thread_id=thread_id, gate_id=gate_id,
+                                 session_id=session_id, identity_token=identity_token)
+        if err is not None:
+            return err
+        h = self.backend.health(session_id=session_id)
+        return {
+            "ok": True,
+            "state": rec["state"],
+            "session_health": h,
+            "launch_count": rec["launch_count"],
+        }
+
+    def verify_login(self, *, thread_id, gate_id, session_id, identity_token,
+                     platform, interactive=False) -> dict[str, Any]:
+        rec, err = self._resolve(thread_id=thread_id, gate_id=gate_id,
+                                 session_id=session_id, identity_token=identity_token)
+        if err is not None:
+            return err
+        result = self.backend.verify_login(
+            session_id=session_id, platform=str(platform), interactive=bool(interactive)
+        )
+        return {
+            "ok": True,
+            "state": str(result.get("state", "CHECK_ERROR")),
+            "login_attempted": bool(result.get("login_attempted")),
+            "message": str(result.get("message", ""))[:500],
+        }
+
+    def mark_state(self, *, thread_id, gate_id, session_id, identity_token,
+                   state: str) -> dict[str, Any]:
+        rec, err = self._resolve(thread_id=thread_id, gate_id=gate_id,
+                                 session_id=session_id, identity_token=identity_token)
+        if err is not None:
+            return err
+        if state not in (STATE_WAITING, STATE_VERIFIED, STATE_READY):
+            return self._err(ERR_UNKNOWN_COMMAND, message=f"invalid state {state}")
+        rec["state"] = state
+        self._persist()
+        return {"ok": True, "state": state}
+
+    def close(self, *, thread_id, gate_id, session_id,
+              identity_token, reason: str = "") -> dict[str, Any]:
+        key = self._key(thread_id, gate_id)
+        rec = self._registry.get(key)
+        if rec is None:
+            return {"ok": True, "closed": True, "note": "absent"}
+        if identity_token is not None and identity_token != rec["identity_token"]:
+            return self._err(ERR_INVALID_TOKEN)
+        self.backend.close(session_id=session_id)
+        rec["state"] = STATE_CLOSED
+        rec["process_alive"] = False
+        rec["last_error"] = str(reason)[:200]
+        self._persist()
+        return {"ok": True, "closed": True}
+
+    @staticmethod
+    def _err(code: str, *, message: str = "") -> dict[str, Any]:
+        return {"ok": False, "error": code, "message": message[:300]}
+
+
+def _dt_now_plus(seconds: int) -> str:
+    import datetime as _dt
+
+    return (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(seconds=seconds)).isoformat()
+
+
+def _dt_parse(value: str) -> float:
+    import datetime as _dt
+
+    return _dt.datetime.fromisoformat(value).timestamp()
+
+
+# ---------------------------------------------------------------------------
+# 文件 mailbox IPC（进程无关；worker 重启后重新创建 client 即可 attach）
+# ---------------------------------------------------------------------------
+class SupervisorClient:
+    def __init__(self, mailbox_dir: Path, *, timeout_s: float = 30.0) -> None:
+        self.mailbox_dir = Path(mailbox_dir)
+        self.req_dir = self.mailbox_dir / "requests"
+        self.resp_dir = self.mailbox_dir / "responses"
+        self.timeout_s = float(timeout_s)
+
+    def call(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        self.req_dir.mkdir(parents=True, exist_ok=True)
+        self.resp_dir.mkdir(parents=True, exist_ok=True)
+        request_id = uuid.uuid4().hex
+        _atomic_write(self.req_dir / f"{request_id}.json", {
+            "protocol_version": PROTOCOL_VERSION,
+            "request_id": request_id,
+            "command": command,
+            "payload": payload,
+        })
+        resp_path = self.resp_dir / f"{request_id}.json"
+        deadline = time.monotonic() + self.timeout_s
+        while time.monotonic() < deadline:
+            data = _read_json(resp_path)
+            if data is not None:
+                return data
+            time.sleep(0.02)
+        return {"ok": False, "error": "IPC_TIMEOUT"}
+
+
+_DISPATCH: dict[str, str] = {
+    "ping": "ping",
+    "create_or_get": "create_or_get",
+    "open_platform_tabs": "open_platform_tabs",
+    "health": "health",
+    "verify_login": "verify_login",
+    "mark_state": "mark_state",
+    "close": "close",
+}
+
+
+def serve_forever(*, mailbox_dir: Path, state_dir: Path, backend: SessionBackend,
+                  session_ttl_s: int = 1800, max_iterations: Optional[int] = None,
+                  stop_file: Optional[Path] = None) -> None:
+    """独立进程主循环：扫描 requests → 调用 supervisor → 写 responses。"""
+    mailbox_dir = Path(mailbox_dir)
+    req_dir = mailbox_dir / "requests"
+    resp_dir = mailbox_dir / "responses"
+    req_dir.mkdir(parents=True, exist_ok=True)
+    resp_dir.mkdir(parents=True, exist_ok=True)
+    supervisor = SessionSupervisor(
+        state_dir=state_dir, backend=backend, session_ttl_s=session_ttl_s
+    )
+    done: set[str] = set()
+    iteration = 0
+    while True:
+        iteration += 1
+        if max_iterations is not None and iteration > max_iterations:
+            return
+        if stop_file is not None and stop_file.exists():
+            return
+        for req_path in sorted(req_dir.glob("*.json")):
+            request_id = req_path.stem
+            if request_id in done:
+                continue
+            req = _read_json(req_path)
+            if req is None:
+                continue
+            command = str(req.get("command") or "")
+            payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
+            method = _DISPATCH.get(command)
+            if method is None:
+                response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=command)
+            else:
+                try:
+                    response = getattr(supervisor, method)(**payload)
+                except TypeError as exc:
+                    response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=str(exc)[:200])
+                except Exception as exc:  # noqa: BLE001
+                    response = SessionSupervisor._err(ERR_BACKEND_FAILED, message=type(exc).__name__)
+            _atomic_write(resp_dir / f"{request_id}.json", {
+                "protocol_version": PROTOCOL_VERSION,
+                "request_id": request_id,
+                **response,
+            })
+            done.add(request_id)
+        time.sleep(0.02)
+
+
+def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
+                      timeout_s: float = 15.0) -> SupervisorClient:
+    """按需启动 supervisor 独立进程并返回 client（幂等：已存活则直接复用）。
+
+    关键：supervisor 以脱离进程组方式启动（Windows DETACHED_PROCESS），
+    生命周期不绑定调用它的 worker；worker 重启后再次调用本函数时，ping 命中
+    现有 supervisor 直接返回，不再启动第二个进程。
+    """
+    import subprocess
+
+    mailbox_dir = Path(mailbox_dir)
+    state_dir = Path(state_dir)
+    client = SupervisorClient(mailbox_dir, timeout_s=min(timeout_s, 5.0))
+    pong = client.call("ping", {})
+    if pong.get("ok") and pong.get("pong"):
+        return client  # 已存活，绝不重复启动
+
+    mailbox_dir.mkdir(parents=True, exist_ok=True)
+    state_dir.mkdir(parents=True, exist_ok=True)
+    cmd = [
+        sys.executable, "-m", "login_gate.session_supervisor", "serve",
+        "--mailbox-dir", str(mailbox_dir),
+        "--state-dir", str(state_dir),
+    ]
+    kwargs: dict[str, Any] = {
+        "cwd": str(Path(__file__).resolve().parents[1]),
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = (
+            getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+            | getattr(subprocess, "DETACHED_PROCESS", 0)
+        )
+    else:  # pragma: no cover - POSIX 分支
+        kwargs["start_new_session"] = True
+    subprocess.Popen(cmd, **kwargs)
+
+    deadline = time.monotonic() + timeout_s
+    while time.monotonic() < deadline:
+        pong = client.call("ping", {})
+        if pong.get("ok") and pong.get("pong"):
+            return client
+        time.sleep(0.1)
+    raise RuntimeError("supervisor 启动后 ping 超时")
+
+
+def _main(argv: Optional[list[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Login session supervisor")
+    parser.add_argument("command", choices=("serve",))
+    parser.add_argument("--mailbox-dir", required=True)
+    parser.add_argument("--state-dir", required=True)
+    parser.add_argument("--session-ttl-s", type=int, default=1800)
+    parser.add_argument("--max-iterations", type=int, default=None,
+                        help="测试用：处理完指定轮次后退出")
+    args = parser.parse_args(argv)
+
+    # 生产后端延迟 import：外部 MC 未安装时仍可用 FakeBackend 跑生命周期测试。
+    backend = _build_production_backend()
+    serve_forever(
+        mailbox_dir=Path(args.mailbox_dir),
+        state_dir=Path(args.state_dir),
+        backend=backend,
+        session_ttl_s=args.session_ttl_s,
+        max_iterations=args.max_iterations,
+    )
+    return 0
+
+
+def _build_production_backend() -> SessionBackend:
+    """生产后端：对接外部 MC WebTopicSession（Phase 3 已接入）。
+
+    用环境变量 ``AVE_LOGIN_SUPERVISOR_BACKEND=fake`` 可在无浏览器环境测试。
+    默认生产走真实 MC 后端；该对象在 supervisor 常驻进程内持有，浏览器
+    ParentWatch 监控的是 supervisor PID，从而跨 worker/drive 重启存活。
+    """
+    import os
+
+    if os.environ.get("AVE_LOGIN_SUPERVISOR_BACKEND", "").strip().lower() == "fake":
+        return FakeBackend()
+    from login_gate.mc_backend import build_production_backend
+
+    return build_production_backend()
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())

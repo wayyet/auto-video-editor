@@ -265,6 +265,38 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         }
         hash_provider = mediacrawler_request_provider(platform_chain, mc_revision)
 
+        # 第14期 A-06:检索前先校验人工关卡门禁(required/auto_on_fail 模式必须
+        # state.login_gate 是新鲜、同链、verdict=pass 的权威记录,否则 fail-closed
+        # 绝不检索)。off 模式此函数返回 None,走第13期旧技术预检兼容路径。
+        from nodes.storyline.node_login_gate import verify_human_gate
+
+        _gate_err = verify_human_gate(state, platform_chain=platform_chain)
+        if _gate_err is not None:
+            _gate_doc = {
+                "status": "failed",
+                "error_code": "LOGIN_GATE_FAILED",
+                "gate_error": _gate_err,
+                "provider": engine,
+                "message": (
+                    "登录人工关卡未通过或已过期,拒绝检索: " + _gate_err
+                ),
+            }
+            emit_web_topic_business_result(
+                "storyline_search_web_topic", _gate_doc, message=_gate_err
+            )
+            return {
+                "storyline_web_topic_artifact": str(out_path),
+                "error_log": append_error(
+                    state,
+                    node_kind="search_web_topic",
+                    error_code="LOGIN_GATE_FAILED",
+                    message=_gate_doc["message"],
+                ),
+                "status_log": append_status_tag(
+                    state, "storyline_search_web_topic_login_gate_failed"
+                ),
+            }
+
     raw_query = build_web_topic_query(state)
     if engine == "mediacrawler":
         # 规整英文逗号后定形实际检索词(审查 P2-05)

@@ -770,16 +770,39 @@ def resume_run(request: Request, thread_id: str, body: ResumeBody) -> JSONRespon
     # 2026-11-15 第六期:关卡③ 已随节点整体删除 —— 存量任务若挂起在已删除的
     # 关卡上,恢复必然撞 LangGraph 内部错误;在此明确 409 作废提示。
     # 取数失败(PG 抖动等)不拦:放行到 resume_run 的既有 pg_check/503 语义。
+    _gate_fetch_failed = False
     try:
         _pending_gates = _fetch_gate_data_sync(thread_id)[0]
     except Exception:  # noqa: BLE001 — 守卫只做增强,不替代恢复主链的 fail-closed
         _pending_gates = []
+        _gate_fetch_failed = True
     if any(g.get("checkpoint") == "③" for g in _pending_gates):
         raise _launch_error(ConsoleLaunchError(
             "关卡③(布局人工复核)已随 2026-11-15 改造下线,该任务挂起在已删除的"
             "关卡上无法恢复;请取消/删除该任务后新建任务",
             status_code=409,
         ))
+
+    # 第14期 Phase 4:login_gate 专用服务端强校验 —— 必须在启动 drive 之前。
+    if str(body.checkpoint or "") == "login_gate":
+        from web.login_gate_resume import (
+            HTTP_UNAVAILABLE,
+            validate_login_gate_resume,
+        )
+        if _gate_fetch_failed:
+            raise _launch_error(ConsoleLaunchError(
+                "读取挂起关卡失败(checkpoint 不可达),无法校验登录关卡载荷",
+                status_code=HTTP_UNAVAILABLE,
+            ))
+        status, code = validate_login_gate_resume(
+            value=body.value, checkpoint=body.checkpoint,
+            pending_gates=_pending_gates,
+        )
+        if status is not None:
+            raise _launch_error(ConsoleLaunchError(
+                f"登录关卡恢复校验失败: {code}", status_code=status
+            ))
+
     try:
         record = console_service.resume_run(
             thread_id, checkpoint=body.checkpoint, value=body.value
