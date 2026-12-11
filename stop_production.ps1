@@ -77,6 +77,7 @@ if ($WhatIf) {
     Write-Plan '  Phase 2:Stop-Process 只读监控服务 monitor_fastapi (按 PID 文件 + 命令行兜底)'
     Write-Plan '         (PID 文件标记 reused=true 时 → 复用进程保留不动,只提示手动处理)'
     Write-Plan '  Phase 2.5:kill login_gate.session_supervisor(只匹配本项目命令行,进程树回收浏览器)'
+    Write-Plan '  Phase 2.6:MediaCrawler 按 --user-data-dir 精确回收本项目 Edge Profile 的残留浏览器(不碰日常 Edge)'
     if ($RemoveContainers) {
         Write-Plan "  Phase 3:$StopPostgres -Remove (容器删,卷永远保留)"
     } else {
@@ -339,6 +340,62 @@ if ($supervisorProcs.Count -eq 0) {
         } finally {
             $PSNativeCommandUseErrorActionPreference = $true
             $ErrorActionPreference = $prevEA25
+        }
+    }
+}
+
+# ===============================================================
+# Phase 2.6 — MediaCrawler 回收**本项目 Edge Profile** 的残留浏览器
+#   第14期(MC-EDGE-AUTH-20261211-01 Phase 8):Edge/Chromium 分离启动后,
+#   launcher 进程秒退,真浏览器与进程树脱钩 → supervisor 的 taskkill /T 可能
+#   漏掉它,Profile 一直是"被占用"状态,下次启动表现为窗口没关/起不来。
+#   这里调用 MC 侧 `web_topic_session.py --cleanup-profile`:只按**精确
+#   --user-data-dir 标记**清理,不按 msedge.exe 进程名整体杀,不碰日常 Edge,
+#   attach 模式不产生该进程。
+#   路径解析与 start_production.ps1 同源(AVE config → MC 项目根),失败只告警。
+# ===============================================================
+Write-Phase ''
+Write-Phase "Phase 2.6:MediaCrawler 回收本项目 Edge Profile 的残留浏览器" 'Cyan'
+
+$VenvPy26 = Join-Path $RepoRoot '.venv\Scripts\python.exe'
+if (-not (Test-Path -LiteralPath $VenvPy26 -PathType Leaf)) {
+    Write-PhaseWarn '  主 .venv 不存在,跳过 MediaCrawler Profile 清理'
+} else {
+    $mcRoot26 = $null
+    # 路径同源:AVE config 的默认值是"仓库同级 MediaCrawler",可用环境变量显式覆盖。
+    if ($env:STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT) {
+        $mcRootCandidate = $env:STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT
+    } else {
+        $mcRootCandidate = Join-Path (Split-Path -Parent $RepoRoot) 'MediaCrawler'
+    }
+    if ($mcRootCandidate -and (Test-Path -LiteralPath $mcRootCandidate -PathType Container)) {
+        $mcRoot26 = (Resolve-Path -LiteralPath $mcRootCandidate).Path
+    }
+
+    $mcPy26 = if ($mcRoot26) { Join-Path $mcRoot26 '.venv\Scripts\python.exe' } else { $null }
+    if (-not $mcRoot26 -or -not (Test-Path -LiteralPath $mcPy26 -PathType Leaf)) {
+        Write-PhaseWarn '  MediaCrawler 根目录/.venv 未就绪,跳过(不影响主服务停止)'
+    } else {
+        try {
+            $prevEA26 = $ErrorActionPreference
+            $PSNativeCommandUseErrorActionPreference = $false
+            Push-Location -LiteralPath $mcRoot26
+            try {
+                & $mcPy26 'web_topic_session.py' '--cleanup-profile' 2>&1 |
+                    ForEach-Object { Write-Phase ("  [mc-cleanup] {0}" -f $_) }
+                $mcExit26 = $LASTEXITCODE
+            } finally {
+                Pop-Location
+                $PSNativeCommandUseErrorActionPreference = $true
+                $ErrorActionPreference = $prevEA26
+            }
+            if ($mcExit26 -eq 0) {
+                Write-PhaseOk '  本项目 Edge Profile 残留浏览器已按 user-data-dir 精确回收'
+            } else {
+                Write-PhaseWarn ("  MC 清理脚本退出 {0}(可能无残留)" -f $mcExit26)
+            }
+        } catch {
+            Write-PhaseWarn ("  MC Profile 清理失败: {0}" -f $_.Exception.Message)
         }
     }
 }
