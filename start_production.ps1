@@ -14,7 +14,8 @@
 #              必须先于 7860 服务在线)。
 #   Phase 0.6/0.7  只读监控服务(monitor_fastapi:app,主 .venv)生命周期 + 健康检查
 #   Phase 2    scripts\run_workflow.py --production --skip-preflight
-#              (预热链 web_topic 引擎临时覆盖 bing_html —— 不触MC/不弹浏览器)
+#              (预热链临时覆盖 engine=bing_html + STORYLINE_LOGIN_HUMAN_GATE=off
+#               —— 有头检索、人工登录关卡两处浏览器入口全部关闭,启动零弹窗)
 #   Phase 3    验收(checkpoints / heartbeat / drafts / outputs)
 #
 # 关键设计:
@@ -374,6 +375,7 @@ foreach ($name in @(
     'PYTHONUTF8',                # §6.6 中文路径标准处置:UTF-8 模式,subprocess text=True 按 UTF-8 解码(2026-11-06 ffprobe 空输出根因)
     'AUTO_VIDEO_EDITOR_PREFLIGHT_SKIP_POSTGRES_START',
     'STORYLINE_WEB_TOPIC_ENGINE',# 预热期临时切 bing_html(仅预热子进程,Phase 2 设/删);备份+还原防污染调用方会话
+    'STORYLINE_LOGIN_HUMAN_GATE',# 第14期人工登录关卡模式(required/auto_on_fail/off);预热期临时 off(仅预热子进程),防启动即弹浏览器;备份+还原
     'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS' # 20261121 扩链:ks/bili 准入已过,显式启用(console-1d98fe3a7bec 定案;config 默认仍仅 dy)
 )) {
     $envBackup[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
@@ -1017,14 +1019,23 @@ set PYTHONUNBUFFERED=1
     if ([string]::IsNullOrWhiteSpace($WorkflowLlmBackend)) { $WorkflowLlmBackend = 'mcode-cli' }
     Write-Phase ("    工作流 LLM 后端: {0}" -f $WorkflowLlmBackend) 'Cyan'
 
-    # 预热专用引擎覆盖(2026-11-21 弹浏览器根因处置,改法B):预热=每次启动自动跑
-    # video-001 全链,会走到 web_topic 节点的 MC 登录闸门(逐平台弹可见浏览器 goto
-    # xhs/dy 主页)。这里只对预热子进程临时把网页话题引擎切回 bing_html(纯 HTTP,
-    # 不开浏览器);监控服务已在 Phase 0.6/0.7 启动,继承不到此值,创建台真实任务
-    # 仍默认 mediacrawler。执行完立即删除(见下),exit 27 分支之前必已删除;
-    # finally(envBackup 名单)再兜底一层。
+    # 预热专用引擎/关卡覆盖(2026-11-21 首修 + 2026-12-11 二次根因处置):
+    #   预热 = 每次启动自动跑 video-001 全链。链上**两处**会启动浏览器:
+    #     ① storyline_search_web_topic:mediacrawler 引擎 → MC 子进程带 --headless 0;
+    #     ② storyline_login_gate(第14期新增,GC→login_gate→search_web_topic 强制入边):
+    #        create_or_get 直接拉起 supervisor + 有头浏览器,再 open_platform_tabs
+    #        打开 xhs/dy/ks/bili 首页 → 用户看到"启动就弹浏览器并打开抖音小红书"。
+    #   之前的 bing_html 覆盖只作用于 ①(搜索引擎),对 ② 无效 —— 这是二次弹窗的真正根因。
+    #
+    #   处置:预热子进程同时设 engine=bing_html + STORYLINE_LOGIN_HUMAN_GATE=off。
+    #   gate=off 时 storylines_login_gate 节点在 create_or_get 之前就 no-op,
+    #   不建 supervisor 会话、不建 Edge、不开平台标签页、不挂 interrupt。
+    #   真实任务由 monitor 服务(Phase 0.6/0.7 早于此处启动)派生的 worker 发起,
+    #   继承不到这两个临时值 → 仍按 required + mediacrawler 走人工登录关卡。
+    #   执行完立即删除(见下),exit 27 分支之前必已删除;finally(envBackup)再兜底一层。
     $env:STORYLINE_WEB_TOPIC_ENGINE = 'bing_html'
-    Write-Phase "    预热引擎覆盖: STORYLINE_WEB_TOPIC_ENGINE=bing_html(仅预热子进程,避开MC登录闸门/弹浏览器)" 'Cyan'
+    $env:STORYLINE_LOGIN_HUMAN_GATE = 'off'
+    Write-Phase "    预热覆盖: STORYLINE_WEB_TOPIC_ENGINE=bing_html, STORYLINE_LOGIN_HUMAN_GATE=off(仅预热子进程,零浏览器)" 'Cyan'
 
     $pyOutput = @()
     & $VenvPy $RunScript `
@@ -1045,6 +1056,7 @@ set PYTHONUNBUFFERED=1
     # 调用方会话里后续手动启动的任何 python 进程;异常中断由 finally(envBackup
     # 名单含本变量)兜底还原
     Remove-Item Env:STORYLINE_WEB_TOPIC_ENGINE -ErrorAction SilentlyContinue
+    Remove-Item Env:STORYLINE_LOGIN_HUMAN_GATE -ErrorAction SilentlyContinue
 
     if ($pyExit -eq 0) {
         Write-PhaseOk "run_workflow.py 退出码 0(跑完,或停在人工关卡等待放行 —— 用 agent_gate status 查看挂起关卡)"

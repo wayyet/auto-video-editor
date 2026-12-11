@@ -5,6 +5,8 @@
 #   Phase 1  python run_workflow.py + agent_gate worker/drive
 #   Phase 2  只读监控服务 monitor_fastapi(按 PID 文件 kill + 命令行兜底)
 #            (2026-11-04 阶段5:7860 从 OpenStoryline Web 换为 monitor_fastapi:app)
+#   Phase 2.5 login_gate 会话 supervisor + 登录浏览器(2026-12-11:常驻进程会
+#            留着 Edge 窗口,必须按进程树回收)
 #   Phase 3  edb-postgres16 容器 (复用 scripts\stop_postgres.ps1)
 #   Phase 4  -StopDockerDesktop 才停 Docker Desktop(docker desktop stop)
 #   Phase 5  -CleanState 才删 initial_state JSON
@@ -74,6 +76,7 @@ if ($WhatIf) {
     Write-Plan '  Phase 1:kill python run_workflow.py (--production) + agent_gate worker/drive'
     Write-Plan '  Phase 2:Stop-Process 只读监控服务 monitor_fastapi (按 PID 文件 + 命令行兜底)'
     Write-Plan '         (PID 文件标记 reused=true 时 → 复用进程保留不动,只提示手动处理)'
+    Write-Plan '  Phase 2.5:kill login_gate.session_supervisor(只匹配本项目命令行,进程树回收浏览器)'
     if ($RemoveContainers) {
         Write-Plan "  Phase 3:$StopPostgres -Remove (容器删,卷永远保留)"
     } else {
@@ -289,6 +292,55 @@ if ($skipWebCmdFallback) {
 
 if ($RemoveContainers) {
     Write-Phase "  监控服务为本地直起(无容器),-RemoveContainers 只作用于 Postgres 容器" 'Yellow'
+}
+
+# ===============================================================
+# Phase 2.5 — 停止 login_gate 会话 supervisor(第14期人工登录关卡)
+#   supervisor 是**脱离 worker 的常驻进程**:启动预热/真实任务只要走到
+#   storyline_login_gate,就会 create_or_get 一个 session 并拉起有头浏览器
+#   (Edge CDP,profile 在 outputs\.login_supervisor\profile)。worker 退出后
+#   它仍活着 → 浏览器窗口与 profile 一直占着,下次启动看起来像"窗口没关"。
+#   只匹配本项目命令行(session_supervisor 且 mailbbox-dir 在本仓库内),
+#   不碰其它 python 进程;按进程树 kill,连带回收 MC 子进程与浏览器。
+# ===============================================================
+Write-Phase ''
+Write-Phase "Phase 2.5:停止 login_gate 会话 supervisor 与登录浏览器" 'Cyan'
+
+$supervisorProcs = @()
+try {
+    $supervisorProcs = Get-CimInstance Win32_Process -Filter "Name = 'python.exe'" -ErrorAction Stop |
+        Where-Object {
+            $_.CommandLine -and
+            ($_.CommandLine -match 'login_gate\.session_supervisor') -and
+            ($_.CommandLine -match [regex]::Escape($RepoRoot))
+        }
+} catch {
+    Write-PhaseWarn ("查询 login_gate supervisor 进程失败: {0}" -f $_.Exception.Message)
+}
+
+if ($supervisorProcs.Count -eq 0) {
+    Write-Phase "  未发现 login_gate supervisor 进程,无需 kill"
+} else {
+    foreach ($p in $supervisorProcs) {
+        Write-Phase ("  kill PID={0} (进程树) login_gate.session_supervisor" -f $p.ProcessId)
+        $prevEA25 = $ErrorActionPreference
+        $PSNativeCommandUseErrorActionPreference = $false
+        try {
+            $tkOut = & taskkill /PID $p.ProcessId /T /F 2>&1
+            $tkExit = $LASTEXITCODE
+            if ($tkOut) { $tkOut | ForEach-Object { Write-Phase ("    $_") } }
+            if ($tkExit -eq 0) {
+                Write-PhaseOk ("PID {0} 进程树已终止" -f $p.ProcessId)
+            } else {
+                Write-PhaseWarn ("PID {0} taskkill 退出 {1}(可能已自行退出)" -f $p.ProcessId, $tkExit)
+            }
+        } catch {
+            Write-PhaseWarn ("PID {0} 终止失败: {1}" -f $p.ProcessId, $_.Exception.Message)
+        } finally {
+            $PSNativeCommandUseErrorActionPreference = $true
+            $ErrorActionPreference = $prevEA25
+        }
+    }
 }
 
 # ===============================================================
