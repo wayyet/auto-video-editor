@@ -116,6 +116,8 @@ _CYCLE = [
         "storyline_search_web_topic_en",
     ],
     ["storyline_search_web_topic"],
+    # Rev.2:中文检索经 join 屏障汇入文案(join 独占一超步)
+    ["storyline_web_topic_join"],
     ["storyline_generate_script"],
     ["storyline_generate_voiceover", "storyline_recommend_text"],
     ["storyline_select_bgm"],
@@ -169,9 +171,17 @@ NEIGHBORS: dict[str, tuple[set[str], set[str]]] = {
     # 2026-11-14 依赖约简阶段5:检索节点改并行 fan-out(原挂 STR 条件出口已删);
     # 2026-12-10 第14期 Phase 3:入边经 login_gate(GC→LG→SW,LG 只是 WT 前置门禁);
     # 出边 = GS 屏障源(每轮必跑,进屏障不踩 D10)
-    "storyline_search_web_topic": ({"storyline_login_gate"}, {_GS}),
-    # 第14期新增:登录人工关卡,GC→LG→SW,每轮必跑(off 模式 no-op)
-    "storyline_login_gate": ({_GC}, {"storyline_search_web_topic"}),
+    # Rev.2:search 条件路由到 join(屏障源)或回 gate,不再直连 GS
+    "storyline_search_web_topic": (
+        {"storyline_login_gate"}, {"storyline_web_topic_join", "storyline_login_gate"}
+    ),
+    # Rev.2:中文检索 join —— 屏障源,汇入 GS
+    "storyline_web_topic_join": ({"storyline_search_web_topic"}, {_GS}),
+    # 第14期 Rev.2:登录人工关卡,条件路由(pass→search / 等待→回自身 / END)
+    "storyline_login_gate": (
+        {_GC, "storyline_search_web_topic", "storyline_login_gate"},
+        {"storyline_search_web_topic", "storyline_login_gate"},
+    ),
     # 2026-11-20 第九期(审查修订版 §6.4):reach-mcp 英文线 —— 并行启动,
     # **不进** GS 屏障(延迟隔离);出边 = 两个消费者普通单源边(有界等待)
     "storyline_search_web_topic_en": (
@@ -414,7 +424,7 @@ def test_ai_flag_off_graph_has_no_ai_nodes_wired_and_barriers_as_before(
     #    ai=True 时 PTAT→qa_gate),其形态由 test_ai_pair_… 的 ins[_QA] 断言覆盖
     assert _barriers(g) == {
         (frozenset({_RTR, _RT}), _PTP),
-        (frozenset({"storyline_script_template_recommendation", "storyline_search_web_topic"}), _GS),  # 2026-11-14 阶段5 并行化
+        (frozenset({"storyline_script_template_recommendation", "storyline_web_topic_join"}), _GS),  # Rev.2:屏障源改为 join
         (
             frozenset({"storyline_filter_clips", "prewarm_subtitle_scout"}),
             "storyline_group_clips",
@@ -949,7 +959,10 @@ def test_defaults_run_all_wired_nodes_with_expected_shape(
     assert search_steps == [s + 1 for s in str_steps], (
         "检索应紧跟 login_gate 一步(第14期 GC→LG→SW,LG 与模板推荐同超步)"
     )
-    assert script_steps == [s + 1 for s in search_steps], "文案应紧跟模板推荐+检索的双源屏障"
+    # Rev.2:search → join → GS,文案比检索晚两超步(join 独占一层)
+    join_steps = run.steps_of("storyline_web_topic_join")
+    assert join_steps == [s + 1 for s in search_steps], "join 应紧跟检索"
+    assert script_steps == [s + 1 for s in join_steps], "文案应紧跟模板推荐+join 的双源屏障"
     assert run.count("storyline_search_web_topic") == run.count(_GC), (
         "检索节点每轮必跑(并行 fan-out 后进必需屏障,不得漏跑)"
     )

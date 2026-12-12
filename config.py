@@ -293,11 +293,12 @@ if _raw_mc_login_gate_total != 0 and not 60 <= _raw_mc_login_gate_total <= 7200:
     )
 STORYLINE_WEB_TOPIC_MC_LOGIN_GATE_TOTAL_TIMEOUT: int = _raw_mc_login_gate_total
 
-# 1.2.2) 第14期人工登录关卡模式(2026-12-10):
-#   required    = 每轮中文 MC 检索前展示人工确认页面(默认);
-#   auto_on_fail= 自动预检全绿时跳过人工,明确 NOT_LOGGED_IN 才进入人工关卡;
-#                CHECK_ERROR / NOT_CHECKED 仍 fail-closed,不进入检索;
+# 1.2.2) 第14期人工登录关卡模式(2026-12-10;Rev.2 2026-12-12 修订语义):
+#   required    = 每轮中文 MC 检索前展示人工确认页面(默认),无论预检是否全绿;
+#   auto_on_fail= 仅全部平台明确 LOGGED_IN 且无异常时自动通过;其余非配置错误
+#                进入可见人工/系统恢复关卡(不再静默 block);
 #   off         = 新增人工 gate 节点 no-op,旧搜索节点保留原技术预检路径。
+#   CHECK_ERROR / NOT_CHECKED 一律进入可观察人工关卡,不得静默落 unavailable。
 #   **任何模式都不关闭技术认证闸门 STORYLINE_WEB_TOPIC_MC_LOGIN_GATE**;
 #   off 只是不展示人工确认页,不是"已认证"。非法值导入期 fail-fast。
 _raw_login_human_gate = os.environ.get(
@@ -321,6 +322,8 @@ _raw_login_gate_fresh_min = int(
     os.environ.get("STORYLINE_LOGIN_GATE_FRESH_MIN", "15").strip() or "15"
 )
 STORYLINE_LOGIN_GATE_FRESH_MIN: int = max(1, min(_raw_login_gate_fresh_min, 240))
+# 提醒间隔:当前无可用任务提醒调度入口,本项仅登记不启用;UI 不得宣称"提醒已启用"。
+# 时长到期不会让挂起 gate 自动失败(§4.8)。
 STORYLINE_LOGIN_GATE_REMIND_MIN: int = max(
     1, min(int(os.environ.get("STORYLINE_LOGIN_GATE_REMIND_MIN", "30").strip() or "30"), 240)
 )
@@ -328,6 +331,27 @@ STORYLINE_LOGIN_GATE_CAPTURE: bool = os.environ.get(
     "STORYLINE_LOGIN_GATE_CAPTURE", "0"
 ).lower().strip() in ("1", "true", "yes")
 STORYLINE_LOGIN_GATE_OVERRIDE_MAX: int = 0  # v1 禁止通用 runtime override
+
+# Rev.2(2026-12-12):确认复核轮次上限(1..10)与 search→gate 图再入上限(0..5)。
+# 显式范围校验,非法值导入期 fail-fast,不静默裁剪。
+_raw_login_gate_max_attempts = int(
+    os.environ.get("STORYLINE_LOGIN_GATE_MAX_ATTEMPTS", "3").strip() or "3"
+)
+if not 1 <= _raw_login_gate_max_attempts <= 10:
+    raise ValueError(
+        f"STORYLINE_LOGIN_GATE_MAX_ATTEMPTS={_raw_login_gate_max_attempts} 非法；"
+        "允许范围 1..10"
+    )
+STORYLINE_LOGIN_GATE_MAX_ATTEMPTS: int = _raw_login_gate_max_attempts
+_raw_login_gate_reentry_max = int(
+    os.environ.get("STORYLINE_LOGIN_GATE_REENTRY_MAX", "2").strip() or "2"
+)
+if not 0 <= _raw_login_gate_reentry_max <= 5:
+    raise ValueError(
+        f"STORYLINE_LOGIN_GATE_REENTRY_MAX={_raw_login_gate_reentry_max} 非法；"
+        "允许范围 0..5"
+    )
+STORYLINE_LOGIN_GATE_REENTRY_MAX: int = _raw_login_gate_reentry_max
 
 STORYLINE_WEB_TOPIC_SOCKS5_PROXY: str = os.environ.get(
     "STORYLINE_WEB_TOPIC_SOCKS5_PROXY", ""

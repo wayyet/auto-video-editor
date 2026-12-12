@@ -1321,6 +1321,19 @@
     }
     // 第14期:login_gate 专用渲染状态(控件 → 结构化 resume value)
     let loginGateMeta = null;
+    // Rev.2:服务端下发的可用动作白名单(前端只展示这些动作,不自行扩展授权)
+    function loginActions(g) {
+      const allow = Array.isArray(g.available_actions) && g.available_actions.length
+        ? g.available_actions : ["confirm", "retry_check", "retry_session", "cancel"];
+      return new Set(allow);
+    }
+    const LOGIN_ACTION_LABELS = {
+      confirm: "我已完成登录,继续验证",
+      retry_check: "重新检测登录态",
+      retry_session: "重启登录会话",
+      retry_gate: "重新开始登录确认",
+      cancel: "终止任务",
+    };
     function renderLoginGateCard(g, single) {
       const card = document.createElement("fieldset");
       card.style.cssText = "margin:6px 0;padding:8px;border:1px solid var(--st-wait);border-radius:6px";
@@ -1328,6 +1341,15 @@
       const items = Array.isArray(g.checklist_items) ? g.checklist_items : [];
       const urls = g.platform_urls || {};
       const pf = g.preflight || {};
+      // 平台状态行(服务端白名单,已清洗)
+      const states = g.platform_states || {};
+      const reason = esc(g.reason_code || "");
+      const attempt = Number(g.attempt_no || 0), maxAttempt = Number(g.max_attempts || 0);
+      const metaRow =
+        (reason ? `<div class="hint" style="margin-top:4px">原因:${reason}</div>` : "") +
+        (maxAttempt ? `<div class="hint">确认轮次:${attempt} / ${maxAttempt}</div>` : "") +
+        Object.keys(states).map((p) =>
+          `<div class="hint">${esc(p)} · ${esc(states[p])}</div>`).join("");
       const pfByPlatform = {};
       for (const r of (Array.isArray(pf.results) ? pf.results : [])) {
         if (r && r.platform) pfByPlatform[r.platform] = r;
@@ -1356,40 +1378,53 @@
         `<span class="hint">${esc(g.node || "")}</span></legend>` +
         (g.instructions ? `<div>${esc(g.instructions)}</div>` : "") +
         `<div class="hint" style="margin-top:4px">${esc(g.action_hint || "")}</div>` +
+        metaRow +
         rows +
         `<div style="margin-top:6px">` +
         `<label>操作员标识(自报)<input class="lg-operator" maxlength="120" placeholder="operator" /></label>` +
         `<label>操作备注<textarea class="lg-note" maxlength="1000" rows="2" placeholder="已逐页检查,快手已完成扫码"></textarea></label>` +
+        `</div>` +
+        `<div class="lg-actions" style="margin-top:8px">` +
+        [...loginActions(g)].map((a) =>
+          `<button class="btn lg-action" type="button" data-lg-action="${esc(a)}" ` +
+          `style="margin-right:6px;margin-top:4px">${esc(LOGIN_ACTION_LABELS[a] || a)}</button>`
+        ).join("") +
         `</div>`;
       return card;
     }
 
-    function buildLoginGateResumeValue() {
+    // Rev.2:每种动作构造专属载荷;非 confirm 动作不携带 checks/confirmed。
+    let loginGateAction = "confirm";
+    function buildLoginGateResumeValue(action) {
       if (!loginGateMeta) return { ok: false, error: "登录关卡载荷未就绪" };
+      const act = action || loginGateAction || "confirm";
       const required = Array.isArray(loginGateMeta.required_platforms) ? loginGateMeta.required_platforms : [];
-      const itemCount = Array.isArray(loginGateMeta.checklist_items) ? loginGateMeta.checklist_items.length : 5;
-      const checks = {};
-      for (const p of required) checks[p] = [];
-      gateCards.querySelectorAll(".lg-check").forEach((el) => {
-        const p = el.dataset.platform, i = parseInt(el.dataset.index, 10);
-        if (checks[p] && Number.isInteger(i)) checks[p][i] = el.checked;
-      });
-      // 前端只做交互提示;服务端才是授权边界(漏选/错项由后端拒绝)。
       const value = {
         checkpoint: "login_gate",
         gate_id: loginGateMeta.gate_id || "login_gate",
         gate_nonce: loginGateMeta.gate_nonce || "",
-        confirmed: required.slice(),
-        checks,
+        action: act,
         operator_label: (gateCards.querySelector(".lg-operator")?.value || "").trim(),
         operator_note: gateCards.querySelector(".lg-note")?.value || "",
       };
+      if (act === "confirm") {
+        const checks = {};
+        for (const p of required) checks[p] = [];
+        gateCards.querySelectorAll(".lg-check").forEach((el) => {
+          const p = el.dataset.platform, i = parseInt(el.dataset.index, 10);
+          if (checks[p] && Number.isInteger(i)) checks[p][i] = el.checked;
+        });
+        value.confirmed = required.slice();
+        value.checks = checks;
+      }
+      if (!value.operator_label) return { ok: false, error: "请先填写操作员标识" };
       return { ok: true, value };
     }
 
     function renderGateCards(gates, commonNote) {
       gateCards.innerHTML = "";
       loginGateMeta = null;
+      loginGateAction = "confirm";
       if (!gates.length) return;
       const single = gates.length === 1;
       // 登录关卡专用:每个平台五项勾选 + 操作员字段;放行值由控件构造。
@@ -1465,6 +1500,16 @@
       });
     }
     gateCards.addEventListener("click", async (ev) => {
+      // Rev.2:登录关卡动作按钮 → 记录所选动作(再由「继续运行」提交专属载荷)
+      const actionBtn = ev.target.closest("[data-lg-action]");
+      if (actionBtn) {
+        loginGateAction = actionBtn.dataset.lgAction || "confirm";
+        gateCards.querySelectorAll(".lg-action").forEach((b) => {
+          b.style.outline = b === actionBtn ? "2px solid var(--st-wait)" : "";
+        });
+        resumeErr.textContent = "";
+        return;
+      }
       // P1-7:同时处理"打开草稿目录"与"打开 assembly 报告/预览目录"两类按钮,
       // 目标种类一律由按钮 data 属性声明,路径由服务端从 checkpoint state 取。
       const btn = ev.target.closest("[data-open-dir],[data-open-assembly]");
@@ -1499,7 +1544,7 @@
       // 第14期:login_gate 用五项勾选控件构造结构化放行值(服务端强校验为准)。
       const isLoginGate = resumeCheckpoint.value.trim() === "login_gate";
       const parsed = isLoginGate
-        ? buildLoginGateResumeValue()
+        ? buildLoginGateResumeValue(loginGateAction)
         : parseResumeValue(resumeValue.value);
       if (!parsed.ok) { resumeErr.textContent = parsed.error; return; }
       btnResume.disabled = true;

@@ -247,6 +247,60 @@ def _route_after_storyline_join(state: WorkflowState) -> str:
 
 
 # ---------------------------------------------------------------------------
+# 第14期 Rev.2(2026-12-12)登录关卡 / 中文检索条件路由 + join 屏障
+# ---------------------------------------------------------------------------
+def _route_after_login_gate(state: WorkflowState) -> str:
+    """login_gate 出口显式枚举(§4.7 路由表,不写"除 cancel 外都继续")。
+
+    - pass / off-noop → search_web_topic;
+    - cancelled → END(run outcome=cancelled,由事件层落库);
+    - configuration_error → 显式失败终点 END(failed);
+    - waiting_human / session_unavailable / blocked_retryable → 节点内部保持
+      interrupt,理论上不会正常 return;若真 return(异常兜底)也不得进搜索,
+      回 gate 继续等待,绝不静默放行。
+    """
+    rec = state.get("login_gate") if isinstance(state.get("login_gate"), dict) else {}
+    verdict = str(rec.get("verdict") or "")
+    if verdict == "cancelled":
+        return "__end__"
+    if verdict == "configuration_error":
+        return "__end__"
+    if verdict == "pass":
+        return "storyline_search_web_topic"
+    # off 模式 / 无记录:gate no-op,搜索节点走旧技术预检兼容路径,可进入检索。
+    # 生产 required/auto_on_fail 模式下,等待态由节点内 interrupt 保持,不会
+    # 以 "waiting verdict" 正常 return;若真出现 unavailable 等待态,则回 gate
+    # 继续等待,不得静默放行进入检索。
+    import config as _cfg
+
+    if str(getattr(_cfg, "STORYLINE_LOGIN_HUMAN_GATE", "required")) == "off":
+        return "storyline_search_web_topic"
+    # 非 off 模式却没有终态 verdict = 异常兜底:回关卡继续等待,绝不静默放行。
+    return "storyline_login_gate"
+
+
+def _route_after_search_web_topic(state: WorkflowState) -> str:
+    """search 出口:可恢复 gate 异常有界回 gate;其它终态经 join 汇入文案。"""
+    marker = state.get("login_gate_reentry") if isinstance(
+        state.get("login_gate_reentry"), dict
+    ) else {}
+    if bool(marker.get("required")):
+        return "storyline_login_gate"
+    return "storyline_web_topic_join"
+
+
+def _storyline_web_topic_join_node(state: WorkflowState) -> dict:
+    """中文检索最终完成信号(join barrier 源)。
+
+    只做屏障汇聚与留痕,不重复执行检索、不写产物;search 的 gate 未通过/
+    cancel/config error 分支由条件路由拦下,不会到达本节点。
+    """
+    from nodes.storyline._common import append_status_tag
+
+    return {"status_log": append_status_tag(state, "storyline_web_topic_join_done")}
+
+
+# ---------------------------------------------------------------------------
 # (2026-11-14 依赖约简阶段5)``_storyline_route_after_template_rec`` 条件路由
 # 已删除:web_topic 节点改为每轮必跑(开关关闭/检索词为空时节点内部软跳过,
 # 只落 skipped 标签、不发网络请求),与模板推荐并行 fan-out 后经
@@ -564,6 +618,8 @@ def _build_state_graph():
     # 其它模式挂 checkpoint="login_gate";只替换 GC→WT 入边,不动 STR/英文并行。
     g.add_node("storyline_login_gate", storyline_login_gate_node)
     g.add_node("storyline_search_web_topic", storyline_search_web_topic_node)
+    # Rev.2:中文检索 join 屏障源(gate 未通过/取消/配置错误不得到达)
+    g.add_node("storyline_web_topic_join", _storyline_web_topic_join_node)
     # 英文线检索节点(2026-11-20 第九期):reach-mcp 海外检索,独立开关/产物/
     # 缓存;每轮必跑(开关关/Mock 翻译器 → 节点内部写 skipped 产物,零网络)
     g.add_node(
@@ -761,10 +817,28 @@ def _build_state_graph():
     #   C) plan_timeline_pro:不再直接依赖 GC —— 2026-11-14 约简后 PTP 屏障
     #      只含 [RTR, TXT],GC 由 RTR 祖先链传递保证。
     g.add_edge("storyline_group_clips", "storyline_script_template_recommendation")
-    # 第14期 Phase 3:中文检索入边替换为经过登录关卡。login_gate 只是 WT 的
-    # 前置门禁,不加入 [STR, WT]→GS 屏障(屏障仍以 search_web_topic 为源)。
+    # 第14期 Rev.2:login_gate 条件出口(pass→检索 / cancel·config→END /
+    # 等待态回 gate),显式枚举不静默放行。屏障源已改为 web_topic_join。
     g.add_edge("storyline_group_clips", "storyline_login_gate")
-    g.add_edge("storyline_login_gate", "storyline_search_web_topic")
+    g.add_conditional_edges(
+        "storyline_login_gate",
+        _route_after_login_gate,
+        {
+            "storyline_search_web_topic": "storyline_search_web_topic",
+            "storyline_login_gate": "storyline_login_gate",
+            "__end__": END,
+        },
+    )
+    # search 条件出口:GATE_EXPIRED / 可恢复 GATE_NOT_PASSED 有界回 gate;
+    # 正常 / 软失败经 join 汇入文案(屏障只触发一次)。
+    g.add_conditional_edges(
+        "storyline_search_web_topic",
+        _route_after_search_web_topic,
+        {
+            "storyline_login_gate": "storyline_login_gate",
+            "storyline_web_topic_join": "storyline_web_topic_join",
+        },
+    )
     # 英文线(2026-11-20 第九期,审查修订版 §6.4):与中文检索**并行**启动,
     # **不进** [STR, WT]→GS 双源屏障 —— 延迟隔离:英文搜索的等待时间不拖慢
     # 文案生成(错误隔离由节点内 fail-closed 保证);消费者(node_15 封面标题 /
@@ -773,10 +847,12 @@ def _build_state_graph():
     g.add_edge("storyline_group_clips", "storyline_search_web_topic_en")
     # [STR, WT] 双源屏障 → 文案:模板推荐与检索分支每轮都会到达,屏障必凑齐;
     # QA 重试轮两者都在回路内(qa → GC → A/A'),不会静默 END。
+    # Rev.2:屏障源由 search_web_topic 改为 web_topic_join —— gate 未通过/
+    # cancel/config error 被条件路由拦下,不会凑齐屏障触发文案生成。
     g.add_edge(
         [
             "storyline_script_template_recommendation",
-            "storyline_search_web_topic",
+            "storyline_web_topic_join",
         ],
         "storyline_generate_script",
     )

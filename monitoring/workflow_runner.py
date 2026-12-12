@@ -63,6 +63,7 @@ from monitoring.workflow_events import (
     EVENT_NODE_STARTED,
     EVENT_NODE_SUCCEEDED,
     EVENT_NODE_WAITING_INPUT,
+    EVENT_RUN_CANCELLED,
     EVENT_RUN_COMPLETED,
     EVENT_RUN_FAILED,
     EVENT_RUN_INTERRUPTED,
@@ -152,6 +153,24 @@ def _normalize_business_result(detail: Any) -> dict[str, Any] | None:
     if detail.get("cache_hit") is True:
         out["cache_hit"] = True
     return out
+
+
+def _gate_terminal_outcome(values: dict[str, Any]) -> str | None:
+    """第14期 Rev.2 P0-07:从终态 state 派生 gate 取消/配置错误 outcome。
+
+    - ``login_gate.verdict == "cancelled"`` → ``cancelled``(run.cancelled)
+    - ``login_gate.verdict == "configuration_error"`` → ``failed``(run.failed)
+    其余返回 None(沿用既有 completion_check / run.completed 语义)。
+    """
+    rec = values.get("login_gate") if isinstance(values, dict) else None
+    if not isinstance(rec, dict):
+        return None
+    verdict = str(rec.get("verdict") or "")
+    if verdict == "cancelled":
+        return "cancelled"
+    if verdict == "configuration_error":
+        return "failed"
+    return None
 
 
 def _normalize_task_error(err: Any) -> dict[str, str]:
@@ -648,10 +667,16 @@ async def run_with_events(
     except Exception as e:  # noqa: BLE001 — 终态查询失败不影响运行结果
         logger.warning("aget_state 终态判定失败(%s: %s)", type(e).__name__, e)
     if not suspended:
-        emit(
-            EVENT_RUN_COMPLETED,
-            payload={"detail": {"node_attempts": adapter.node_attempt_counts}},
-        )
+        gate_outcome = _gate_terminal_outcome(values)
+        if gate_outcome == "cancelled":
+            emit(EVENT_RUN_CANCELLED, payload={"reason": "login gate cancelled by operator"})
+        elif gate_outcome == "failed":
+            emit(EVENT_RUN_FAILED, payload={"reason": "login gate configuration error"})
+        else:
+            emit(
+                EVENT_RUN_COMPLETED,
+                payload={"detail": {"node_attempts": adapter.node_attempt_counts}},
+            )
     return values
 
 
@@ -818,24 +843,32 @@ def run_with_events_sync(
     except Exception as e:  # noqa: BLE001 — 终态查询失败不影响运行结果
         logger.warning("get_state 终态判定失败(%s: %s)", type(e).__name__, e)
     if not suspended:
-        completion_ok = True
-        if completion_check is not None:
-            try:
-                completion_ok = bool(completion_check(values))
-            except Exception as e:  # noqa: BLE001 — 校验失败按交付失败处理
-                logger.warning("completion_check 失败(%s)", type(e).__name__)
-                completion_ok = False
-        if completion_ok:
-            emit(
-                EVENT_RUN_COMPLETED,
-                payload={"detail": {"node_attempts": adapter.node_attempt_counts}},
-            )
+        # Rev.2 P0-07:gate cancel/config error 优先于 completion_check,
+        # 不得被当作普通 completed,也不依赖异常退出码。
+        gate_outcome = _gate_terminal_outcome(values)
+        if gate_outcome == "cancelled":
+            emit(EVENT_RUN_CANCELLED, payload={"reason": "login gate cancelled by operator"})
+        elif gate_outcome == "failed":
+            emit(EVENT_RUN_FAILED, payload={"reason": "login gate configuration error"})
         else:
-            emit(
-                EVENT_RUN_FAILED,
-                payload={
-                    "reason": "delivery completion check failed",
-                    "detail": {"node_attempts": adapter.node_attempt_counts},
-                },
-            )
+            completion_ok = True
+            if completion_check is not None:
+                try:
+                    completion_ok = bool(completion_check(values))
+                except Exception as e:  # noqa: BLE001 — 校验失败按交付失败处理
+                    logger.warning("completion_check 失败(%s)", type(e).__name__)
+                    completion_ok = False
+            if completion_ok:
+                emit(
+                    EVENT_RUN_COMPLETED,
+                    payload={"detail": {"node_attempts": adapter.node_attempt_counts}},
+                )
+            else:
+                emit(
+                    EVENT_RUN_FAILED,
+                    payload={
+                        "reason": "delivery completion check failed",
+                        "detail": {"node_attempts": adapter.node_attempt_counts},
+                    },
+                )
     return values

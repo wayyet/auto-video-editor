@@ -252,6 +252,18 @@ def test_completion_check_failure_emits_run_failed_not_completed() -> None:
     assert failed[0]["payload"]["reason"] == "delivery completion check failed"
 
 
+def test_gate_terminal_outcome_helper() -> None:
+    """Rev.2 P0-07:gate 终态派生 cancelled/failed,其余 None。"""
+    from monitoring.workflow_runner import _gate_terminal_outcome
+
+    assert _gate_terminal_outcome({"login_gate": {"verdict": "cancelled"}}) == "cancelled"
+    assert _gate_terminal_outcome(
+        {"login_gate": {"verdict": "configuration_error"}}
+    ) == "failed"
+    assert _gate_terminal_outcome({"login_gate": {"verdict": "pass"}}) is None
+    assert _gate_terminal_outcome({}) is None
+
+
 def test_node_exception_emits_failed_once_and_reraises() -> None:
     def boom(state: dict[str, Any]) -> dict[str, Any]:
         raise ValueError("boom api_key=sk-abcdef123456 /home/private/clip.mp4")

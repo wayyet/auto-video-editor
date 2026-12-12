@@ -55,6 +55,14 @@ ERR_PROFILE_OCCUPIED = "PROFILE_OWNER_CONFLICT"
 ERR_BACKEND_FAILED = "SESSION_BACKEND_FAILED"
 ERR_EXPIRED = "SESSION_EXPIRED"
 ERR_UNKNOWN_COMMAND = "UNKNOWN_COMMAND"
+# Rev.2 gate manifest CAS 错误码
+ERR_GATE_MANIFEST_NOT_FOUND = "GATE_MANIFEST_NOT_FOUND"
+ERR_GATE_NONCE_STALE = "GATE_NONCE_STALE"
+
+GATE_MANIFEST_SCHEMA_VERSION = 2
+
+#: gate 终态 phase —— 到达后节点重放直接复用,不再 interrupt
+GATE_PHASE_TERMINAL = frozenset({"passed", "cancelled", "configuration_error"})
 
 
 def _utc_now() -> str:
@@ -174,6 +182,141 @@ class SessionSupervisor:
         self.owner_pid = os.getpid()
         self.identity_token = secrets.token_hex(16)
         self._registry: dict[str, dict[str, Any]] = self._load_registry()
+        # Rev.2:持久化 gate manifest(session 之外独立文件,跨 worker 重放稳定)
+        self.manifests_path = self.state_dir / "gate_manifests.json"
+        self._manifests: dict[str, dict[str, Any]] = self._load_manifests()
+
+    # ---- gate manifest 持久化(第14期 Rev.2 §4.3) ----
+    def _load_manifests(self) -> dict[str, dict[str, Any]]:
+        data = _read_json(self.manifests_path)
+        if isinstance(data, dict) and isinstance(data.get("manifests"), dict):
+            return data["manifests"]
+        return {}
+
+    def _persist_manifests(self) -> None:
+        _atomic_write(
+            self.manifests_path,
+            {
+                "protocol_version": PROTOCOL_VERSION,
+                "manifests": self._manifests,
+            },
+        )
+
+    @staticmethod
+    def _manifest_key(thread_id: str, gate_id: str, workflow_attempt_id: str) -> str:
+        return f"{thread_id}::{gate_id}::{workflow_attempt_id}"
+
+    def get_or_create_gate_manifest(
+        self, *, thread_id: str, gate_id: str, workflow_attempt_id: str,
+        platform_chain: list[str], mode: str, max_attempts: int, reentry_max: int,
+    ) -> dict[str, Any]:
+        """按 thread/gate/attempt 幂等取回 manifest;不存在则创建(安全随机 nonce)。
+
+        首次执行由调用方传入 preflight 通过 ``update_gate_manifest`` 落盘;
+        重放时直接复用同一份 nonce/preflight/session_ref,禁止重跑预检。
+        """
+        key = self._manifest_key(thread_id, gate_id, workflow_attempt_id)
+        rec = self._manifests.get(key)
+        if isinstance(rec, dict):
+            return {"ok": True, "created": False, "manifest": dict(rec)}
+        now = _utc_now()
+        rec = {
+            "schema_version": GATE_MANIFEST_SCHEMA_VERSION,
+            "gate_id": gate_id,
+            "thread_id": thread_id,
+            "workflow_attempt_id": workflow_attempt_id,
+            "mode": mode,
+            "phase": "new",
+            "verdict": "pending",
+            "reason_code": "",
+            "gate_nonce": secrets.token_urlsafe(24),  # 安全随机,非时间戳
+            "attempt_no": 0,
+            "max_attempts": int(max_attempts),
+            "reentry_count": 0,
+            "reentry_max": int(reentry_max),
+            "platform_chain": list(platform_chain),
+            "platform_chain_hash": hashlib.sha256(
+                ",".join(platform_chain).encode("utf-8")
+            ).hexdigest()[:16],
+            "session_ref": "",
+            "preflight": {},
+            "created_at": now,
+            "updated_at": now,
+            "expires_at": None,
+        }
+        self._manifests[key] = rec
+        self._persist_manifests()
+        return {"ok": True, "created": True, "manifest": dict(rec)}
+
+    def _resolve_manifest(
+        self, *, thread_id: str, gate_id: str, workflow_attempt_id: str
+    ) -> tuple[str, Optional[dict[str, Any]], Optional[dict[str, Any]]]:
+        key = self._manifest_key(thread_id, gate_id, workflow_attempt_id)
+        rec = self._manifests.get(key)
+        if not isinstance(rec, dict):
+            return key, None, self._err(ERR_GATE_MANIFEST_NOT_FOUND)
+        return key, rec, None
+
+    def update_gate_manifest(
+        self, *, thread_id: str, gate_id: str, workflow_attempt_id: str,
+        expected_nonce: str, patch: dict[str, Any],
+    ) -> dict[str, Any]:
+        """compare-and-swap:仅当 expected_nonce 与当前 nonce 一致才写 patch。
+
+        旧 nonce 不能覆盖新状态(并发提交/重放陈旧写入防护)。
+        """
+        key, rec, err = self._resolve_manifest(
+            thread_id=thread_id, gate_id=gate_id, workflow_attempt_id=workflow_attempt_id
+        )
+        if err is not None:
+            return err
+        if str(rec.get("gate_nonce")) != str(expected_nonce):
+            return self._err(ERR_GATE_NONCE_STALE)
+        allowed = {
+            "phase", "verdict", "reason_code", "attempt_no", "max_attempts",
+            "reentry_count", "reentry_max", "session_ref", "preflight",
+            "expires_at", "checked_at", "available_actions", "blocker_platforms",
+            "required_platforms", "platform_urls",
+        }
+        for k, v in dict(patch or {}).items():
+            if k in allowed:
+                rec[k] = v
+        rec["updated_at"] = _utc_now()
+        self._manifests[key] = rec
+        self._persist_manifests()
+        return {"ok": True, "manifest": dict(rec)}
+
+    def rotate_gate_nonce(
+        self, *, thread_id: str, gate_id: str, workflow_attempt_id: str,
+        expected_nonce: str, attempt_no: int | None = None,
+    ) -> dict[str, Any]:
+        """轮换 nonce(新一轮 interrupt 前调用),可选同步 attempt_no。"""
+        key, rec, err = self._resolve_manifest(
+            thread_id=thread_id, gate_id=gate_id, workflow_attempt_id=workflow_attempt_id
+        )
+        if err is not None:
+            return err
+        if str(rec.get("gate_nonce")) != str(expected_nonce):
+            return self._err(ERR_GATE_NONCE_STALE)
+        rec["gate_nonce"] = secrets.token_urlsafe(24)
+        if attempt_no is not None:
+            rec["attempt_no"] = int(attempt_no)
+        rec["updated_at"] = _utc_now()
+        self._manifests[key] = rec
+        self._persist_manifests()
+        return {"ok": True, "manifest": dict(rec), "gate_nonce": rec["gate_nonce"]}
+
+    def mark_gate_terminal(
+        self, *, thread_id: str, gate_id: str, workflow_attempt_id: str,
+        expected_nonce: str, verdict: str, phase: str,
+    ) -> dict[str, Any]:
+        """标记 gate 终态(pass/cancelled/configuration_error)。"""
+        return self.update_gate_manifest(
+            thread_id=thread_id, gate_id=gate_id,
+            workflow_attempt_id=workflow_attempt_id,
+            expected_nonce=expected_nonce,
+            patch={"verdict": verdict, "phase": phase},
+        )
 
     # ---- 注册表持久化 ----
     def _load_registry(self) -> dict[str, dict[str, Any]]:
@@ -436,6 +579,11 @@ _DISPATCH: dict[str, str] = {
     "verify_login": "verify_login",
     "mark_state": "mark_state",
     "close": "close",
+    # Rev.2 gate manifest CAS API
+    "get_or_create_gate_manifest": "get_or_create_gate_manifest",
+    "update_gate_manifest": "update_gate_manifest",
+    "rotate_gate_nonce": "rotate_gate_nonce",
+    "mark_gate_terminal": "mark_gate_terminal",
 }
 
 

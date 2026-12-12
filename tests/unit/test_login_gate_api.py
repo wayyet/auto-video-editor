@@ -113,3 +113,55 @@ def test_resume_validation_ignores_other_checkpoints():
         value=True, checkpoint="①", pending_gates=[]
     )
     assert status is None and code == ""
+
+
+# ---- Rev.2: action 白名单分支校验 ----
+def _action_value(action, nonce="n-123"):
+    return {
+        "checkpoint": "login_gate",
+        "gate_id": "login_gate",
+        "gate_nonce": nonce,
+        "action": action,
+        "operator_label": "op",
+    }
+
+
+def test_retry_check_cancel_actions_pass_without_checks():
+    for action in ("retry_check", "retry_session", "retry_gate", "cancel"):
+        status, code = validate_login_gate_resume(
+            value=_action_value(action), checkpoint="login_gate",
+            pending_gates=[_gate_item()],
+        )
+        assert status is None and code == "", action
+
+
+def test_unknown_action_rejected_as_422():
+    status, code = validate_login_gate_resume(
+        value=_action_value("bogus"), checkpoint="login_gate",
+        pending_gates=[_gate_item()],
+    )
+    assert status == HTTP_BAD_REQUEST and code == "UNKNOWN_ACTION"
+
+
+def test_retry_action_with_check_fields_rejected():
+    v = _action_value("cancel")
+    v["checks"] = {p: [True] * 5 for p in CHAIN}
+    status, code = validate_login_gate_resume(
+        value=v, checkpoint="login_gate", pending_gates=[_gate_item()]
+    )
+    assert status == HTTP_BAD_REQUEST and code == "UNEXPECTED_CHECK_FIELDS"
+
+
+def test_available_actions_whitelist_filters_unknown_action():
+    """白名单只透传已知 action;未知值不进 UI,无法被点击提交。"""
+    from web.human_gate_payload import build_gate_view
+
+    item = _gate_item()
+    item["payload"]["available_actions"] = ["confirm", "cancel", "evil_action"]
+    item["payload"]["reason_code"] = "GATE_CHECK_ERROR_TIMEOUT"
+    item["payload"]["attempt_no"] = 2
+    view = build_gate_view(item, {})
+    assert view["available_actions"] == ["confirm", "cancel"]
+    assert view["reason_code"] == "GATE_CHECK_ERROR_TIMEOUT"
+    assert view["attempt_no"] == 2
+    assert "evil_action" not in str(view)

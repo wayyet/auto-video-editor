@@ -56,10 +56,11 @@ _QA = "storyline_qa_gate"
 _JOIN = "storyline_join"
 _SCOUT = "prewarm_subtitle_scout"
 _LG = "storyline_login_gate"  # 第14期:GC 与中文检索之间的登录人工关卡
+_WT_JOIN = "storyline_web_topic_join"  # 第14期 Rev.2:中文检索 join 屏障源
 
 STORYLINE_NODES: set[str] = {
     _LM, _WT, _WT_EN, _SS, _GAT, _UC, _FC, _GC, _GS, _STR,
-    _GV, _SB, _RTR, _TXT, _PTP, _PTAT, _QA, _JOIN, _LG,
+    _GV, _SB, _RTR, _TXT, _PTP, _PTAT, _QA, _JOIN, _LG, _WT_JOIN,
 }
 
 #: 素材主链 + 模板前置 + 检索并行 fan-out + 文案 fan-out + 约简后的单源链
@@ -73,9 +74,9 @@ _STORYLINE_NORMAL_EDGES_BASE: set[tuple[str, str]] = {
     (_SS, _UC),
     (_UC, _FC),
     (_GC, _STR),
-    # 第14期:登录人工关卡插在 GC 与中文检索之间(GC→LG→WT);屏障语义不变
+    # 第14期 Rev.2:登录人工关卡插在 GC 与中文检索之间(GC→LG⇒WT 条件路由);
+    # 屏障源改为 WT_JOIN(LG→WT / WT→LG / WT→WT_JOIN 均为条件路由,不在普通边快照内)
     (_GC, _LG),
-    (_LG, _WT),   # 2026-11-14 依赖约简阶段5:检索并行 fan-out
     (_GC, _WT_EN),  # 2026-11-20 第九期:英文线并行 fan-out(不进 GS 屏障,
     #   消费者经 [node_14, WT_EN]→node_15 与 [fork, WT_EN]→node_16a 两源屏障
     #   连接 —— 目标非 storyline_ 前缀,不在本快照范围,由 wiring 集成测试锁定)
@@ -89,7 +90,7 @@ _STORYLINE_NORMAL_EDGES_BASE: set[tuple[str, str]] = {
 #: BGM/转场/PTP 六源三道,2026-11-14 阶段1 缩并、阶段5 新增 GS 双源)
 _STORYLINE_BARRIERS_BASE: set[tuple[frozenset[str], str]] = {
     (frozenset({_RTR, _TXT}), _PTP),      # 2026-11-14 依赖约简阶段1:六源缩两源
-    (frozenset({_STR, _WT}), _GS),        # 2026-11-14 依赖约简阶段5:检索并行汇入
+    (frozenset({_STR, _WT_JOIN}), _GS),   # Rev.2:屏障源改为 search join
     (frozenset({_FC, _SCOUT}), _GC),      # 2026-11 节点调序:过滤与字幕侦察汇入分组
 }
 
@@ -99,7 +100,9 @@ _ALLOWED_BOUNDARY_EDGES: set[tuple[str, str]] = {(_SS, _SCOUT)}
 #: 其余 storyline 节点不得有条件路由;
 #: 2026-11-15 第六期 P1-1:assembly 前移后 JOIN 成功路由多一个 assembly 目标
 #: —— QC 开启时的默认档,_deterministic_flags fixture 固定 QC=True)
-_QA_CONDITIONAL_EXITS = {_GC, _JOIN}
+# Rev.2:LOGIN 有 cancel/config 的 END 出口 + 等待回自身;SEARCH 有回 gate 与 join 两路
+_LOGIN_CONDITIONAL_EXITS = {"__end__", _WT, _LG}
+_SEARCH_CONDITIONAL_EXITS = {_LG, _WT_JOIN}
 #: 边核验 R2 第二步:END 出口已删除(join 恒写出真值 plan)
 _JOIN_CONDITIONAL_EXITS = {"generate_draft", "assembly_discover_and_probe"}
 
@@ -172,11 +175,13 @@ def _assert_storyline_section(g, *, ai_on: bool) -> None:
     branch_sources = {
         src for src in getattr(g, "branches", {}) if src.startswith("storyline_")
     }
-    assert branch_sources == {_QA, _JOIN}, (
+    assert branch_sources == {_QA, _JOIN, _LG, _WT}, (
         f"storyline 条件路由源漂移:实际 {sorted(branch_sources)}"
     )
-    assert _conditional_targets(g, _QA) == _QA_CONDITIONAL_EXITS
+    assert _conditional_targets(g, _QA) == {_GC, _JOIN}
     assert _conditional_targets(g, _JOIN) == _JOIN_CONDITIONAL_EXITS
+    assert _conditional_targets(g, _LG) == _LOGIN_CONDITIONAL_EXITS
+    assert _conditional_targets(g, _WT) == _SEARCH_CONDITIONAL_EXITS
 
 
 @pytest.fixture(autouse=True)

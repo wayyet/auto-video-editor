@@ -35,6 +35,8 @@ _GV = "storyline_generate_voiceover"
 _SB = "storyline_select_bgm"
 _STR = "storyline_script_template_recommendation"
 _WT = "storyline_search_web_topic"
+_WT_JOIN = "storyline_web_topic_join"  # 第14期 Rev.2:中文检索 join 屏障源
+_LG = "storyline_login_gate"
 _RTR = "storyline_recommend_transition"
 _TXT = "storyline_recommend_text"
 _PTP = "storyline_plan_timeline_pro"
@@ -115,9 +117,9 @@ def test_template_rec_is_main_chain_node_before_generate_script() -> None:
     # 2026-11-14 阶段5:STR 不再有任何条件路由;但必须作为 GS 屏障源存在
     cond = _conditional_targets(g, _STR)
     assert cond == set(), f"STR 不应有条件路由,实际 {sorted(cond)}"
-    assert (frozenset({_STR, _WT}), _GS) in {
+    assert (frozenset({_STR, _WT_JOIN}), _GS) in {
         (frozenset(s), t) for s, t in getattr(g, "waiting_edges", set())
-    }, "STR 应是 [STR, WT]→GS 双源屏障的源"
+    }, "STR 应是 [STR, WT_JOIN]→GS 双源屏障的源(Rev.2)"
 
 
 def test_search_web_topic_runs_every_round_into_the_script_barrier() -> None:
@@ -129,24 +131,24 @@ def test_search_web_topic_runs_every_round_into_the_script_barrier() -> None:
     """
     g = _build()
     edges = _edge_pairs(g)
+    # Rev.2:login_gate / search_web_topic 均改为条件路由,普通入/出边为空。
     normal_ins = {s for s, t in edges if t == _WT}
     outs = {t for s, t in edges if s == _WT}
-    # 第14期:login_gate 插入 GC 与 search_web_topic 之间。search_web_topic 的
-    # 直接入边现在是 login_gate,而 login_gate 的入边是 GC —— 屏障语义不变。
-    assert normal_ins == {"storyline_login_gate"}, (
-        f"search_web_topic 入边应恰为 storyline_login_gate,实际 {sorted(normal_ins)}"
+    assert normal_ins == set(), (
+        f"search_web_topic 普通入边应为空(条件路由来自 gate),实际 {sorted(normal_ins)}"
     )
     assert ("storyline_group_clips", "storyline_login_gate") in edges, (
         "group_clips 应经 storyline_login_gate 进入检索"
     )
-    assert outs == set(), f"search_web_topic 不应有普通出边(以屏障源汇入 GS),实际 {sorted(outs)}"
-    # 检索节点不得再有任何条件路由挂点(条件路由已整体删除)
-    assert not any(
-        _WT in _conditional_targets(g, src) for src in getattr(g, "branches", {})
-    ), "search_web_topic 不应再作为条件目的地"
-    assert (frozenset({_STR, _WT}), _GS) in {
+    assert outs == set(), (
+        f"search_web_topic 不应有普通出边(经 join 汇入 GS),实际 {sorted(outs)}"
+    )
+    # Rev.2:条件目的地合法(login_gate → search;search → gate / join)
+    assert _conditional_targets(g, _LG) == {"__end__", _WT, _LG}
+    assert _conditional_targets(g, _WT) == {_LG, _WT_JOIN}
+    assert (frozenset({_STR, _WT_JOIN}), _GS) in {
         (frozenset(s), t) for s, t in getattr(g, "waiting_edges", set())
-    }, "search_web_topic 应是 [STR, WT]→GS 双源屏障的源"
+    }, "web_topic_join 应是 [STR, WT_JOIN]→GS 双源屏障的源(Rev.2)"
 
 
 # ---------------------------------------------------------------------------
@@ -219,14 +221,13 @@ def test_storyline_barrier_shapes_locked() -> None:
     storyline_barriers = {bt for bt in barriers if bt[0] and bt[1].startswith("storyline_")}
     assert storyline_barriers == {
         (frozenset({_RTR, _TXT}), _PTP),      # 2026-11-14 依赖约简:六源缩两源
-        (frozenset({_STR, _WT}), _GS),        # 2026-11-14 阶段5:检索并行汇入(每轮必跑)
+        (frozenset({_STR, _WT_JOIN}), _GS),   # Rev.2:屏障源改为 search join
         (
             frozenset({"storyline_filter_clips", "prewarm_subtitle_scout"}),
             _GC,
         ),
         (frozenset({_PTP, _GAT}), _PTAT),     # AI 开:基础时间线 + AI 转场
     }
-    # D10 语义更新(2026-11-14 阶段5):STR/WT 均为每轮必跑节点,合法作为
-    # [STR, WT]→GS 屏障源;「每轮并非必跑的节点不得进屏障」由 wiring 的
-    # CONDITIONAL_NODES 集合(现为空)与 D10 结构守卫用例持续锁定。
-    assert not ({_WT, _STR} - _barrier_sources(g)), "STR/WT 应都在屏障源里(阶段5)"
+    # D10 语义(Rev.2):STR / WT_JOIN 均为每轮必跑节点,合法作为 [STR, WT_JOIN]→GS 屏障源;
+    # WT 本身经条件路由可能回 gate,不再直接作屏障源。
+    assert not ({_WT_JOIN, _STR} - _barrier_sources(g)), "STR/WT_JOIN 应都在屏障源里(Rev.2)"

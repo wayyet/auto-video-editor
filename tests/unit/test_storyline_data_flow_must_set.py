@@ -13,6 +13,9 @@
   must(n) = 各触发集合的交集;汇合触发的集合 = 各来源的 must ∪ {来源} 的并集。
 - 每轮必跑集合:从重试回路起点 GC 出发,只沿「普通边」与「来源全部必到的屏障」能走到的节点。
   条件出口不算 —— 路由可能选别的出口,那条路径上的节点"有时跑有时不跑"(D10)。
+  第14期 Rev.2 例外:人工关卡 gate→search 与 search→web_topic_join 的前进分支是唯一通往
+  下游屏障的路径(其余出口为 END 或回 gate 复核),按普通前进边计入;gate 等待自环与
+  search→gate 回边按「同轮回路」切断。
 - 读取表(UPSTREAM_READS):节点代码里读取的上游产物(键 → 生产者)。其中 storyline_web_topic_artifact
   是软读取(缺失按"无检索参考"降级),但仍要求"先于 GS 完成",否则会读到上一轮的旧文档。
 """
@@ -43,6 +46,17 @@ _PTP = "storyline_plan_timeline_pro"
 _PTAT = "storyline_plan_timeline_ai_transition"
 _QA = "storyline_qa_gate"
 _JOIN = "storyline_join"
+_WT_JOIN = "storyline_web_topic_join"  # 第14期 Rev.2:中文检索屏障汇合点
+
+# 第14期 Rev.2 人工关卡回路。等待自环与 search 可恢复回边属于「同一轮内的等待/复核」,
+# 不是新一轮入口;做 DAG 必经集合求解时必须切断,否则会假报环。
+# 下面两项是 must_sets 里 triggers[src] 的「触发源元组」(条件出口每个出口一条)。
+_GATE_WAIT_SELF_TRIGGER = (_LG,)
+_GATE_REENTRY_TRIGGER = (_SW,)
+# gate pass → search、search 完成 → join 是各自节点的「唯一前进分支」;
+# gate 的其它出口是 END(下游屏障永不触发)或回 gate(有界复核后仍回到这里),
+# 因此每轮必跑分析按普通前进边处理,否则屏障 [STR, WT_JOIN]→GS 会误判缺源。
+_GATE_FORWARD_EDGES = ((_LG, _SW), (_SW, _WT_JOIN))
 
 #: 消费者 → {它读取的 state 键: [生产该键的节点]}。来源:各节点源码对 state.get(...) /
 #: _read_json_artifact(state, ...) / _read_groups / _read_media 的读取(2026-11-18,基线 e29dd26 逐节点核对)。
@@ -114,8 +128,15 @@ def must_sets(g) -> dict[str, set[str]]:
         for spec in named.values():
             for dst in (getattr(spec, "ends", None) or {}).values():
                 triggers.setdefault(dst, []).append((src,))
-    # 去掉唯一的回边 QA→GC(重试 = 新的一轮,不算本轮前置)
+    # 去掉唯一的跨轮回边 QA→GC(重试 = 新的一轮,不算本轮前置)
     triggers[_GC] = [tr for tr in triggers.get(_GC, []) if tr != (_QA,)]
+    # 第14期 Rev.2:人工关卡等待自环 / search 可恢复回边属于同一轮内复核,切断后
+    # login_gate 的本轮前置只由 GC 普通边决定,SW 的必经链仍含 GC→LG→SW。
+    triggers[_LG] = [
+        tr
+        for tr in triggers.get(_LG, [])
+        if tr not in (_GATE_WAIT_SELF_TRIGGER, _GATE_REENTRY_TRIGGER)
+    ]
 
     memo: dict[str, set[str]] = {START: set()}
 
@@ -155,12 +176,16 @@ def check_upstream_reads(g, *, ai_on: bool) -> list[str]:
 
 
 def unconditional_loop_nodes(g) -> set[str]:
-    """每轮必跑集合:从 GC 出发,只沿普通边与"来源全部必到"的屏障前进;条件出口不算。"""
+    """每轮必跑集合:从 GC 出发,只沿普通边与"来源全部必到"的屏障前进;条件出口不算。
+
+    第14期 Rev.2 例外见 _GATE_FORWARD_EDGES:gate→search / search→join 虽有条件路由,
+    但它们是通往 GS 屏障的唯一前进路径,另外的出口只有 END 与回 gate 复核。
+    """
     reached = {_GC}
     grew = True
     while grew:
         grew = False
-        for s, t in g.edges:
+        for s, t in list(g.edges) + list(_GATE_FORWARD_EDGES):
             if s in reached and t not in reached:
                 reached.add(t)
                 grew = True
@@ -245,15 +270,17 @@ def _m_ptat_only_ptp(g):
     g.add_edge(_PTP, _PTAT)
 
 
-def _m_gs_drop_sw(g):  # 阶段5 屏障丢掉检索来源:GS 读检索产物不再有结构保证
-    g.waiting_edges.discard(_find_wait(g, [_STR, _SW], _GS))
+def _m_gs_drop_sw(
+    g,
+):  # Rev.2:屏障丢掉 WT_JOIN(检索来源链),GS 读检索产物不再有结构保证
+    g.waiting_edges.discard(_find_wait(g, [_STR, _WT_JOIN], _GS))
     g.add_edge(_STR, _GS)
 
 
-def _m_gs_independent(g):  # 阶段5 屏障拆成两条独立边(OR 语义,不再"等齐")
-    g.waiting_edges.discard(_find_wait(g, [_STR, _SW], _GS))
+def _m_gs_independent(g):  # 屏障拆成两条独立边(OR 语义,不再"等齐")
+    g.waiting_edges.discard(_find_wait(g, [_STR, _WT_JOIN], _GS))
     g.add_edge(_STR, _GS)
-    g.add_edge(_SW, _GS)
+    g.add_edge(_WT_JOIN, _GS)
 
 
 def _m_ptp_independent(g):
@@ -280,7 +307,7 @@ _READ_MUTANTS = [
     ("RTR 改成 GC→RTR(丢掉 SB)", _m_rtr_from_gc),
     ("GAT 改成 GC→GAT(丢掉 RTR)", _m_gat_from_gc),
     ("PTAT 只等 PTP(丢掉 GAT)", _m_ptat_only_ptp),
-    ("GS 屏障丢掉 SW", _m_gs_drop_sw),
+    ("GS 屏障丢掉 WT_JOIN(检索来源链)", _m_gs_drop_sw),
     ("GS 屏障拆成两条独立边", _m_gs_independent),
     ("PTP 屏障拆成两条独立边", _m_ptp_independent),
 ]

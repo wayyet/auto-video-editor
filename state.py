@@ -334,6 +334,10 @@ class WorkflowState(TypedDict, total=False):
     # 只存可序列化审计数据(verdict/platform chain hash/session 脱敏 id/时间),
     # **不存**浏览器对象/Cookie/Lock/PID 以外的进程句柄。
     login_gate: NotRequired[Optional[dict]]
+    # 第14期 Rev.2:search→gate 有界再入标记(由 search 节点按 verify_human_gate
+    # 细分错误写入;graph._route_after_search_web_topic 读取)。NotRequired,
+    # 旧 checkpoint 缺字段时 .get 默认不回 gate。
+    login_gate_reentry: NotRequired[Optional[dict]]
     # 2026-11-20 第九期:reach-mcp 英文检索产物(独立节点,审查修订版 §4.2)。
     # 清除语义(审查 P0-04):_last_wins 对 None 保持旧值,**空字符串 tombstone
     # 才能清除旧引用**;读侧统一经 _read_json_artifact(空值安全返回 None)。

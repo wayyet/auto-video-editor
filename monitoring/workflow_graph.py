@@ -275,10 +275,20 @@ _NODE_META: dict[str, dict[str, Any]] = {
         "group": "storyline_media",
         "description": "auto 链起点(START 直连);解析/导入源视频素材",
     },
+    "storyline_login_gate": {
+        "name": "登录态人工确认",
+        "group": "storyline_media",
+        "description": "第14期 Rev.2:中文检索前的 fail-closed 人工关卡;预检未通过/无法判定时 interrupt 等待人工确认,复核通过后放行检索,取消或配置错误显式终态",
+    },
     "storyline_search_web_topic": {
         "name": "网页话题检索",
         "group": "storyline_media",
-        "description": "与模板推荐并行(group_clips 之后每轮必跑):WEB_TOPIC 关闭或构造不出检索词时节点内软跳过;产物经 web_research 独立上下文进入 generate_script",
+        "description": "登录关卡通过后由 gate 放行(第14期 Rev.2);WEB_TOPIC 关闭或构造不出检索词时节点内软跳过;gate 异常有界回 gate,正常路径经 web_topic_join 屏障进入 generate_script",
+    },
+    "storyline_web_topic_join": {
+        "name": "中文检索屏障汇合",
+        "group": "storyline_media",
+        "description": "第14期 Rev.2:中文检索完成信号,与模板推荐组成 [STR, WT_JOIN] 屏障汇入文案生成;gate 取消/配置错误/未通过时不触发",
     },
     "storyline_search_web_topic_en": {
         "name": "海外话题检索",
@@ -399,8 +409,13 @@ _EDGE_LABELS: dict[tuple[str, str], str] = {
     # (2026-11-10:load_media → search_media「已配检索源」旁路已随检索素材节点移除删除;
     #  load_media → search_web_topic 并行旁支已随前置化阶段3 拆除,条件路由移到 group_clips 之后)
     ("storyline_load_media", "storyline_split_shots"): "主干",
-    ("storyline_group_clips", "storyline_search_web_topic"): "每轮(与模板推荐并行)",
-    ("storyline_search_web_topic", "storyline_generate_script"): "检索→文案",
+    ("storyline_group_clips", "storyline_login_gate"): "每轮(登录前置门禁)",
+    ("storyline_login_gate", "storyline_search_web_topic"): "pass→允许检索",
+    ("storyline_login_gate", "storyline_login_gate"): "等待/复核→继续挂起",
+    ("storyline_login_gate", "__end__"): "取消或配置错误→显式终态",
+    ("storyline_search_web_topic", "storyline_login_gate"): "gate 异常→有界回关卡",
+    ("storyline_search_web_topic", "storyline_web_topic_join"): "检索完成→屏障汇合",
+    ("storyline_web_topic_join", "storyline_generate_script"): "与模板推荐等齐→文案",
     ("storyline_split_shots", "storyline_understand_clips"): "主干",
     ("storyline_split_shots", "prewarm_subtitle_scout"): "字幕侦察预热旁支",
     ("storyline_filter_clips", "storyline_group_clips"): "列表 fan-in(与字幕侦察预热汇合)",

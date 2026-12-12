@@ -34,6 +34,7 @@ _GC = "storyline_group_clips"
 _LG = "storyline_login_gate"  # 第14期 Phase 3:GC→LG→SW,登录门禁每轮必跑
 _STR = "storyline_script_template_recommendation"
 _SW = "storyline_search_web_topic"
+_WT_JOIN = "storyline_web_topic_join"  # 第14期 Rev.2:中文检索屏障汇合点
 _SW_EN = "storyline_search_web_topic_en"
 _GS = "storyline_generate_script"
 _GV = "storyline_generate_voiceover"
@@ -60,6 +61,7 @@ _TARGETS: dict[str, tuple[object, str]] = {
     _LG: (graph_module, "storyline_login_gate_node"),
     _STR: (graph_module, "storyline_script_template_recommendation_node"),
     _SW: (graph_module, "storyline_search_web_topic_node"),
+    _WT_JOIN: (graph_module, "_storyline_web_topic_join_node"),
     _SW_EN: (graph_module, "storyline_search_web_topic_en_node"),
     _GS: (graph_module, "storyline_generate_script_node"),
     _GV: (graph_module, "storyline_generate_voiceover_node"),
@@ -120,7 +122,9 @@ _CONSUMES = {
 }
 
 #: 每轮必跑的回路节点(SW_EN 由 GC 并行 fan-out,每轮必跑)
-_LOOP_BASE = [_GC, _LG, _STR, _SW, _SW_EN, _GS, _GV, _TXT, _SB, _RTR, _PTP, _QA]
+_LOOP_BASE = [
+    _GC, _LG, _STR, _SW, _WT_JOIN, _SW_EN, _GS, _GV, _TXT, _SB, _RTR, _PTP, _QA,
+]
 _ONCE = [_LM, _SS, _UC, _FC, _SCOUT]
 
 
@@ -164,6 +168,8 @@ class _Harness:
                 return {"storyline_qa_route_signal": "storyline_qa_done"}
             if name == _JOIN:
                 return {"storyline_plan": {"clips": [1]}}
+            if name == _WT_JOIN:  # 屏障汇合点:只留痕,不写消费产物
+                return {}
             if name == _SW and not self.web:  # 软跳过:不写产物,只照常返回
                 return {}
             assert key is not None, f"桩 {name} 没有产出键"

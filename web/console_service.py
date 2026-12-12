@@ -1380,8 +1380,18 @@ _AI_CONTENT_MAX_CUES = 500
 #: 单文本字段截断上限(字符)
 _AI_CONTENT_MAX_TEXT = 2000
 
-#: web_topic 产物状态取值域(能力层三态 + 节点层 cache_hit 复用改写)
-_WEB_TOPIC_STATUSES = ("ok", "cache_hit", "no_results", "failed")
+#: web_topic 产物状态取值域(能力层三态 + 节点层 cache_hit 复用改写)。
+#: 第14期 Rev.2:登录关卡等待/阻断占位状态必须被识别,不能误显示为"等待生成"。
+_WEB_TOPIC_STATUSES = (
+    "ok", "cache_hit", "no_results", "failed",
+    "waiting_login", "blocked_by_login_gate", "cancelled",
+)
+#: 登录关卡状态 → 01 卡展示说明(§6.3)
+_WEB_TOPIC_GATE_REASON = {
+    "waiting_login": "等待你完成登录确认 · 请前往创建台处理",
+    "blocked_by_login_gate": "登录关卡阻止检索 · 请到创建台重试或终止",
+    "cancelled": "已取消(用户终止)",
+}
 
 # 英文线(2026-11-20 第九期):英文节点**每轮必写产物**(含 skipped),所以
 # skipped 直接来自产物 status;文件缺失时的证据链用英文线专属标签。
@@ -1585,7 +1595,11 @@ def _web_topic_section(
                 "reason": f"检索产物状态无法识别: {status!r}",
             }
         reason = None
-        if status == "failed":
+        if status in _WEB_TOPIC_GATE_REASON:
+            reason = _WEB_TOPIC_GATE_REASON[status]
+            if isinstance(doc.get("reason_code"), str):
+                reason += f"({doc['reason_code'][:40]})"
+        elif status == "failed":
             reason = _clamp_str(doc.get("message"), 300) or "检索执行失败"
         elif status == "no_results":
             reason = "检索完成,搜索引擎未返回结果"

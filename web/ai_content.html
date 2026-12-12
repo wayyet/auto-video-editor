@@ -262,6 +262,12 @@
           }
         } else if (sec.status === "ok" || sec.status === "cache_hit") {
           rows.push(el("div", { class: "hint", text: "检索完成,未返回结果条目。" }));
+        } else if (sec.status === "waiting_login") {
+          rows.push(el("div", { class: "hint", text: "等待你完成登录确认 · 请前往创建台处理。" }));
+        } else if (sec.status === "blocked_by_login_gate") {
+          rows.push(el("div", { class: "hint", text: "登录关卡阻止检索,未发起检索。" }));
+        } else if (sec.status === "cancelled") {
+          rows.push(el("div", { class: "hint", text: "已取消(用户终止)。" }));
         }
         // 2026-11-20 审查阶段5:MC 回退 Bing 时明示回退与原因(不能只显示
         // 「Bing(MediaCrawler 回退)」而隐藏失败细节;数据来自后端已脱敏限长)

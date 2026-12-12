@@ -26,6 +26,7 @@ def test_login_gate_registered_and_compiles():
 def test_only_wt_in_edge_replaced():
     edges = {(e.source, e.target) for e in _graph().edges}
     assert ("storyline_group_clips", "storyline_login_gate") in edges
+    # Rev.2:login_gate → search 改为条件路由(分支仍登记在 edges 中)
     assert ("storyline_login_gate", "storyline_search_web_topic") in edges
     # 旧直连必须消失
     assert ("storyline_group_clips", "storyline_search_web_topic") not in edges
@@ -38,9 +39,34 @@ def test_str_wt_barrier_preserved():
         "storyline_script_template_recommendation",
         "storyline_generate_script",
     ) in edges
-    assert ("storyline_search_web_topic", "storyline_generate_script") in edges
+    # Rev.2:屏障源改为 web_topic_join,search 不再直连 GS
+    assert ("storyline_web_topic_join", "storyline_generate_script") in edges
+    assert ("storyline_search_web_topic", "storyline_generate_script") not in edges
     # login_gate 不得进入 GS 屏障
     assert ("storyline_login_gate", "storyline_generate_script") not in edges
+
+
+def test_gate_cancel_and_config_do_not_enter_search(monkeypatch):
+    """P0-07:gate cancel/config 路由到 END,不得进 search。"""
+    import config
+    from graph import _route_after_login_gate
+
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_HUMAN_GATE", "required")
+    assert _route_after_login_gate({"login_gate": {"verdict": "cancelled"}}) == "__end__"
+    assert _route_after_login_gate({"login_gate": {"verdict": "configuration_error"}}) == "__end__"
+    assert _route_after_login_gate({"login_gate": {"verdict": "pass"}}) == "storyline_search_web_topic"
+    # 等待态不静默放行
+    assert _route_after_login_gate({"login_gate": {"verdict": "pending"}}) == "storyline_login_gate"
+
+
+def test_search_gate_expired_routes_back_to_gate():
+    """P0-08:GATE_EXPIRED 回 gate 而非 join;普通结果到 join。"""
+    from graph import _route_after_search_web_topic
+
+    assert _route_after_search_web_topic(
+        {"login_gate_reentry": {"required": True, "reason_code": "GATE_EXPIRED"}}
+    ) == "storyline_login_gate"
+    assert _route_after_search_web_topic({}) == "storyline_web_topic_join"
 
 
 def test_english_line_still_parallel():

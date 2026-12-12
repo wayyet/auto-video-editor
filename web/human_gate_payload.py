@@ -58,6 +58,19 @@ _FALLBACK_META = {
 }
 
 
+_LOGIN_ACTIONS = frozenset(
+    {"confirm", "retry_check", "retry_session", "retry_gate", "cancel"}
+)
+
+
+def _as_nonneg_int(raw: Any) -> int:
+    try:
+        value = int(raw or 0)
+        return value if value >= 0 else 0
+    except (ValueError, TypeError):
+        return 0
+
+
 def _as_path_str(raw: Any) -> str | None:
     if raw is None or not str(raw).strip():
         return None
@@ -184,6 +197,27 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
             }
         else:
             gate["preflight"] = {"verdict": "", "results": []}
+        # Rev.2:展示 reason_code / 平台状态摘要 / 轮次 / 可用动作(全部白名单+清洗)
+        gate["reason_code"] = str(payload.get("reason_code") or "")[:60]
+        gate["phase"] = str(payload.get("phase") or "")[:40]
+        gate["attempt_no"] = _as_nonneg_int(payload.get("attempt_no"))
+        gate["max_attempts"] = _as_nonneg_int(payload.get("max_attempts"))
+        available = payload.get("available_actions")
+        gate["available_actions"] = [
+            str(a) for a in available
+            if isinstance(a, str) and a in _LOGIN_ACTIONS
+        ] if isinstance(available, list) else []
+        blockers = payload.get("blocker_platforms")
+        gate["blocker_platforms"] = [
+            str(p) for p in blockers
+            if isinstance(p, str) and p in PLATFORM_URLS
+        ] if isinstance(blockers, list) else []
+        # 平台状态行:仅服务端白名单平台,字段限长
+        gate["platform_states"] = {
+            str(r.get("platform")): str(r.get("state") or "")[:24]
+            for r in (gate.get("preflight", {}).get("results") or [])
+            if isinstance(r, dict) and str(r.get("platform") or "") in PLATFORM_URLS
+        }
         # 不展示草稿路径等无关字段(登录关卡无草稿)
         gate["draft_paths"] = []
         gate["draft_dirs"] = []

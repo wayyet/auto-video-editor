@@ -67,6 +67,53 @@ _NON_REUSABLE_ERROR_CODES = frozenset({"LOGIN_GATE_FAILED", "LOGIN_CHECK_ERROR"}
 # 产物四态(能力层 _result 的取值域);cache_hit 复用时结构校验以此为有效域。
 _KNOWN_STATUSES = ("ok", "no_results", "failed", "cache_hit")
 
+# 第14期 Rev.2:gate 细分错误码 → 是否可回 gate 重试(§4.7 路由表)。
+# GATE_CHAIN_MISMATCH / GATE_CONFIGURATION_ERROR 不可恢复,不得无限循环;
+# GATE_MODE_UNAVAILABLE 属配置异常,同样不得回 gate。
+_GATE_ERROR_RECOVERABLE = frozenset({
+    "GATE_EXPIRED",
+    "GATE_NOT_PASSED",
+    "GATE_UNAVAILABLE",
+    "GATE_RECHECK_FAILED",
+})
+
+
+def _gate_error_code(reason: str) -> str:
+    """把 verify_human_gate 返回的细分码归一为产物 error_code。"""
+    code = str(reason or "GATE_NOT_PASSED").strip().upper()
+    return code if code.startswith("GATE_") else "GATE_NOT_PASSED"
+
+
+def _reentry_marker(reason: str, count: int, max_count: int) -> dict:
+    """search→gate 再入标记;超限后 required=False,停在等待态不进文案。"""
+    recoverable = _gate_error_code(reason) in _GATE_ERROR_RECOVERABLE
+    return {
+        "required": bool(recoverable and count < max_count),
+        "reason_code": _gate_error_code(reason),
+        "reentry_count": int(count),
+        "reentry_max": int(max_count),
+        "exceeded": bool(recoverable and count >= max_count),
+    }
+
+
+def _gate_blocked_doc(*, reason: str, engine: str, request_hash: str) -> dict:
+    """统一 gate 阻断产物(§7.3):明确 waiting_login/blocked_by_login_gate,不伪装搜索结果。"""
+    code = _gate_error_code(reason)
+    return {
+        "schema_version": 1,
+        "artifact_type": "search_web_topic",
+        "status": "blocked_by_login_gate",
+        "blocked_by": "login_gate",
+        "error_code": code,
+        "gate_error": reason,
+        "provider": engine,
+        "requested_provider": engine,
+        "search_web_topic": [],
+        "preview_urls": [],
+        "request_hash": request_hash,
+        "message": f"登录关卡阻止检索:{reason};未发起检索,等待人工处理。",
+    }
+
 # 开关关闭 / 检索词为空时的固定标签(2026-11-14 依赖约简阶段5)。
 SKIPPED_STATUS_TAG = "storyline_search_web_topic_skipped"
 
@@ -272,20 +319,29 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
 
         _gate_err = verify_human_gate(state, platform_chain=platform_chain)
         if _gate_err is not None:
-            _gate_doc = {
-                "status": "failed",
-                "error_code": "LOGIN_GATE_FAILED",
-                "gate_error": _gate_err,
-                "provider": engine,
-                "message": (
-                    "登录人工关卡未通过或已过期,拒绝检索: " + _gate_err
-                ),
-            }
+            _code = _gate_error_code(_gate_err)
+            _gate_doc = _gate_blocked_doc(
+                reason=_gate_err, engine=engine, request_hash=""
+            )
+            # Rev.2 P0-10:必须实际写文件(此前只返回路径字符串,缺产物)
+            out_path.write_text(
+                json.dumps(_gate_doc, ensure_ascii=False, default=str), encoding="utf-8"
+            )
             emit_web_topic_business_result(
                 "storyline_search_web_topic", _gate_doc, message=_gate_err
             )
+            # Rev.2 P0-08:可恢复 gate 错误有界回 gate;超限停在等待态不进文案
+            _prev = state.get("login_gate_reentry") or {}
+            _count = int(_prev.get("reentry_count") or 0) + 1 if str(
+                _prev.get("reason_code") or ""
+            ) == _code else 1
+            _reentry = _reentry_marker(
+                _gate_err, _count, int(getattr(config, "STORYLINE_LOGIN_GATE_REENTRY_MAX", 2))
+            )
+            _emit_monitor_event("登录关卡阻断检索", detail={"reason_code": _code})
             return {
                 "storyline_web_topic_artifact": str(out_path),
+                "login_gate_reentry": _reentry,
                 "error_log": append_error(
                     state,
                     node_kind="search_web_topic",
@@ -325,12 +381,25 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             )
         except Exception as e:  # noqa: BLE001
             # 预检基础设施异常(会话无法打开等):fail-closed,不进 cache/检索
-            emit_web_topic_business_result(
-                "storyline_search_web_topic",
-                {"status": "failed", "error_code": "LOGIN_GATE_FAILED", "provider": engine},
-                message=type(e).__name__,
+            # Rev.2 P0-10:必须实际写产物;P0-05:会话异常归一为可恢复 gate 错误
+            _open_doc = _gate_blocked_doc(
+                reason="GATE_SESSION_UNAVAILABLE", engine=engine,
+                request_hash=request_hash,
             )
+            out_path.write_text(
+                json.dumps(_open_doc, ensure_ascii=False, default=str), encoding="utf-8"
+            )
+            emit_web_topic_business_result(
+                "storyline_search_web_topic", _open_doc, message=type(e).__name__
+            )
+            _prev = state.get("login_gate_reentry") or {}
+            _count = int(_prev.get("reentry_count") or 0) + 1
             return {
+                "storyline_web_topic_artifact": str(out_path),
+                "login_gate_reentry": _reentry_marker(
+                    "GATE_SESSION_UNAVAILABLE", _count,
+                    int(getattr(config, "STORYLINE_LOGIN_GATE_REENTRY_MAX", 2)),
+                ),
                 "error_log": [
                     *list(state.get("error_log", []) or []),
                     f"[storyline:search_web_topic] LOGIN_GATE_FAILED(preflight open): {e!r}",
@@ -439,16 +508,24 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         if mc_run_context and mc_run_context.get("session"):
             with contextlib.suppress(Exception):
                 mc_run_context["session"].close()
+        _failed_doc = {
+            "schema_version": 1,
+            "status": "failed",
+            "error_code": "TOOL_EXECUTION_FAILED",
+            "provider": engine,
+            "requested_provider": engine,
+            "search_web_topic": [],
+            "request_hash": request_hash,
+            "message": type(e).__name__,
+        }
+        out_path.write_text(
+            json.dumps(_failed_doc, ensure_ascii=False, default=str), encoding="utf-8"
+        )
         emit_web_topic_business_result(
-            "storyline_search_web_topic",
-            {
-                "status": "failed",
-                "error_code": "TOOL_EXECUTION_FAILED",
-                "provider": engine,
-            },
-            message=type(e).__name__,
+            "storyline_search_web_topic", _failed_doc, message=type(e).__name__
         )
         return {
+            "storyline_web_topic_artifact": str(out_path),
             "error_log": [
                 *list(state.get("error_log", []) or []),
                 f"[storyline:search_web_topic] TOOL_EXECUTION_FAILED: {e!r}",

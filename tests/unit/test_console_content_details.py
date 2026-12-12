@@ -296,6 +296,33 @@ class TestHappyPath:
         assert body["status"] == "invalid"
         assert "weird" in body["reason"]
 
+    # ---- 第14期 Rev.2:等待登录占位状态(§6.3 / P0-09) ----
+    def test_web_topic_waiting_login_shows_waiting_not_pending(self, ai_env):
+        doc = {
+            "schema_version": 1,
+            "artifact_type": "search_web_topic",
+            "status": "waiting_login",
+            "blocked_by": "login_gate",
+            "reason_code": "GATE_CHECK_ERROR_TIMEOUT",
+            "results": [],
+        }
+        make_task(ai_env, TID, storyline={"search_web_topic.json": doc})
+        body = _get(TID).json()["web_topic"]
+        assert body["status"] == "waiting_login"
+        assert "登录确认" in body["reason"]
+        assert "GATE_CHECK_ERROR_TIMEOUT" in body["reason"]
+
+    def test_web_topic_blocked_and_cancelled_statuses(self, ai_env):
+        for status, keyword in (
+            ("blocked_by_login_gate", "阻止检索"),
+            ("cancelled", "取消"),
+        ):
+            doc = {"schema_version": 1, "status": status, "search_web_topic": []}
+            make_task(ai_env, TID, storyline={"search_web_topic.json": doc})
+            body = _get(TID).json()["web_topic"]
+            assert body["status"] == status
+            assert keyword in body["reason"]
+
 
 # ---------------------------------------------------------------------------
 # web_topic 无产物证据链(文件缺失 ≠ 未生成)
