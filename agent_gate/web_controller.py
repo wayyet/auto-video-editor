@@ -514,7 +514,14 @@ def _status_summary(record: dict[str, Any]) -> dict[str, Any]:
     return service.status_summary(mb, thread_id=str(record["thread_id"]))
 
 
-def _resume_values(record: dict[str, Any], checkpoint: str | None, value: Any) -> dict[str, Any]:
+def _resume_values(
+    record: dict[str, Any], checkpoint: str | None, value: Any
+) -> tuple[str, dict[str, Any]]:
+    """解析本次恢复的(checkpoint, mailbox 载荷)。
+
+    返回**服务端实际挂起的 checkpoint**,调用方必须把该值继续向下传:
+    草稿守卫与恢复载荷都以它为准,不能只保留客户端最初传入的 ``None``。
+    """
     st = _status_summary(record)
     interrupts = list(st.get("interrupts") or [])
     known = [str(i.get("checkpoint")) for i in interrupts if i.get("checkpoint")]
@@ -524,12 +531,12 @@ def _resume_values(record: dict[str, Any], checkpoint: str | None, value: Any) -
             raise GateControlError(
                 f"checkpoint 不在当前挂起列表，可用:{known}", status_code=409
             )
-        return {asked: value}
+        return asked, {asked: value}
     if len(known) != 1:
         raise GateControlError(
             "存在多个或零个人工关卡，请明确指定 checkpoint", status_code=409
         )
-    return {known[0]: value}
+    return known[0], {known[0]: value}
 
 
 def _spawn_resume_drive(
@@ -538,6 +545,7 @@ def _spawn_resume_drive(
     *,
     mode: str,
     resume_file: Path | None,
+    resume_values: dict[str, Any] | None,
     continue_after_failure: bool,
     checkpoint: str | None,
     value: Any,
@@ -573,6 +581,11 @@ def _spawn_resume_drive(
         elif draft_guard is not None:
             guard_result = draft_guard(tid)
         elif mode == "retry":
+            guard_result = cs._resume_draft_guard(tid, allow_missing_draft=True)
+        elif str(checkpoint or "").strip() == "login_gate":
+            # P0-02:登录关卡在剪映草稿产生**之前**执行。这里不是"跳过守卫",
+            # 而是让共用守卫物理扫描 staging/正式草稿库:确认无本任务产物才按
+            # 产草稿前失败放行;找到草稿照常全量校验;目录不可读 fail-closed。
             guard_result = cs._resume_draft_guard(tid, allow_missing_draft=True)
         else:
             guard_result = cs._resume_draft_guard(tid)
@@ -610,6 +623,10 @@ def _spawn_resume_drive(
             except OSError:
                 pass
         spawn = popen or subprocess.Popen
+        # P0-06:resume mailbox 只在**全部前置校验通过后**才写 —— 守卫/Postgres/
+        # launcher 失败时不得留下看似已受理的有效载荷。
+        if resume_file is not None:
+            atomic_write_json(resume_file, dict(resume_values or {}))
         try:
             with log_path.open("ab") as log_file:
                 proc = spawn(
@@ -622,6 +639,12 @@ def _spawn_resume_drive(
                     **cs._process_group_kwargs(),
                 )
         except Exception as e:
+            if resume_file is not None:
+                # 启动失败:作废本次 mailbox,避免"请求已受理"的假象
+                try:
+                    resume_file.unlink(missing_ok=True)
+                except OSError:
+                    pass
             raise GateControlError(f"恢复 drive 进程启动失败:{e}", status_code=500) from e
 
         record.update(
@@ -680,16 +703,16 @@ def resume_run(
     st = _status_summary(record)
     state = str(st.get("worker_state") or "")
     if state == "waiting_human":
-        values = _resume_values(record, checkpoint, value)
+        resolved_checkpoint, values = _resume_values(record, checkpoint, value)
         resume_file = _gate_root(record) / "resume.json"
-        atomic_write_json(resume_file, values)
         return _spawn_resume_drive(
             task_dir,
             record,
             mode="resume",
             resume_file=resume_file,
+            resume_values=values,
             continue_after_failure=False,
-            checkpoint=checkpoint,
+            checkpoint=resolved_checkpoint,
             value=value,
             popen=popen,
             pg_check=pg_check,
@@ -702,6 +725,7 @@ def resume_run(
             record,
             mode="retry",
             resume_file=None,
+            resume_values=None,
             continue_after_failure=True,
             checkpoint=None,
             value=None,
@@ -731,6 +755,7 @@ def attach_run(
         record,
         mode="attach",
         resume_file=None,
+        resume_values=None,
         continue_after_failure=False,
         checkpoint=None,
         value=None,

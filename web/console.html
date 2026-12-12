@@ -265,6 +265,8 @@
 
       <div id="resumeBox">
         <div id="resumeText"></div>
+        <!-- P1:错误在当前面板顶部显著展示(422 载荷 / 409 状态变化 / 503 服务不可达) -->
+        <div id="resumeErrBanner" role="alert" style="display:none;margin:6px 0;padding:6px 8px;border-radius:4px;border:1px solid #c62828;background:rgba(198,40,40,.08);font-size:12px;line-height:1.5;color:#b71c1c"></div>
         <div id="gateCards" style="margin-top:8px"></div>
         <div class="params" style="margin-top:8px">
           <label id="checkpointField">关卡(留空=唯一挂起时自动匹配)<input id="resumeCheckpoint" spellcheck="false" placeholder="① / ②" /></label>
@@ -1288,7 +1290,7 @@
       const tid = liveThreadId;
       if (!tid) return;
       resumeText.textContent = "工作流已暂停在人工关卡,等待人工处理(正常状态,不是失败)。";
-      resumeErr.textContent = "";
+      showResumeError("");
       resumeNote.textContent = "";
       resumeBox.classList.add("active");
       try {
@@ -1321,14 +1323,22 @@
     }
     // 第14期:login_gate 专用渲染状态(控件 → 结构化 resume value)
     let loginGateMeta = null;
-    // Rev.2:服务端下发的可用动作白名单(前端只展示这些动作,不自行扩展授权)
+    const resumeErrBanner = $("resumeErrBanner");
+    function showResumeError(message) {
+      const text = String(message || "");
+      resumeErr.textContent = text;
+      if (!resumeErrBanner) return;
+      resumeErrBanner.textContent = text;
+      resumeErrBanner.style.display = text ? "" : "none";
+    }
+    // Rev.2/P0-07:动作严格来自服务端白名单;字段缺失或空数组一律不开放动作,
+    // 绝不回退成默认集合(否则终态/异常态会显示本不允许的动作)。
     function loginActions(g) {
-      const allow = Array.isArray(g.available_actions) && g.available_actions.length
-        ? g.available_actions : ["confirm", "retry_check", "retry_session", "cancel"];
+      const allow = Array.isArray(g.available_actions) ? g.available_actions : [];
       return new Set(allow);
     }
     const LOGIN_ACTION_LABELS = {
-      confirm: "我已完成登录,继续验证",
+      confirm: "确认恢复(服务端复核登录)",
       retry_check: "重新检测登录态",
       retry_session: "重启登录会话",
       retry_gate: "重新开始登录确认",
@@ -1338,7 +1348,9 @@
       const card = document.createElement("fieldset");
       card.style.cssText = "margin:6px 0;padding:8px;border:1px solid var(--st-wait);border-radius:6px";
       const required = Array.isArray(g.required_platforms) ? g.required_platforms : [];
-      const items = Array.isArray(g.checklist_items) ? g.checklist_items : [];
+      const schema = Number(g.checklist_schema_version || 1);
+      // P0-09:仅 v1 存量任务渲染五项勾选;v2 新任务不再要求人工勾选
+      const items = schema >= 2 ? [] : (Array.isArray(g.checklist_items) ? g.checklist_items : []);
       const urls = g.platform_urls || {};
       const pf = g.preflight || {};
       // 平台状态行(服务端白名单,已清洗)
@@ -1371,6 +1383,13 @@
           checks +
           `</div>`;
       }
+      const actions = [...loginActions(g)];
+      const actionsHtml = actions.length
+        ? actions.map((a) =>
+            `<button class="btn lg-action" type="button" data-lg-action="${esc(a)}" ` +
+            `style="margin-right:6px;margin-top:4px">${esc(LOGIN_ACTION_LABELS[a] || a)}</button>`
+          ).join("")
+        : `<div class="hint" style="margin-top:6px">当前关卡没有可用操作:请刷新状态,或先检查浏览器会话与服务状态。</div>`;
       card.innerHTML =
         `<legend><label style="cursor:pointer">` +
         `<input type="radio" name="gateRadio" value="login_gate" ${single ? "checked" : ""} /> ` +
@@ -1378,27 +1397,27 @@
         `<span class="hint">${esc(g.node || "")}</span></legend>` +
         (g.instructions ? `<div>${esc(g.instructions)}</div>` : "") +
         `<div class="hint" style="margin-top:4px">${esc(g.action_hint || "")}</div>` +
+        `<div class="hint" style="margin-top:4px">` +
+        (schema >= 2
+          ? "人工勾选已取消;点击确认后,服务端将在同一浏览器会话中复核所有平台登录状态。"
+          : "旧任务(schema v1):仍需逐项勾选后提交。") +
+        `</div>` +
         metaRow +
         rows +
         `<div style="margin-top:6px">` +
-        `<label>操作员标识(自报)<input class="lg-operator" maxlength="120" placeholder="operator" /></label>` +
+        `<label>操作员(仅审计,可留空)<input class="lg-operator" maxlength="120" placeholder="operator" value="${esc(g.operator_label || "operator")}" /></label>` +
         `<label>操作备注<textarea class="lg-note" maxlength="1000" rows="2" placeholder="已逐页检查,快手已完成扫码"></textarea></label>` +
         `</div>` +
-        `<div class="lg-actions" style="margin-top:8px">` +
-        [...loginActions(g)].map((a) =>
-          `<button class="btn lg-action" type="button" data-lg-action="${esc(a)}" ` +
-          `style="margin-right:6px;margin-top:4px">${esc(LOGIN_ACTION_LABELS[a] || a)}</button>`
-        ).join("") +
-        `</div>`;
+        `<div class="lg-actions" style="margin-top:8px">` + actionsHtml + `</div>`;
       return card;
     }
 
-    // Rev.2:每种动作构造专属载荷;非 confirm 动作不携带 checks/confirmed。
-    let loginGateAction = "confirm";
+    // Rev.2/P0-09:v1 才带 checks/confirmed;v2 只提交 checkpoint/gate_id/nonce/action。
     function buildLoginGateResumeValue(action) {
       if (!loginGateMeta) return { ok: false, error: "登录关卡载荷未就绪" };
-      const act = action || loginGateAction || "confirm";
+      const act = action || "confirm";
       const required = Array.isArray(loginGateMeta.required_platforms) ? loginGateMeta.required_platforms : [];
+      const schema = Number(loginGateMeta.checklist_schema_version || 1);
       const value = {
         checkpoint: "login_gate",
         gate_id: loginGateMeta.gate_id || "login_gate",
@@ -1407,27 +1426,79 @@
         operator_label: (gateCards.querySelector(".lg-operator")?.value || "").trim(),
         operator_note: gateCards.querySelector(".lg-note")?.value || "",
       };
-      if (act === "confirm") {
+      if (act === "confirm" && schema < 2) {
         const checks = {};
         for (const p of required) checks[p] = [];
         gateCards.querySelectorAll(".lg-check").forEach((el) => {
           const p = el.dataset.platform, i = parseInt(el.dataset.index, 10);
           if (checks[p] && Number.isInteger(i)) checks[p][i] = el.checked;
         });
+        const missing = Object.keys(checks).some((p) => (checks[p] || []).some((v) => v !== true));
+        if (missing) return { ok: false, error: "旧任务仍需逐项勾选全部五项检查" };
         value.confirmed = required.slice();
         value.checks = checks;
       }
-      if (!value.operator_label) return { ok: false, error: "请先填写操作员标识" };
       return { ok: true, value };
+    }
+
+    // P1-01:动作按钮点击即提交(不再"先选后提交"的二义语义)
+    async function submitLoginGateAction(action, sourceBtn) {
+      const tid = liveThreadId;
+      if (!tid) { showResumeError("尚未选择任务"); return; }
+      const parsed = buildLoginGateResumeValue(action);
+      if (!parsed.ok) { showResumeError(parsed.error); return; }
+      const btns = [...gateCards.querySelectorAll(".lg-action")];
+      btns.forEach((b) => { b.disabled = true; });
+      showResumeError("");
+      resumeNote.textContent = "已提交,等待服务端受理…";
+      try {
+        const resp = await postJson(CONSOLE_API_PATHS.resumeRun(tid), {
+          checkpoint: "login_gate",
+          value: parsed.value,
+        });
+        resumeNote.textContent =
+          `已受理(attempt=${esc(resp?.attempt_id || "-")}),正在恢复。` +
+          `202 只表示受理;最终是否通过以服务端同会话复核结果为准。`;
+        resumeBox.classList.remove("active");
+        resumeGuidanceShown = false;
+        runMeta.textContent = "执行状态:恢复已提交,等待执行事件…";
+      } catch (err) {
+        const code = Number(err?.code || 0);
+        const msg = err?.message || "恢复提交失败";
+        showResumeError(
+          code === 409
+            ? `${msg}\n关卡状态或 nonce 已变化,已重新读取关卡;请确认最新状态后再操作(不会自动重试)。`
+            : code === 503
+            ? `${msg}\n服务端/数据库暂不可达,请先检查服务状态。`
+            : msg
+        );
+        // 409 只刷新关卡(nonce),绝不自动重放用户动作
+        if (code === 409) await reloadGateCards();
+      } finally {
+        btns.forEach((b) => { b.disabled = false; });
+        if (sourceBtn) sourceBtn.disabled = false;
+      }
+    }
+
+    async function reloadGateCards() {
+      const tid = liveThreadId;
+      if (!tid) return;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.gates(tid), { headers: { Accept: "application/json" } });
+        if (r.ok) {
+          const data = await r.json();
+          renderGateCards(data.gates || [], data.common_note || "");
+        }
+      } catch (e) { /* 刷新失败保留当前面板 */ }
     }
 
     function renderGateCards(gates, commonNote) {
       gateCards.innerHTML = "";
       loginGateMeta = null;
-      loginGateAction = "confirm";
+      showResumeError("");
       if (!gates.length) return;
       const single = gates.length === 1;
-      // 登录关卡专用:每个平台五项勾选 + 操作员字段;放行值由控件构造。
+      // 登录关卡专用:平台状态 + 登录入口 + 服务端授权动作(v2 无勾选)
       const loginGates = gates.filter((g) => g && g.gate_kind === "login_gate");
       if (loginGates.length === 1) {
         loginGateMeta = loginGates[0];
@@ -1437,7 +1508,7 @@
         resumeValue.style.display = "none";
         checkpointField.style.display = "none";
         resumeNote.textContent =
-          "逐平台完成登录并勾选五项检查后点击「继续运行」;服务端会在同一会话复核认证。";
+          "动作按钮点击即提交;服务端在提交时会校验关卡 nonce 与动作白名单。";
         return;
       }
       const frag = document.createElement("div");
@@ -1496,18 +1567,15 @@
         ? "已自动选中唯一挂起关卡;确认恢复只继续工作流,不会自动完成剪辑。"
         : "存在多个挂起关卡:请点击选择要恢复的那一道,再确认恢复。";
       gateCards.querySelectorAll("input[name=gateRadio]").forEach((el) => {
-        el.addEventListener("change", () => { resumeCheckpoint.value = el.value; resumeErr.textContent = ""; });
+        el.addEventListener("change", () => { resumeCheckpoint.value = el.value; showResumeError(""); });
       });
     }
     gateCards.addEventListener("click", async (ev) => {
-      // Rev.2:登录关卡动作按钮 → 记录所选动作(再由「继续运行」提交专属载荷)
+      // P1-01:登录关卡动作按钮**点击即提交**(207:不再需要"再点一次继续运行")
       const actionBtn = ev.target.closest("[data-lg-action]");
       if (actionBtn) {
-        loginGateAction = actionBtn.dataset.lgAction || "confirm";
-        gateCards.querySelectorAll(".lg-action").forEach((b) => {
-          b.style.outline = b === actionBtn ? "2px solid var(--st-wait)" : "";
-        });
-        resumeErr.textContent = "";
+        ev.preventDefault();
+        await submitLoginGateAction(actionBtn.dataset.lgAction || "confirm", actionBtn);
         return;
       }
       // P1-7:同时处理"打开草稿目录"与"打开 assembly 报告/预览目录"两类按钮,
@@ -1522,7 +1590,7 @@
         const data = await postJson(CONSOLE_API_PATHS.openDraftDir(tid), { draft: kind });
         resumeNote.textContent = `已在系统文件管理器打开: ${data.opened || ""}`;
       } catch (e) {
-        resumeErr.textContent = e && e.message ? e.message : "打开草稿目录失败";
+        showResumeError(e && e.message ? e.message : "打开草稿目录失败");
       } finally {
         btn.disabled = false;
       }
@@ -1541,24 +1609,32 @@
     btnResume.addEventListener("click", async () => {
       const tid = liveThreadId;
       if (!tid) return;
-      // 第14期:login_gate 用五项勾选控件构造结构化放行值(服务端强校验为准)。
-      const isLoginGate = resumeCheckpoint.value.trim() === "login_gate";
-      const parsed = isLoginGate
-        ? buildLoginGateResumeValue(loginGateAction)
-        : parseResumeValue(resumeValue.value);
-      if (!parsed.ok) { resumeErr.textContent = parsed.error; return; }
+      // 登录关卡:通用「确认恢复」等价于点击 confirm 动作(v2 无勾选)
+      if (resumeCheckpoint.value.trim() === "login_gate") {
+        await submitLoginGateAction("confirm", btnResume);
+        return;
+      }
+      const parsed = parseResumeValue(resumeValue.value);
+      if (!parsed.ok) { showResumeError(parsed.error); return; }
       btnResume.disabled = true;
-      resumeErr.textContent = "";
+      showResumeError("");
       try {
-        await postJson(CONSOLE_API_PATHS.resumeRun(tid), {
+        const resp = await postJson(CONSOLE_API_PATHS.resumeRun(tid), {
           checkpoint: resumeCheckpoint.value.trim() || null,
           value: parsed.value,
         });
         resumeBox.classList.remove("active");
         resumeGuidanceShown = false;
         runMeta.textContent = "执行状态:恢复已提交,等待执行事件…";
+        resumeNote.textContent = `已受理(attempt=${esc(resp?.attempt_id || "-")}),正在恢复。`;
       } catch (err) {
-        resumeErr.textContent = err && err.message ? err.message : "恢复提交失败";
+        const code = Number(err?.code || 0);
+        showResumeError(
+          code === 409
+            ? `${err?.message || "关卡状态已变化"}\n已重新读取关卡,请确认最新状态后再操作。`
+            : (err?.message || "恢复提交失败")
+        );
+        if (code === 409) await reloadGateCards();
       } finally {
         btnResume.disabled = false;
       }
@@ -1618,7 +1694,7 @@
       btnResumeRun.disabled = true;
       try {
         const resp = await postJson(CONSOLE_API_PATHS.resumeRun(tid), { checkpoint: null, value: true });
-        resumeErr.textContent = "";
+        showResumeError("");
         // P0-06(2026-11-18):202 = 受理而非执行成功;attempt_id 与服务端
         // resumes[] 审计、CLI 日志([resume] attempt=…)一一对应。
         runMeta.textContent = `执行状态:重试已受理${resp && resp.attempt_id ? `(attempt=${resp.attempt_id})` : ""},等待执行事件…`;

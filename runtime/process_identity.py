@@ -15,17 +15,20 @@ fail-closed 原则:非法参数、不支持的平台或读取失败返回 ``None
 
 from __future__ import annotations
 
+import contextlib
 import ctypes
 import os
 import sys
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Any, Optional, Sequence
 
 _PROC_ROOT = Path("/proc")
 _WINDOWS_MAX_PATH = 32768
 _MAX_PID = 0xFFFFFFFF
 
-__all__ = ["get_process_identity", "process_matches", "get_process_group_id"]
+__all__ = [
+    "get_process_identity", "process_matches", "get_process_group_id", "pid_alive",
+]
 
 
 def _validated_pid(pid: object) -> int:
@@ -108,6 +111,74 @@ def process_matches(
         return all(marker in command_text for marker in markers)
     except Exception:  # noqa: BLE001 — 不匹配或无法判断都不得放行
         return False
+
+
+def pid_alive(pid: object) -> Optional[bool]:
+    """粗粒度探活:``True`` 存活 / ``False`` 确定不存在 / ``None`` 无法判断。
+
+    供锁持有者存活检测使用:只有 ``False`` 才允许回收孤儿锁;``None``(权限
+    不足、平台不支持、参数非法)一律按"仍存活"保守处理,避免误删活锁。
+    """
+    try:
+        pid_int = _validated_pid(pid)
+    except (ValueError, TypeError):
+        return None
+    if os.name == "nt":
+        return _windows_pid_alive(pid_int)
+    if sys.platform.startswith("linux"):
+        return _posix_pid_alive(pid_int)
+    return None
+
+
+def _posix_pid_alive(pid: int) -> Optional[bool]:
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return None
+    except OSError:
+        return None
+
+
+def _windows_pid_alive(pid: int) -> Optional[bool]:
+    """OpenProcess + WaitForSingleObject(0) 判断进程是否仍在运行。
+
+    - 进程不存在(ERROR_INVALID_PARAMETER) → False;
+    - 权限不足打不开 → None(保守,不回收);
+    - 打开成功 → 用等待句柄判断:已退出 False / 仍运行 True / 调用失败 None。
+    """
+    from ctypes import wintypes
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+
+    process_query_limited_information = 0x1000
+    synchronize = 0x00100000
+    handle = kernel32.OpenProcess(
+        process_query_limited_information | synchronize, False, pid
+    )
+    if not handle:
+        error = ctypes.get_last_error()
+        if error == 87:  # ERROR_INVALID_PARAMETER — 通常意味着 PID 不存在
+            return False
+        return None  # 权限不足(5)等:无法判断
+    try:
+        result = kernel32.WaitForSingleObject(handle, 0)
+        if result == 0x102:  # WAIT_TIMEOUT(258) — 仍在运行
+            return True
+        if result == 0:  # WAIT_OBJECT_0 — 已退出
+            return False
+        return None  # WAIT_FAILED(0xFFFFFFFF)等
+    finally:
+        with contextlib.suppress(Exception):
+            kernel32.CloseHandle(handle)
 
 
 def get_process_group_id(pid: int) -> int | None:

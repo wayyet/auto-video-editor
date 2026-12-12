@@ -25,6 +25,7 @@
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -53,6 +54,7 @@ ERR_INVALID_TOKEN = "SESSION_IDENTITY_MISMATCH"
 ERR_SESSION_NOT_FOUND = "SESSION_NOT_FOUND"
 ERR_PROFILE_OCCUPIED = "PROFILE_OWNER_CONFLICT"
 ERR_BACKEND_FAILED = "SESSION_BACKEND_FAILED"
+ERR_CDP_BUSY = "CDP_LOCK_BUSY"
 ERR_EXPIRED = "SESSION_EXPIRED"
 ERR_UNKNOWN_COMMAND = "UNKNOWN_COMMAND"
 # Rev.2 gate manifest CAS 错误码
@@ -82,7 +84,17 @@ def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
         json.dump(payload, fh, ensure_ascii=False, sort_keys=True, default=str)
         fh.flush()
         os.fsync(fh.fileno())
-    os.replace(str(tmp), str(path))
+    # Windows 上目标文件偶发被别的进程短暂打开,os.replace 会抛 PermissionError;
+    # 短暂重试,避免某个管家被一次文件占用冲突打死(多管家过渡期风险)。
+    last_error: Optional[OSError] = None
+    for attempt in range(5):
+        try:
+            os.replace(str(tmp), str(path))
+            return
+        except PermissionError as exc:
+            last_error = exc
+            time.sleep(0.01 * (attempt + 1))
+    raise last_error  # type: ignore[misc]
 
 
 def _read_json(path: Path) -> Optional[dict[str, Any]]:
@@ -90,6 +102,75 @@ def _read_json(path: Path) -> Optional[dict[str, Any]]:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def _instance_lock_path(state_dir: Path) -> Path:
+    return Path(state_dir) / "supervisor.instance.lock"
+
+
+def _acquire_instance_lock(state_dir: Path) -> Optional[tuple[Path, str]]:
+    """单实例独占锁:拿到返回 (锁路径, token);已有存活管家返回 None。
+
+    - O_CREAT|O_EXCL 原子创建,内容记 PID + token;
+    - 锁已存在时读 PID:存活 → 认定已有管家,放弃本次启动;
+      确认死亡 → 删旧锁重试一次(F4 孤儿管家残留自愈)。
+    - 无法判断(PID None/权限问题)保守放弃,绝不并发 serve。
+    """
+    path = _instance_lock_path(state_dir)
+    with contextlib.suppress(OSError):
+        path.parent.mkdir(parents=True, exist_ok=True)
+    token = f"pid={os.getpid()} token={uuid.uuid4().hex}"
+    for _ in (1, 2):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(token + "\n")
+            return path, token
+        except FileExistsError:
+            # 锁内容为纯文本 pid=... token=...,单独解析
+            try:
+                raw = path.read_text(encoding="utf-8")
+            except OSError:
+                return None
+            import re as _re
+            match = _re.search(r"\bpid=(\d+)", raw)
+            holder_pid = int(match.group(1)) if match else None
+            if holder_pid is not None:
+                from runtime.process_identity import pid_alive
+                # 同 PID 或确认存活/无法判断都视为管家仍在,不抢占;
+                # 只有确认死亡(或锁内容无有效 PID)才回收。
+                if holder_pid == os.getpid() or pid_alive(holder_pid) is not False:
+                    return None
+            with contextlib.suppress(OSError):
+                path.unlink()
+            continue
+        except OSError:
+            return None
+    return None
+
+
+def _release_instance_lock(lock: Optional[tuple[Path, str]]) -> None:
+    """仅当锁内容仍是自己写入的 token 时才释放,避免误删他人锁。"""
+    if lock is None:
+        return
+    path, token = lock
+    with contextlib.suppress(OSError):
+        if token in path.read_text(encoding="utf-8"):
+            path.unlink()
+
+
+def _archive_request(req_path: Path, processed_dir: Path) -> None:
+    """把已处理请求移入归档目录,避免被下一轮/新进程重复执行。
+
+    同名冲突时加进程号后缀,保证不覆盖保留旧审计记录;任何失败都保守地
+    留在原处(由 done 集合保证本进程不重复处理)。
+    """
+    with contextlib.suppress(OSError):
+        processed_dir.mkdir(parents=True, exist_ok=True)
+        target = processed_dir / req_path.name
+        if target.exists():
+            target = processed_dir / f"{req_path.stem}.{os.getpid()}{req_path.suffix}"
+        os.replace(str(req_path), str(target))
 
 
 class SessionBackend:
@@ -277,6 +358,8 @@ class SessionSupervisor:
             "reentry_count", "reentry_max", "session_ref", "preflight",
             "expires_at", "checked_at", "available_actions", "blocker_platforms",
             "required_platforms", "platform_urls",
+            # P0-09:checklist schema 版本与勾选项(新任务 v2 写空数组)
+            "checklist_schema_version", "checklist_items",
         }
         for k, v in dict(patch or {}).items():
             if k in allowed:
@@ -366,7 +449,8 @@ class SessionSupervisor:
     def create_or_get(self, *, thread_id: str, gate_id: str,
                       platform_chain: list[str], headless: bool,
                       cdp_port: int, save_root: str,
-                      identity_token: Optional[str] = None) -> dict[str, Any]:
+                      identity_token: Optional[str] = None,
+                      allow_rebuild: bool = False) -> dict[str, Any]:
         key = self._key(thread_id, gate_id)
         rec = self._registry.get(key)
         if rec is not None:
@@ -386,8 +470,9 @@ class SessionSupervisor:
                     "profile_id": rec["profile_id"],
                     "browser_pid": rec["browser_pid"],
                 }
-            if rec["state"] == STATE_CLOSED:
-                # 明确关闭后不允许同 key 自动重建（避免绕过人工/TTL 规则）。
+            if rec["state"] == STATE_CLOSED and not allow_rebuild:
+                # 明确关闭后默认不允许同 key 自动重建（避免绕过人工/TTL 规则）。
+                # 人工显式点"重启登录会话"时 allow_rebuild=True,允许重建。
                 return self._err(ERR_PROFILE_OCCUPIED)
 
         # 单一 session_id 生成点：backend 与注册表必须持有同一个 id，
@@ -403,6 +488,56 @@ class SessionSupervisor:
             )
         except Exception as exc:  # noqa: BLE001  后端异常统一结构化
             return self._err(ERR_BACKEND_FAILED, message=f"{type(exc).__name__}")
+        if not isinstance(started, dict) or started.get("ok") is False:
+            # P0-04:启动失败/未通过健康探测 —— 绝不登记 ready/process_alive=true,
+            # 但要留下 unavailable 记录 + 结构化失败原因,供 UI 与诊断读取。
+            failure = dict(started) if isinstance(started, dict) else {}
+            code = str(failure.get("failure_code") or "")
+            if failure.get("lock_busy") or code == "SESSION_LOCK_BUSY":
+                err_code = ERR_SESSION_BUSY
+            elif failure.get("cdp_lock_busy") or code == "CDP_LOCK_BUSY":
+                err_code = ERR_CDP_BUSY
+            else:
+                err_code = str(failure.get("error") or ERR_BACKEND_FAILED)
+            diag = {
+                k: failure.get(k)
+                for k in (
+                    "failure_category",
+                    "failure_code",
+                    "phase",
+                    "returncode",
+                    "stderr_tail",
+                    "cdp_port",
+                    "lock_busy",
+                    "cdp_lock_busy",
+                    "health",
+                )
+                if failure.get(k) not in (None, "", [], {})
+            }
+            self._registry[key] = {
+                "schema_version": 1,
+                "session_id": session_id,
+                "thread_id": thread_id,
+                "gate_id": gate_id,
+                "state": STATE_UNAVAILABLE,
+                "platform_chain": list(platform_chain),
+                "profile_id": _short_id(save_root),
+                "browser_pid": 0,
+                "process_alive": False,
+                "launch_count": 1,
+                "identity_token": "",
+                "owner_pid": self.owner_pid,
+                "created_at": _utc_now(),
+                "expires_at": None,
+                "last_error": str(err_code)[:120],
+                "failure": diag,
+            }
+            self._persist()
+            return self._err(
+                err_code,
+                message=str(failure.get("message") or "session backend not ready"),
+                **diag,
+            )
         # 后端若显式返回 session_id，以注册表生成为准，避免两者不一致。
         rec = {
             "schema_version": 1,
@@ -446,14 +581,48 @@ class SessionSupervisor:
         if identity_token is not None and identity_token != rec["identity_token"]:
             return None, self._err(ERR_INVALID_TOKEN)
         if rec["state"] in (STATE_EXPIRED, STATE_UNAVAILABLE, STATE_CLOSED):
-            return None, self._err(ERR_EXPIRED if rec["state"] == STATE_EXPIRED else ERR_PROFILE_OCCUPIED)
+            code = (
+                ERR_EXPIRED if rec["state"] == STATE_EXPIRED
+                else str(rec.get("last_error") or ERR_PROFILE_OCCUPIED)
+            )
+            return None, self._err(
+                code,
+                message=str(rec.get("last_error") or ""),
+                **(rec.get("failure") or {}),
+            )
         health = self.backend.health(session_id=session_id)
-        if not health.get("process_alive") or not health.get("cdp_connected"):
+        problems: list[str] = []
+        if not health.get("process_alive"):
+            problems.append("process_alive=false")
+        if health.get("ipc_ok") is False:
+            problems.append("ipc_ok=false")
+        if health.get("cdp_connected") is False:
+            problems.append("cdp_connected=false")
+        if health.get("browser_context_usable") is False:
+            problems.append("browser_context_usable=false")
+        if problems:
             rec["process_alive"] = False
             rec["state"] = STATE_UNAVAILABLE
-            rec["last_error"] = ERR_BACKEND_FAILED
+            rec["last_error"] = str(
+                health.get("failure_code") or ERR_BACKEND_FAILED
+            )[:120]
+            rec["failure"] = {
+                k: health.get(k)
+                for k in (
+                    "failure_category",
+                    "failure_code",
+                    "phase",
+                    "returncode",
+                    "stderr_tail",
+                )
+                if health.get(k) not in (None, "", [], {})
+            }
             self._persist()
-            return None, self._err(ERR_BACKEND_FAILED)
+            return None, self._err(
+                ERR_BACKEND_FAILED,
+                message=";" .join(problems),
+                **rec["failure"],
+            )
         return rec, None
 
     def open_platform_tabs(self, *, thread_id, gate_id, session_id,
@@ -525,8 +694,12 @@ class SessionSupervisor:
         return {"ok": True, "closed": True}
 
     @staticmethod
-    def _err(code: str, *, message: str = "") -> dict[str, Any]:
-        return {"ok": False, "error": code, "message": message[:300]}
+    def _err(code: str, *, message: str = "", **extra: Any) -> dict[str, Any]:
+        payload = {"ok": False, "error": code, "message": message[:300]}
+        # P0-04:失败诊断(失败码/阶段/returncode/脱敏 stderr)随错误一起透传,
+        # 前端可区分"锁被占用"与"账号未登录";不写入 Cookie/token/Profile 路径。
+        payload.update({k: v for k, v in extra.items() if v not in (None, "", [], {})})
+        return payload
 
 
 def _dt_now_plus(seconds: int) -> str:
@@ -590,49 +763,70 @@ _DISPATCH: dict[str, str] = {
 def serve_forever(*, mailbox_dir: Path, state_dir: Path, backend: SessionBackend,
                   session_ttl_s: int = 1800, max_iterations: Optional[int] = None,
                   stop_file: Optional[Path] = None) -> None:
-    """独立进程主循环：扫描 requests → 调用 supervisor → 写 responses。"""
+    """独立进程主循环：扫描 requests → 调用 supervisor → 写 responses。
+
+    F4:同名 state_dir 只允许一个存活 serve 实例;已有管家时本进程直接退出,
+    杜绝"两个管家各持一份内存状态轮流覆盖文件"。
+    """
     mailbox_dir = Path(mailbox_dir)
+    state_dir = Path(state_dir)
     req_dir = mailbox_dir / "requests"
     resp_dir = mailbox_dir / "responses"
     req_dir.mkdir(parents=True, exist_ok=True)
     resp_dir.mkdir(parents=True, exist_ok=True)
-    supervisor = SessionSupervisor(
-        state_dir=state_dir, backend=backend, session_ttl_s=session_ttl_s
-    )
-    done: set[str] = set()
-    iteration = 0
-    while True:
-        iteration += 1
-        if max_iterations is not None and iteration > max_iterations:
-            return
-        if stop_file is not None and stop_file.exists():
-            return
-        for req_path in sorted(req_dir.glob("*.json")):
-            request_id = req_path.stem
-            if request_id in done:
-                continue
-            req = _read_json(req_path)
-            if req is None:
-                continue
-            command = str(req.get("command") or "")
-            payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
-            method = _DISPATCH.get(command)
-            if method is None:
-                response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=command)
-            else:
-                try:
-                    response = getattr(supervisor, method)(**payload)
-                except TypeError as exc:
-                    response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=str(exc)[:200])
-                except Exception as exc:  # noqa: BLE001
-                    response = SessionSupervisor._err(ERR_BACKEND_FAILED, message=type(exc).__name__)
-            _atomic_write(resp_dir / f"{request_id}.json", {
-                "protocol_version": PROTOCOL_VERSION,
-                "request_id": request_id,
-                **response,
-            })
-            done.add(request_id)
-        time.sleep(0.02)
+    instance_lock = _acquire_instance_lock(state_dir)
+    if instance_lock is None:
+        return  # 已有存活管家:不启动第二个 serve
+    try:
+        supervisor = SessionSupervisor(
+            state_dir=state_dir, backend=backend, session_ttl_s=session_ttl_s
+        )
+        # F3 修复:请求处理后从 requests/ 移走(归档到 processed/),新管家启动时
+        # 只看到"尚未处理"的请求,不再重放几天前的 create_or_get 等副作用操作。
+        # 归档保留审计轨迹,不直接删除;_read_json 损坏的文件也移走避免永久卡循环。
+        processed_dir = req_dir / "processed"
+        with contextlib.suppress(OSError):
+            processed_dir.mkdir(parents=True, exist_ok=True)
+        done: set[str] = set()
+        iteration = 0
+        while True:
+            iteration += 1
+            if max_iterations is not None and iteration > max_iterations:
+                return
+            if stop_file is not None and stop_file.exists():
+                return
+            for req_path in sorted(req_dir.glob("*.json")):
+                request_id = req_path.stem
+                if request_id in done:
+                    continue
+                req = _read_json(req_path)
+                if req is None:
+                    _archive_request(req_path, processed_dir)
+                    done.add(request_id)
+                    continue
+                command = str(req.get("command") or "")
+                payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
+                method = _DISPATCH.get(command)
+                if method is None:
+                    response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=command)
+                else:
+                    try:
+                        response = getattr(supervisor, method)(**payload)
+                    except TypeError as exc:
+                        response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=str(exc)[:200])
+                    except Exception as exc:  # noqa: BLE001
+                        response = SessionSupervisor._err(ERR_BACKEND_FAILED, message=type(exc).__name__)
+                _atomic_write(resp_dir / f"{request_id}.json", {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    **response,
+                })
+                # 先写响应再归档请求:调用方凭 response 文件取结果,请求移走不影响它。
+                _archive_request(req_path, processed_dir)
+                done.add(request_id)
+            time.sleep(0.02)
+    finally:
+        _release_instance_lock(instance_lock)
 
 
 def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
@@ -654,6 +848,32 @@ def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
 
     mailbox_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(parents=True, exist_ok=True)
+
+    # F4:ping 5 秒无应答 ≠ 管家已死。管家可能正卡在最长 420 秒的会话启动里,
+    # 单线程无暇回 ping。此时若实例锁的持有者仍存活,绝不 Popen 第二个管家,
+    # 而是继续等待;否则第二个管家会重放请求并覆盖状态(F3/F4 事故链)。
+    lock_path = _instance_lock_path(state_dir)
+    if lock_path.exists():
+        import re as _re
+        from runtime.process_identity import pid_alive
+        try:
+            raw = lock_path.read_text(encoding="utf-8")
+        except OSError:
+            raw = ""
+        match = _re.search(r"\bpid=(\d+)", raw)
+        holder = int(match.group(1)) if match else None
+        if holder is not None and holder != os.getpid():
+            alive = pid_alive(holder)
+            if alive is not False:  # 存活或无法判断:保守认定管家仍在,不重复启动
+                busy_deadline = time.monotonic() + max(timeout_s, 30.0)
+                while time.monotonic() < busy_deadline:
+                    pong = client.call("ping", {})
+                    if pong.get("ok") and pong.get("pong"):
+                        return client
+                    time.sleep(0.2)
+                # 管家仍忙:返回 client,让上层请求按 IPC 超时归一化,由关卡挂起等人
+                return client
+
     cmd = [
         sys.executable, "-m", "login_gate.session_supervisor", "serve",
         "--mailbox-dir", str(mailbox_dir),

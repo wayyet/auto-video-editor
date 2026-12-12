@@ -175,6 +175,40 @@ def test_cdp_lock_fresh_busy_not_stolen(tmp_path: Path) -> None:
     assert mc.acquire_cdp_lock(tmp_path, 9222, stale_seconds=300) is None
 
 
+# ---- F5:孤儿锁(持有者已死)立即回收,存活/无法判断仍忙碌 ------------------
+def test_cdp_lock_dead_holder_is_reclaimed_immediately(
+    tmp_path: Path, monkeypatch
+) -> None:
+    lock = mc.acquire_cdp_lock(tmp_path, 9222, stale_seconds=7200)
+    assert lock is not None
+    # 持有者改为必然不存在的 PID,但锁是"新鲜"的(未超 stale_seconds)
+    lock.write_text("pid=4294967294 acquired_at=20261213_001246\n", encoding="utf-8")
+    monkeypatch.setattr("runtime.process_identity.pid_alive", lambda pid: False)
+    reacquired = mc.acquire_cdp_lock(tmp_path, 9222, stale_seconds=7200)
+    assert reacquired is not None, "持有者已死的孤儿锁必须立即回收"
+
+
+def test_named_lock_dead_holder_is_reclaimed_immediately(
+    tmp_path: Path, monkeypatch
+) -> None:
+    held = mc._acquire_named_lock(tmp_path, "session.lock", 7200, "holder")
+    assert held is not None
+    held.write_text("pid=4294967294 token=old acquired_at=1\n", encoding="utf-8")
+    monkeypatch.setattr("runtime.process_identity.pid_alive", lambda pid: False)
+    again = mc._acquire_named_lock(tmp_path, "session.lock", 7200, "new")
+    assert again is not None, "会话锁持有者已死必须立即回收"
+    assert "token=new" in again.read_text(encoding="utf-8")
+
+
+def test_lock_holder_unknown_never_reclaimed(tmp_path: Path, monkeypatch) -> None:
+    lock = mc.acquire_cdp_lock(tmp_path, 9222, stale_seconds=7200)
+    assert lock is not None
+    lock.write_text("pid=4294967294 acquired_at=20261213_001246\n", encoding="utf-8")
+    # pid_alive 返回 None(权限不足/无法判断) → 保守保留,不回收
+    monkeypatch.setattr("runtime.process_identity.pid_alive", lambda pid: None)
+    assert mc.acquire_cdp_lock(tmp_path, 9222, stale_seconds=7200) is None
+
+
 # ---------------------------------------------------------------------------
 # search_notes(错误分类 / 脱敏 / 数据最小化 / 互斥)
 # ---------------------------------------------------------------------------

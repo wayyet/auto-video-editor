@@ -605,6 +605,34 @@ def sweep_stale_runs(save_root: Path, ttl_days: int = MC_RAW_TTL_DAYS) -> int:
 
 
 # ---------------------------------------------------------------------------
+# 锁持有者存活检测(第14期 F5):孤儿锁立即回收,不必等 stale_seconds
+# ---------------------------------------------------------------------------
+def _lock_holder_pid(lock_path: Path) -> Optional[int]:
+    """从锁文件内容解析持有者 PID;格式异常/不可读返回 None。"""
+    try:
+        text = lock_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    match = re.search(r"\bpid=(\d+)", text)
+    if not match:
+        return None
+    try:
+        pid = int(match.group(1))
+    except ValueError:
+        return None
+    return pid if 0 < pid <= 0xFFFFFFFF else None
+
+
+def _lock_holder_dead(lock_path: Path) -> bool:
+    """持有者已确认死亡才返回 True;无法判断或与本进程同 PID 一律保守不回收。"""
+    pid = _lock_holder_pid(lock_path)
+    if pid is None or pid == os.getpid():
+        return False
+    from runtime.process_identity import pid_alive
+    return pid_alive(pid) is False
+
+
+# ---------------------------------------------------------------------------
 # CDP 端口互斥锁(P1-04):同机同端口只允许一个 MC 任务
 # ---------------------------------------------------------------------------
 def acquire_cdp_lock(
@@ -631,6 +659,11 @@ def acquire_cdp_lock(
             pass
         except OSError:
             return None  # 锁目录不可写等环境问题:宁可放弃也不并发
+        # F5:持有者进程已死 → 立即回收孤儿锁,不等 stale_seconds。
+        if _lock_holder_dead(lock_path):
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
+            continue
         try:
             if time.time() - lock_path.stat().st_mtime > stale_seconds:
                 with contextlib.suppress(OSError):
@@ -667,6 +700,11 @@ def _acquire_named_lock(
             pass
         except OSError:
             return None
+        # F5:持有者进程已死 → 立即回收孤儿锁,不等 stale_seconds。
+        if _lock_holder_dead(lock_path):
+            with contextlib.suppress(OSError):
+                lock_path.unlink()
+            continue
         try:
             if time.time() - lock_path.stat().st_mtime > stale_seconds:
                 with contextlib.suppress(OSError):

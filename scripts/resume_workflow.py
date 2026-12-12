@@ -523,12 +523,27 @@ async def _resume_async_impl(args: argparse.Namespace) -> int:
         # 阶段 3(人工关卡与剪映草稿导入):恢复前文件安全门禁。
         # dry-run 不受影响(只读);真实恢复前要求剪映已关闭 + 草稿可解析,
         # 通过时把人工修改后草稿的 SHA-256 打到 stderr 供审计留档。
-        from draft_ops.draft_lock import assert_resume_ready
+        # P0-03(2026-12-12):login_gate 在草稿产生前执行 —— 复用共用守卫的
+        # allow_missing_draft=True(物理扫描 staging/正式库,确认无产物才放行);
+        # ①/② 保持原来的严格 assert_resume_ready,不因本次改动放宽。
+        if str(matched.get("checkpoint") or "") == "login_gate":
+            from web.gate_state import resume_guard_from_values
 
-        guard = assert_resume_ready(
-            (snapshot.values or {}).get("draft_path"),
-            require_jianying_closed=not args.allow_jianying_running,
-        )
+            guard = resume_guard_from_values(
+                dict(snapshot.values or {}),
+                thread_id,
+                require_jianying_closed=not args.allow_jianying_running,
+                allow_missing_draft=True,
+            )
+            if guard.get("note"):
+                print(f"[resume] 草稿守卫: {guard['note']}", file=sys.stderr)
+        else:
+            from draft_ops.draft_lock import assert_resume_ready
+
+            guard = assert_resume_ready(
+                (snapshot.values or {}).get("draft_path"),
+                require_jianying_closed=not args.allow_jianying_running,
+            )
         for name, sha in (guard.get("hashes") or {}).items():
             print(f"[resume] sha256[{name}]={sha}", file=sys.stderr)
         if not guard["ok"]:

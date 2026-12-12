@@ -20,6 +20,7 @@ from nodes.storyline.node_login_gate import (  # noqa: E402
     ACTION_RETRY_GATE,
     ACTION_RETRY_SESSION,
     CHECKLIST_ITEMS,
+    CHECKLIST_SCHEMA_VERSION,
     CHECKPOINT,
     CLASS_ALL_LOGGED_IN,
     CLASS_AUTH_REQUIRED,
@@ -117,11 +118,38 @@ def test_manifest_and_payload_checkpoint():
     assert m["gate_id"] == GATE_ID
     assert m["required_platforms"] == list(CHAIN)
     assert m["preflight"]["interactive"] is False
+    # P0-09:新 manifest 为 schema v2,不再携带五项勾选
+    assert m["checklist_schema_version"] == CHECKLIST_SCHEMA_VERSION == 2
+    assert m["checklist_items"] == []
     payload = build_login_gate_payload(m)
     assert payload["checkpoint"] == CHECKPOINT
     assert "③" not in str(payload)
-    assert payload["checklist_items"] == list(CHECKLIST_ITEMS)
+    assert payload["checklist_items"] == []
+    assert payload["checklist_schema_version"] == 2
     assert payload["platform_urls"]["ks"].startswith("https://www.kuaishou.com")
+    # 五项常量保留给存量 v1 任务回放
+    assert len(CHECKLIST_ITEMS) == 5
+
+
+def test_v1_manifest_payload_keeps_checklist():
+    """存量 v1 任务回放:payload 仍带五项勾选项,不被新常量覆盖。"""
+    m = build_gate_manifest(
+        platform_chain=CHAIN, preflight=PREFLIGHT_NOT_LOGGED, mode="required",
+        checklist_schema_version=1,
+    )
+    payload = build_login_gate_payload(m)
+    assert payload["checklist_schema_version"] == 1
+    assert payload["checklist_items"] == list(CHECKLIST_ITEMS)
+
+
+def test_payload_without_schema_field_defaults_to_v1():
+    """极老 manifest 缺 schema 字段 → 按 v1 处理,保证仍可恢复。"""
+    m = build_gate_manifest(platform_chain=CHAIN, preflight=PREFLIGHT_NOT_LOGGED, mode="required")
+    m.pop("checklist_schema_version")
+    m.pop("checklist_items")
+    payload = build_login_gate_payload(m)
+    assert payload["checklist_schema_version"] == 1
+    assert payload["checklist_items"] == list(CHECKLIST_ITEMS)
 
 
 def test_platform_chain_hash_stable():
@@ -162,13 +190,65 @@ def _valid_value(nonce: str, action: str = ACTION_CONFIRM):
     return value
 
 
+def _v1_manifest(nonce: str | None = None):
+    return build_gate_manifest(
+        platform_chain=CHAIN, preflight=PREFLIGHT_NOT_LOGGED, mode="required",
+        nonce=nonce, checklist_schema_version=1,
+    )
+
+
+def _v2_value(nonce: str, action: str = ACTION_CONFIRM):
+    return {
+        "checkpoint": CHECKPOINT,
+        "gate_id": GATE_ID,
+        "gate_nonce": nonce,
+        "action": action,
+        "operator_label": "operator-1",
+    }
+
+
 def test_valid_resume_passes():
-    m = build_gate_manifest(platform_chain=CHAIN, preflight=PREFLIGHT_NOT_LOGGED, mode="required")
+    m = _v1_manifest()
     assert validate_resume_value(_valid_value(m["gate_nonce"]), manifest=m) is None
 
 
-def test_resume_rejects_bad_nonce_checkpoint_platforms_and_checks():
+def test_v2_confirm_needs_no_checks():
+    """P0-09:v2 一键确认只要求 gate_id/nonce/action;放行证据是同会话复核。"""
     m = build_gate_manifest(platform_chain=CHAIN, preflight=PREFLIGHT_NOT_LOGGED, mode="required")
+    assert validate_resume_value(_v2_value(m["gate_nonce"]), manifest=m) is None
+
+
+def test_v2_confirm_tolerates_legacy_check_fields():
+    """老缓存前端仍提交 checks/confirmed:v2 接收但忽略,不作为放行证据。"""
+    m = build_gate_manifest(platform_chain=CHAIN, preflight=PREFLIGHT_NOT_LOGGED, mode="required")
+    v = _v2_value(m["gate_nonce"])
+    v["confirmed"] = ["xhs"]
+    v["checks"] = {"xhs": [False] * 5}
+    assert validate_resume_value(v, manifest=m) is None
+
+
+def test_v2_unknown_field_still_rejected():
+    m = build_gate_manifest(platform_chain=CHAIN, preflight=PREFLIGHT_NOT_LOGGED, mode="required")
+    v = _v2_value(m["gate_nonce"])
+    v["override"] = ["runtime"]
+    assert validate_resume_value(v, manifest=m) == "UNKNOWN_FIELD"
+
+
+def test_v2_empty_operator_label_normalized_to_anonymous():
+    from nodes.storyline.node_login_gate import normalize_operator_label
+
+    assert normalize_operator_label("") == "anonymous"
+    assert normalize_operator_label(None) == "anonymous"
+    assert normalize_operator_label("  ") == "anonymous"
+    assert normalize_operator_label("op") == "op"
+    m = build_gate_manifest(platform_chain=CHAIN, preflight=PREFLIGHT_NOT_LOGGED, mode="required")
+    v = _v2_value(m["gate_nonce"])
+    v["operator_label"] = ""
+    assert validate_resume_value(v, manifest=m) is None
+
+
+def test_resume_rejects_bad_nonce_checkpoint_platforms_and_checks():
+    m = _v1_manifest()
     nonce = m["gate_nonce"]
 
     v = _valid_value(nonce); v["checkpoint"] = "③"
@@ -189,7 +269,8 @@ def test_resume_rejects_bad_nonce_checkpoint_platforms_and_checks():
     v = _valid_value(nonce); v["extra"] = 1
     assert validate_resume_value(v, manifest=m) == "UNKNOWN_FIELD"
 
-    v = _valid_value(nonce); v["operator_label"] = ""
+    # operator_label 现在可空(服务端归一 anonymous),只校验类型/长度
+    v = _valid_value(nonce); v["operator_label"] = 123
     assert validate_resume_value(v, manifest=m) == "OPERATOR_LABEL_INVALID"
 
 
@@ -224,8 +305,8 @@ def test_resume_rejects_unknown_action():
 
 
 def test_confirm_without_action_defaults_strict():
-    """不带 action 视为 confirm:仍要求五项全 true。"""
-    m = build_gate_manifest(platform_chain=CHAIN, preflight=PREFLIGHT_NOT_LOGGED, mode="required")
+    """v1 存量任务:不带 action 视为 confirm,仍要求五项全 true。"""
+    m = _v1_manifest()
     v = _valid_value(m["gate_nonce"])
     v.pop("action", None)
     v["checks"]["ks"][0] = False

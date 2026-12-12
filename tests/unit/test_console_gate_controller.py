@@ -364,3 +364,129 @@ def test_finalize_exit_maps_ask_human_and_is_idempotent(tmp_path, monkeypatch):
     assert first["attempts"][-1]["exit_code"] == 10
     second = web_controller.finalize_exit(first, 10)
     assert second["status"] == "waiting_human"
+
+
+# ---------------------------------------------------------------------------
+# P0-02 / P0-06(2026-12-12):login_gate 默认守卫 + mailbox 写入时机
+# ---------------------------------------------------------------------------
+LOGIN_VALUE = {
+    "checkpoint": "login_gate", "gate_id": "login_gate",
+    "gate_nonce": "n-1", "action": "confirm",
+}
+
+
+def _waiting_with(tmp_path, monkeypatch, checkpoint: str):
+    """等一个人工关卡;返回 (tid, task_dir)。"""
+    tid, task_dir = _resume_record(tmp_path, monkeypatch, "waiting_human")
+    monkeypatch.setattr(
+        web_controller,
+        "_status_summary",
+        lambda record: {"worker_state": "waiting_human",
+                        "interrupts": [{"checkpoint": checkpoint}]},
+    )
+    return tid, task_dir
+
+
+def _fake_popen_recorder(captured):
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        return FakeProc()
+
+    return fake_popen
+
+
+def test_login_gate_resume_uses_allow_missing_draft(tmp_path, monkeypatch):
+    """不注入 draft_guard:走生产默认守卫,且必须允缺草稿(登录关卡无草稿)。"""
+    tid, task_dir = _waiting_with(tmp_path, monkeypatch, "login_gate")
+    seen: dict = {}
+
+    def fake_guard(thread_id, *, allow_missing_draft=False):
+        seen["tid"] = thread_id
+        seen["allow"] = allow_missing_draft
+        return {"ok": True, "problems": [], "hashes": {}}
+
+    monkeypatch.setattr(cs, "_resume_draft_guard", fake_guard)
+    captured: dict = {}
+    record = cs.resume_run(
+        tid, checkpoint="login_gate", value=dict(LOGIN_VALUE),
+        popen=_fake_popen_recorder(captured), pg_check=lambda: None, venv_python="py",
+    )
+    assert seen == {"tid": tid, "allow": True}
+    assert (task_dir / "agent_gate" / "resume.json").exists()
+    assert record["resumes"][-1]["checkpoint"] == "login_gate"
+
+
+def test_classic_gate_keeps_strict_default_guard(tmp_path, monkeypatch):
+    """①/② 不得因 login_gate 例外被放宽。"""
+    tid, _ = _waiting_with(tmp_path, monkeypatch, "①")
+    seen: dict = {}
+
+    def fake_guard(thread_id, *, allow_missing_draft=False):
+        seen["allow"] = allow_missing_draft
+        return {"ok": True, "problems": [], "hashes": {}}
+
+    monkeypatch.setattr(cs, "_resume_draft_guard", fake_guard)
+    cs.resume_run(
+        tid, checkpoint="①", value=True,
+        popen=_fake_popen_recorder({}), pg_check=lambda: None, venv_python="py",
+    )
+    assert seen["allow"] is False
+
+
+def test_guard_failure_leaves_no_resume_mailbox(tmp_path, monkeypatch):
+    """P0-06:守卫失败时不得留下看似已受理的 resume.json。"""
+    tid, task_dir = _waiting_with(tmp_path, monkeypatch, "login_gate")
+    monkeypatch.setattr(
+        cs, "_resume_draft_guard",
+        lambda thread_id, **k: {"ok": False, "problems": ["任务目录不可读"], "hashes": {}},
+    )
+    from web.console_service import ConsoleLaunchError
+
+    with pytest.raises(ConsoleLaunchError) as ei:
+        cs.resume_run(
+            tid, checkpoint="login_gate", value=dict(LOGIN_VALUE),
+            popen=_fake_popen_recorder({}), pg_check=lambda: None, venv_python="py",
+        )
+    assert ei.value.status_code == 409
+    assert not (task_dir / "agent_gate" / "resume.json").exists()
+
+
+def test_spawn_failure_removes_resume_mailbox(tmp_path, monkeypatch):
+    """P0-06:进程启动失败必须作废刚写入的 mailbox。"""
+    tid, task_dir = _waiting_with(tmp_path, monkeypatch, "login_gate")
+    monkeypatch.setattr(
+        cs, "_resume_draft_guard",
+        lambda thread_id, **k: {"ok": True, "problems": [], "hashes": {}},
+    )
+
+    def boom(argv, **kwargs):
+        raise OSError("cannot spawn")
+
+    from web.console_service import ConsoleLaunchError
+
+    with pytest.raises(ConsoleLaunchError) as ei:
+        cs.resume_run(
+            tid, checkpoint="login_gate", value=dict(LOGIN_VALUE),
+            popen=boom, pg_check=lambda: None, venv_python="py",
+        )
+    assert ei.value.status_code == 500
+    assert not (task_dir / "agent_gate" / "resume.json").exists()
+
+
+def test_resume_without_checkpoint_records_inferred_checkpoint(tmp_path, monkeypatch):
+    """客户端留空 checkpoint 时,服务端解析结果必须写进 resumes[] 审计。"""
+    tid, task_dir = _waiting_with(tmp_path, monkeypatch, "login_gate")
+    monkeypatch.setattr(
+        cs, "_resume_draft_guard",
+        lambda thread_id, **k: {"ok": True, "problems": [], "hashes": {}},
+    )
+    captured: dict = {}
+    record = cs.resume_run(
+        tid, checkpoint=None, value=dict(LOGIN_VALUE),
+        popen=_fake_popen_recorder(captured), pg_check=lambda: None, venv_python="py",
+    )
+    assert record["resumes"][-1]["checkpoint"] == "login_gate"
+    resume_doc = json.loads(
+        (task_dir / "agent_gate" / "resume.json").read_text(encoding="utf-8")
+    )
+    assert "login_gate" in resume_doc

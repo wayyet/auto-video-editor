@@ -2155,8 +2155,12 @@ def resume_run(
         attempt_id = uuid.uuid4().hex[:12]
         # 阶段 3:恢复前文件安全门禁(剪映未关闭 / 草稿缺失损坏 → 409,不盲发 resume)
         # 2026-11-17:失败重试允许无草稿 —— 失败发生在产草稿前时没有草稿可保护;
-        # 默认门禁透传 allow_missing_draft,注入门禁(单测)保持 (thread_id) 原签名。
-        if retry_mode and draft_guard is None:
+        # 2026-12-12 P0-03:legacy A 的 login_gate 恢复同款放行(共用守卫物理扫描
+        # staging/正式库,不是无条件跳过);①/② 仍走严格门禁。
+        # 注入门禁(单测)保持 (thread_id) 原签名,不被本次例外改变。
+        if draft_guard is not None:
+            guard_result = guard(thread_id)
+        elif retry_mode or str(checkpoint or "").strip() == "login_gate":
             guard_result = _resume_draft_guard(thread_id, allow_missing_draft=True)
         else:
             guard_result = guard(thread_id)

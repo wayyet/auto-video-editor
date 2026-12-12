@@ -44,8 +44,8 @@ GATE_META: dict[str, dict[str, str]] = {
         "title": "登录态人工确认",
         "node": "storyline_login_gate",
         "action_hint": (
-            "在可见浏览器页面逐平台完成登录,按五项检查逐项核对后提交。"
-            "放行仍需服务端在同一会话完成认证复核;终止任务请用「终止任务」按钮。"
+            "在任务专用浏览器窗口逐平台完成登录后点击「确认恢复」;"
+            "服务端会在同一会话复核全部平台登录状态,复核通过才继续检索。"
         ),
     },
 }
@@ -56,6 +56,40 @@ _FALLBACK_META = {
     "node": "",
     "action_hint": "请按操作指引完成剪映编辑,保存并关闭剪映后确认恢复。",
 }
+
+
+#: login_gate 按 phase 给出的操作指引(P1:不再提示"逐项勾选五项")
+_LOGIN_HINTS: dict[str, str] = {
+    "waiting_human": (
+        "在任务专用浏览器窗口逐平台完成登录,然后点击「确认恢复」;"
+        "服务端会在同一会话中逐平台复核登录状态,复核通过才继续检索。"
+    ),
+    "session_unavailable": (
+        "当前没有可用的登录浏览器会话(可能是另一任务占用、浏览器异常或启动失败)。"
+        "请先点击「重启登录会话」,确认浏览器窗口真正打开并出现登录页后再登录。"
+    ),
+    "blocked_retryable": (
+        "确认轮次已达上限,不能继续提交确认。"
+        "请重新开始登录确认(重置轮次)或终止任务。"
+    ),
+    "configuration_error": (
+        "环境/配置错误导致登录检查无法执行,这不代表账号未登录;"
+        "请先修复运行环境,不要反复扫码。"
+    ),
+    "passed": "登录关卡已通过,无需操作。",
+    "cancelled": "登录关卡已取消,无需操作。",
+}
+
+
+def login_gate_action_hint(phase: str, schema_version: int, reason_code: str = "") -> str:
+    """按 phase/schema 生成 login_gate 操作指引(纯函数,供 UI 展示)。"""
+    base = _LOGIN_HINTS.get(str(phase or ""), _LOGIN_HINTS["waiting_human"])
+    if schema_version < 2:
+        return (
+            "旧任务(schema v1):仍需逐平台勾选五项检查后提交;"
+            "放行仍以服务端同一会话的登录复核为准。"
+        )
+    return base
 
 
 _LOGIN_ACTIONS = frozenset(
@@ -160,9 +194,9 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
     # 并对未知平台/错误类型/过长文案清洗,绝不传 Cookie/凭据/Profile 绝对路径。
     if cp == "login_gate":
         from nodes.storyline.node_login_gate import (
-            CHECKLIST_ITEMS,
-            CHECKLIST_SCHEMA_VERSION,
+            CHECKLIST_SCHEMA_VERSION_V1,
             PLATFORM_URLS,
+            available_actions_for,
         )
 
         gate["gate_kind"] = "login_gate"
@@ -176,8 +210,23 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
         ] if isinstance(required, list) else []
         gate["required_platforms"] = required_clean
         gate["platform_urls"] = {p: PLATFORM_URLS[p] for p in required_clean}
-        gate["checklist_schema_version"] = CHECKLIST_SCHEMA_VERSION
-        gate["checklist_items"] = list(CHECKLIST_ITEMS)
+        # P0-09:schema 版本从 payload 透传;旧 checkpoint 缺字段按 v1 处理
+        try:
+            schema_version = int(
+                payload.get("checklist_schema_version") or CHECKLIST_SCHEMA_VERSION_V1
+            )
+        except (TypeError, ValueError):
+            schema_version = CHECKLIST_SCHEMA_VERSION_V1
+        gate["checklist_schema_version"] = schema_version
+        raw_items = payload.get("checklist_items")
+        gate["checklist_items"] = [
+            str(i)[:160] for i in raw_items if isinstance(i, str)
+        ] if isinstance(raw_items, list) else []
+        if schema_version < 2 and not gate["checklist_items"]:
+            # v1 存量任务字段缺失 → 按 v1 默认五项(兼容旧 checkpoint)
+            from nodes.storyline.node_login_gate import CHECKLIST_ITEMS
+
+            gate["checklist_items"] = list(CHECKLIST_ITEMS)
         preflight = payload.get("preflight")
         if isinstance(preflight, dict):
             gate["preflight"] = {
@@ -202,11 +251,21 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
         gate["phase"] = str(payload.get("phase") or "")[:40]
         gate["attempt_no"] = _as_nonneg_int(payload.get("attempt_no"))
         gate["max_attempts"] = _as_nonneg_int(payload.get("max_attempts"))
+        # P0-07:动作白名单是**服务端授权**。payload 缺字段(极老 checkpoint)时
+        # 由节点侧同一函数按 phase 派生,绝不由前端或空列表推导。
         available = payload.get("available_actions")
-        gate["available_actions"] = [
-            str(a) for a in available
-            if isinstance(a, str) and a in _LOGIN_ACTIONS
-        ] if isinstance(available, list) else []
+        if isinstance(available, list):
+            allowed_actions = [
+                str(a) for a in available
+                if isinstance(a, str) and a in _LOGIN_ACTIONS
+            ]
+        else:
+            allowed_actions = available_actions_for(
+                gate["phase"] or "waiting_human",
+                gate["attempt_no"],
+                gate["max_attempts"] or 3,
+            )
+        gate["available_actions"] = allowed_actions
         blockers = payload.get("blocker_platforms")
         gate["blocker_platforms"] = [
             str(p) for p in blockers
@@ -218,6 +277,10 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
             for r in (gate.get("preflight", {}).get("results") or [])
             if isinstance(r, dict) and str(r.get("platform") or "") in PLATFORM_URLS
         }
+        # P1(2026-12-12):action_hint 按 phase/schema 生成,不再提示"五项勾选"
+        gate["action_hint"] = login_gate_action_hint(
+            gate["phase"], schema_version, gate["reason_code"]
+        )
         # 不展示草稿路径等无关字段(登录关卡无草稿)
         gate["draft_paths"] = []
         gate["draft_dirs"] = []
@@ -246,4 +309,5 @@ __all__ = [
     "GATE_META",
     "build_gate_view",
     "build_gate_views",
+    "login_gate_action_hint",
 ]

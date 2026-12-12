@@ -15,6 +15,7 @@ from nodes.storyline.node_login_gate import (
     ACTION_CANCEL,
     CHECKPOINT,
     VALID_ACTIONS,
+    normalize_operator_label,
     validate_resume_value,
 )
 
@@ -51,10 +52,15 @@ def _extract_manifest(pending_gates: list[dict[str, Any]]) -> dict[str, Any] | N
 
 
 def _extract_allowed_actions(manifest: dict[str, Any]) -> list[str] | None:
-    """从服务端 manifest 取本次可用的动作白名单;缺失时不额外限制(兼容旧载荷)。"""
+    """从服务端 manifest 取本次可用的动作白名单。
+
+    P0-07:``available_actions`` **存在即为权威**,空数组表示"当前无可用动作",
+    不得回退为默认授权;只有字段整体缺失(极老的 checkpoint)才返回 None,
+    由节点侧默认授权语义兜底。
+    """
     raw = manifest.get("available_actions")
-    if isinstance(raw, list) and raw:
-        return [str(a) for a in raw if isinstance(a, str)]
+    if isinstance(raw, list):
+        return [str(a) for a in raw if isinstance(a, str) and a in VALID_ACTIONS]
     return None
 
 
@@ -95,5 +101,5 @@ def validate_login_gate_resume(
 
 __all__ = [
     "HTTP_BAD_REQUEST", "HTTP_STALE", "HTTP_UNAVAILABLE",
-    "validate_login_gate_resume",
+    "normalize_operator_label", "validate_login_gate_resume",
 ]

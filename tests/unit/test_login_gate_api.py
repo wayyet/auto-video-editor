@@ -165,3 +165,59 @@ def test_available_actions_whitelist_filters_unknown_action():
     assert view["reason_code"] == "GATE_CHECK_ERROR_TIMEOUT"
     assert view["attempt_no"] == 2
     assert "evil_action" not in str(view)
+
+
+# ---- P0-07 / P0-09:schema 版本透传 + 空白名单 fail-closed ----
+def test_gate_view_passes_through_schema_v2_without_checklist():
+    from web.human_gate_payload import build_gate_view
+
+    item = _gate_item()
+    item["payload"]["checklist_schema_version"] = 2
+    item["payload"]["checklist_items"] = []
+    view = build_gate_view(item, {})
+    assert view["checklist_schema_version"] == 2
+    assert view["checklist_items"] == []
+    assert "五项" not in view["action_hint"]
+
+
+def test_gate_view_missing_schema_defaults_to_v1_checklist():
+    """旧 checkpoint 缺 schema 字段 → 按 v1 五项展示,保证存量任务可恢复。"""
+    from web.human_gate_payload import build_gate_view
+
+    view = build_gate_view(_gate_item(), {})  # payload 无 checklist_schema_version
+    assert view["checklist_schema_version"] == 1
+    assert len(view["checklist_items"]) == 5
+
+
+def test_gate_view_empty_allowlist_is_not_expanded():
+    """服务端明确给空数组 → 前端拿到的也是空数组(不得回退默认授权)。"""
+    from web.human_gate_payload import build_gate_view
+
+    item = _gate_item()
+    item["payload"]["available_actions"] = []
+    view = build_gate_view(item, {})
+    assert view["available_actions"] == []
+
+
+def test_gate_view_missing_phase_derives_server_authoritative_actions():
+    """payload 缺 available_actions(极老 checkpoint)→ 服务端按 phase 派生。"""
+    from web.human_gate_payload import build_gate_view
+
+    item = _gate_item()
+    item["payload"].pop("available_actions", None)
+    view = build_gate_view(item, {})
+    assert "confirm" in view["available_actions"]
+
+    item["payload"]["phase"] = "session_unavailable"
+    view = build_gate_view(item, {})
+    assert view["available_actions"] == ["retry_session", "cancel"]
+
+
+def test_gate_view_action_hint_follows_phase():
+    from web.human_gate_payload import build_gate_view
+
+    item = _gate_item()
+    item["payload"]["checklist_schema_version"] = 2
+    item["payload"]["phase"] = "session_unavailable"
+    view = build_gate_view(item, {})
+    assert "重启登录会话" in view["action_hint"]

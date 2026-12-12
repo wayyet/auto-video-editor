@@ -204,3 +204,41 @@ def test_get_process_group_id_platform_exception_fails_closed(
 
     monkeypatch.setattr(process_identity.os, "getpgid", fail)
     assert process_identity.get_process_group_id(os.getpid()) is None
+
+
+# ---- F5:pid_alive 三态探活(供孤儿锁/单实例锁使用) -----------------------
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "win32"},
+    reason="当前平台没有受支持的探活实现",
+)
+def test_pid_alive_current_process_is_true() -> None:
+    assert process_identity.pid_alive(os.getpid()) is True
+
+
+def test_pid_alive_invalid_input_is_none() -> None:
+    assert process_identity.pid_alive(0) is None
+    assert process_identity.pid_alive(-1) is None
+    assert process_identity.pid_alive("123") is None
+    assert process_identity.pid_alive(True) is None
+
+
+@pytest.mark.skipif(
+    sys.platform not in {"linux", "win32"},
+    reason="当前平台没有受支持的探活实现",
+)
+def test_pid_alive_dead_process_is_false(monkeypatch: pytest.MonkeyPatch) -> None:
+    """构造一个必然不存在的 PID(0xFFFFFFFE),两平台都应确认死亡。"""
+    assert process_identity.pid_alive(0xFFFFFFFE) is False
+
+
+def test_pid_alive_permission_denied_is_none(monkeypatch: pytest.MonkeyPatch) -> None:
+    """无法判断(权限不足)必须返回 None,不能误判为死亡导致误删活锁。"""
+    if os.name == "nt":
+        def win_alive(_pid: int) -> bool | None:  # type: ignore[return-value]
+            return None
+        monkeypatch.setattr(process_identity, "_windows_pid_alive", win_alive)
+    else:
+        def posix_alive(_pid: int) -> bool | None:  # type: ignore[return-value]
+            return None
+        monkeypatch.setattr(process_identity, "_posix_pid_alive", posix_alive)
+    assert process_identity.pid_alive(os.getpid()) is None

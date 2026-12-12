@@ -70,19 +70,39 @@ def resume_guard(
 ) -> dict[str, Any]:
     """恢复前文件安全门禁(计划 §8 阶段 3)。
 
+    取数后转交 :func:`resume_guard_from_values`;CLI(入口 A)已有 snapshot 时
+    直接调用后者,避免重复读 checkpoint。
+    """
+    return resume_guard_from_values(
+        fetch_state_values(thread_id),
+        thread_id,
+        require_jianying_closed=require_jianying_closed,
+        proc_checker=proc_checker,
+        allow_missing_draft=allow_missing_draft,
+    )
+
+
+def resume_guard_from_values(
+    values: dict[str, Any],
+    thread_id: str,
+    *,
+    require_jianying_closed: bool | None = None,
+    proc_checker: Any = None,
+    allow_missing_draft: bool = False,
+) -> dict[str, Any]:
+    """按已读到的 state values 执行同一门禁(入口 A/B 共用,fail-closed)。
+
     - 剪映必须已关闭(:class:`config.JY_RESUME_REQUIRE_CLOSED`,默认开);
     - ``draft_path`` 存在 / JSON 可解析 / mtime 合理 / 目录未被占用
       (:func:`draft_ops.draft_lock.validate_draft_for_resume`);
     - 通过时返回对人工修改后草稿的 SHA-256(写任务 manifest 审计)。
 
     Args:
-        allow_missing_draft: 允许 state 无 ``draft_path``(2026-11-17 失败重试
-            用)。2026-11-18 P0-03 起语义收紧:state 无 ``draft_path`` **不再**
-            直接放行,先按 thread 物理定位 staging/正式库的本任务草稿产物
-            (:func:`draft_ops.draft_lock.find_task_draft_artifacts`)——
-            确认有草稿就恢复完整门禁(含剪映进程检查);确认无产物才按
-            「产草稿前失败」放行(附 note 审计);目录不可读一律 fail-closed。
-            state 有 ``draft_path`` 时本参数不生效,照常全量校验。
+        allow_missing_draft: 允许 state 无 ``draft_path``(失败重试 / login_gate
+            恢复用)。语义不是"跳过守卫":先按 thread 物理定位 staging/正式库的
+            本任务草稿产物(:func:`draft_ops.draft_lock.find_task_draft_artifacts`)
+            —— 确认有草稿就恢复完整门禁(含剪映进程检查),确认无产物才按
+            「产草稿前放行」(附 note 审计),目录不可读一律 fail-closed。
 
     Returns:
         ``{"ok": bool, "problems": [...], "hashes": {...}}``;无草稿放行时附
@@ -90,7 +110,6 @@ def resume_guard(
     """
     from draft_ops.draft_lock import assert_resume_ready, find_task_draft_artifacts
 
-    values = fetch_state_values(thread_id)
     draft_path = values.get("draft_path")
     if allow_missing_draft and not (draft_path and str(draft_path).strip()):
         # P0-03:「无 draft_path」≠「磁盘无草稿」—— 物理定位后再决定门禁策略
@@ -155,4 +174,5 @@ __all__ = [
     "fetch_snapshot",
     "fetch_state_values",
     "resume_guard",
+    "resume_guard_from_values",
 ]

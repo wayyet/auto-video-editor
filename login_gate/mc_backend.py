@@ -13,7 +13,22 @@ import threading
 from pathlib import Path
 from typing import Any, Optional
 
-from login_gate.session_supervisor import SessionBackend, _short_id
+from login_gate.session_supervisor import (
+    STATE_READY,
+    STATE_UNAVAILABLE,
+    SessionBackend,
+    _short_id,
+)
+
+#: 后端启动失败的稳定错误码（supervisor 据此映射为 SESSION_BACKEND_FAILED 等）
+BACKEND_FAILED = "SESSION_BACKEND_FAILED"
+
+#: 锁冲突失败码（原样透传，UI 显示"另一会话占用单浏览器资源"而非"账号未登录"）
+LOCK_SESSION_BUSY = "SESSION_LOCK_BUSY"
+LOCK_CDP_BUSY = "CDP_LOCK_BUSY"
+
+#: health 中必须为真的字段（子进程存活 / IPC / CDP / Browser Context）
+_HEALTH_REQUIRED_TRUTHY = ("process_alive", "ipc_ok", "cdp_connected", "browser_context_usable")
 
 
 class MediacrawlerSessionBackend(SessionBackend):
@@ -53,23 +68,153 @@ class MediacrawlerSessionBackend(SessionBackend):
         with self._lock:
             if session_id in self._sessions:
                 existing = self._sessions[session_id]
+                failure = self._probe(existing)
+                if failure is not None:
+                    return failure
                 summary = existing.summary() if hasattr(existing, "summary") else {}
                 return {
-                    "state": "ready",
-                    "browser_pid": 0,
+                    "ok": True,
+                    "state": STATE_READY,
+                    "browser_pid": int(summary.get("browser_pid") or 0),
                     "profile_id": _short_id(str(save_root)),
                     "launch_count": int(summary.get("launch_count", 1)) or 1,
                 }
             session = self._new_session(session_id, tuple(platform_chain))
-            session.__enter__()  # 等价于 with session: 的启动半边
+            started = self._launch(session)
+            if started is not None:
+                # 启动失败:不登记 ready,返回结构化失败并释放已持有的会话/锁
+                return started
             self._sessions[session_id] = session
             summary = session.summary() if hasattr(session, "summary") else {}
             return {
-                "state": "ready",
+                "ok": True,
+                "state": STATE_READY,
                 "browser_pid": int(summary.get("browser_pid") or 0),
                 "profile_id": _short_id(summary.get("profile_id") or str(save_root)),
                 "launch_count": int(summary.get("launch_count") or 1),
             }
+
+    # ---- P0-04:启动/健康契约 ------------------------------------------------
+    def _launch(self, session: Any) -> Optional[dict[str, Any]]:
+        """真正启动会话并做健康探测;成功返回 None,失败返回结构化失败载荷。
+
+        ``MCWebTopicSession.__enter__`` 只返回自身,**不会**启动子进程;必须显式
+        调用 ``_start()``(与 ``open_web_topic_session`` 同一纪律)。启动后立刻
+        读 ``health()``/``summary()``,只有子进程存活 + IPC + CDP + Browser
+        Context 都可用才允许返回 ready。
+        """
+        try:
+            starter = getattr(session, "_start", None)
+            if callable(starter):
+                starter()
+            else:  # 兼容测试替身(只有 __enter__ 契约)
+                session.__enter__()
+        except Exception as exc:  # noqa: BLE001  启动异常一律结构化失败
+            payload = self._failure_payload(
+                session,
+                health={},
+                reason=f"启动异常:{type(exc).__name__}",
+                failure_code=type(exc).__name__,
+            )
+            self._dispose(session)
+            return payload
+        failure = self._probe(session)
+        if failure is not None:
+            self._dispose(session)
+        return failure
+
+    def _probe(self, session: Any) -> Optional[dict[str, Any]]:
+        """健康探测:未就绪返回失败载荷(含脱敏诊断),就绪返回 None。
+
+        硬条件:子进程存活 + IPC 可用 + 未处于 lost/failed/closed + 无启动错误。
+        CDP/Browser Context 仅在会话自身给出了对应证据(``browser_ws_id`` /
+        ``cdp_port`` / ``launch_count``)时参与判定,避免旧版 MC 的 ready 报文
+        缺字段时把可用会话误判为失败。
+        """
+        health = session.health() if hasattr(session, "health") else {}
+        if not isinstance(health, dict):
+            health = {}
+        summary = session.summary() if hasattr(session, "summary") else {}
+        if not isinstance(summary, dict):
+            summary = {}
+        problems: list[str] = []
+        if not bool(health.get("process_alive", False)):
+            problems.append("process_alive=false")
+        if not bool(health.get("ipc_ok", True)):
+            problems.append("ipc_ok=false")
+        state = str(health.get("state") or "")
+        if state in ("lost", "failed", "closed"):
+            problems.append(f"state={state}")
+        if bool(summary.get("startup_error")):
+            problems.append("startup_error")
+        if health.get("cdp_connected") is False and (
+            summary.get("browser_ws_id") or summary.get("cdp_port")
+        ):
+            problems.append("cdp_connected=false")
+        if health.get("browser_context_usable") is False and bool(
+            health.get("process_alive")
+        ):
+            problems.append("browser_context_usable=false")
+        if not problems:
+            return None
+        return self._failure_payload(session, health=health, reasons=problems)
+
+    def _failure_payload(
+        self,
+        session: Any,
+        *,
+        health: dict[str, Any],
+        reasons: Optional[list[str]] = None,
+        reason: str = "",
+        failure_code: str = "",
+    ) -> dict[str, Any]:
+        summary = session.summary() if hasattr(session, "summary") else {}
+        if not isinstance(summary, dict):
+            summary = {}
+        code = str(
+            failure_code
+            or summary.get("failure_code")
+            or health.get("failure_code")
+            or ""
+        )
+        category = str(summary.get("failure_category") or health.get("failure_category") or "")
+        lock_busy = bool(summary.get("lock_busy")) or code == LOCK_SESSION_BUSY
+        cdp_lock_busy = bool(summary.get("cdp_lock_busy")) or code == LOCK_CDP_BUSY
+        if lock_busy:
+            error = LOCK_SESSION_BUSY
+        elif cdp_lock_busy:
+            error = LOCK_CDP_BUSY
+        else:
+            error = BACKEND_FAILED
+        message = reason or (
+            "会话未就绪:" + ",".join(reasons or []) if reasons else "会话未就绪"
+        )
+        return {
+            "ok": False,
+            "state": STATE_UNAVAILABLE,
+            "error": error,
+            "message": message[:200],
+            "failure_category": category[:40],
+            "failure_code": code[:60],
+            "phase": str(summary.get("phase") or health.get("phase") or "")[:40],
+            "returncode": health.get("returncode", summary.get("returncode")),
+            # stderr 已由 MC 客户端 _redact 脱敏并限长,不含 Cookie/token/Profile
+            "stderr_tail": str(health.get("stderr_tail") or summary.get("stderr_tail") or "")[:1200],
+            "cdp_port": int(self.cdp_port),
+            "lock_busy": lock_busy,
+            "cdp_lock_busy": cdp_lock_busy,
+            "health": {
+                key: health.get(key)
+                for key in ("state", *_HEALTH_REQUIRED_TRUTHY, "loss")
+            },
+        }
+
+    def _dispose(self, session: Any) -> None:
+        """启动失败清理:关闭会话(释放 named lock / CDP lock),失败不掩盖。"""
+        try:
+            session.close() if hasattr(session, "close") else session.__exit__(None, None, None)
+        except Exception:  # noqa: BLE001  清理失败由 summary.cleanup_failed 记录
+            pass
 
     def health(self, *, session_id):
         session = self._sessions.get(session_id)
@@ -77,13 +222,26 @@ class MediacrawlerSessionBackend(SessionBackend):
             return {"state": "lost", "process_alive": False, "cdp_connected": False}
         h = session.health() if hasattr(session, "health") else {}
         state = str(h.get("state") or "active")
-        alive = bool(h.get("process_alive", True)) and not bool(h.get("lost", False))
+        alive = (
+            bool(h.get("process_alive", True))
+            and bool(h.get("ipc_ok", True))
+            and bool(h.get("cdp_connected", True))
+            and bool(h.get("browser_context_usable", True))
+            and not bool(h.get("lost", False))
+            and state in ("active", "")
+        )
         return {
             "state": "active" if alive else "lost",
             "process_alive": alive,
             "ipc_ok": bool(h.get("ipc_ok", True)),
             "cdp_connected": bool(h.get("cdp_connected", True)),
             "browser_context_usable": bool(h.get("browser_context_usable", True)),
+            # P0-04:失败原因随健康结果透传,supervisor 不再压成空 message
+            "failure_category": str(h.get("failure_category") or "")[:40],
+            "failure_code": str(h.get("failure_code") or "")[:60],
+            "phase": str(h.get("phase") or "")[:40],
+            "returncode": h.get("returncode"),
+            "stderr_tail": str(h.get("stderr_tail") or "")[:1200],
         }
 
     def open_tabs(self, *, session_id, platforms):

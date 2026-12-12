@@ -304,3 +304,93 @@ class TestContinueAfterFailure:
             _continue_args(), snap,
         ))
         assert rc == rw.EXIT_RESUME_GUARD
+
+
+# ---------------------------------------------------------------------------
+# P0-03(2026-12-12):login_gate 恢复复用 allow_missing_draft 共用守卫
+# ---------------------------------------------------------------------------
+def _resume_snapshot_runner(rw, monkeypatch, checkpoint: str):
+    """搭一条最小恢复链:假 checkpoint 快照 + 哨兵图执行 + 记录门禁调用。"""
+    calls: list[dict] = []
+    state = {"n": 0}
+
+    def fake_describe(snapshot):
+        state["n"] += 1
+        if state["n"] == 1:
+            return [{
+                "id": "i1", "checkpoint": checkpoint, "legacy_id": checkpoint,
+                "step": 0, "payload": {},
+            }]
+        return []
+
+    class FakeG:
+        async def aget_state(self, config):
+            return SimpleNamespace(values={"session_id": "s1"})
+
+    class FakeCM:
+        async def __aenter__(self):
+            return object()
+
+        async def __aexit__(self, *a):
+            return False
+
+    monkeypatch.setattr("db.migrations.apply_migrations_to_db", lambda: None)
+    monkeypatch.setattr("graph.get_checkpointer", lambda: FakeCM())
+    monkeypatch.setattr("graph.build_graph", lambda **k: FakeG())
+    monkeypatch.setattr(rw, "describe_interrupts", fake_describe)
+    monkeypatch.setattr(rw, "_check_final_state", lambda result: 0)
+
+    async def _run(*a, **k):
+        return {}
+
+    monkeypatch.setattr("monitoring.workflow_runner.run_with_events", _run)
+    return calls
+
+
+class TestLoginGateResumeGuard:
+    def test_login_gate_uses_allow_missing_draft(self, rw, monkeypatch):
+        calls = _resume_snapshot_runner(rw, monkeypatch, "login_gate")
+
+        def fake_guard(values, thread_id, **kwargs):
+            calls.append({"values": values, "thread_id": thread_id, **kwargs})
+            return {"ok": True, "problems": [], "hashes": {},
+                    "note": "已确认无本任务草稿产物(staging 与正式库均无)"}
+
+        monkeypatch.setattr("web.gate_state.resume_guard_from_values", fake_guard)
+        rc = asyncio.run(rw._resume_async_impl(
+            _impl_args(checkpoint="login_gate", continue_run=False)
+        ))
+        assert rc == rw.EXIT_OK
+        assert calls and calls[0]["allow_missing_draft"] is True
+        assert calls[0]["thread_id"] == "prod-001"
+
+    def test_classic_gate_keeps_strict_assert_resume_ready(self, rw, monkeypatch):
+        calls = _resume_snapshot_runner(rw, monkeypatch, "①")
+
+        def boom(values, thread_id, **kwargs):  # pragma: no cover - 不得被调用
+            raise AssertionError("① 不得走 allow_missing_draft 分支")
+
+        monkeypatch.setattr("web.gate_state.resume_guard_from_values", boom)
+        seen: list[str] = []
+
+        def strict(draft_file, **kwargs):
+            seen.append(str(draft_file))
+            return {"ok": False, "problems": ["草稿缺失"], "hashes": {}}
+
+        monkeypatch.setattr("draft_ops.draft_lock.assert_resume_ready", strict)
+        rc = asyncio.run(rw._resume_async_impl(
+            _impl_args(checkpoint="①", continue_run=False)
+        ))
+        assert rc == rw.EXIT_RESUME_GUARD
+        assert seen  # 严格门禁确实被执行
+
+    def test_login_gate_guard_failure_blocks_resume(self, rw, monkeypatch):
+        _resume_snapshot_runner(rw, monkeypatch, "login_gate")
+        monkeypatch.setattr(
+            "web.gate_state.resume_guard_from_values",
+            lambda *a, **k: {"ok": False, "problems": ["任务目录不可读"], "hashes": {}},
+        )
+        rc = asyncio.run(rw._resume_async_impl(
+            _impl_args(checkpoint="login_gate", continue_run=False)
+        ))
+        assert rc == rw.EXIT_RESUME_GUARD

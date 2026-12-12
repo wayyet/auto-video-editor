@@ -558,6 +558,29 @@ def run_qa_recheck(request: Request, thread_id: str) -> JSONResponse:
     )
 
 
+def _resume_run_state(thread_id: str) -> str | None:
+    """恢复前判定任务真实状态(失败重试与等待人工要分流);不可读返回 None。"""
+    from web import console_service as cs
+
+    try:
+        record, _task_dir = cs._load_record_and_dir(thread_id)
+        return cs.reconcile_run_state(record, thread_id)
+    except Exception:  # noqa: BLE001 — 取数失败只影响分流,主链仍有自己的 fail-closed
+        return None
+
+
+def _resolve_pending_checkpoint(
+    pending_gates: list[dict],
+) -> tuple[str | None, str | None]:
+    """从服务端 pending gates 解析本次恢复目标:返回 (checkpoint, 冲突原因)。"""
+    cps = [str(g.get("checkpoint")) for g in pending_gates if g.get("checkpoint")]
+    if len(cps) == 1:
+        return cps[0], None
+    if len(cps) > 1:
+        return None, "存在多个挂起关卡,请明确指定 checkpoint"
+    return None, None
+
+
 def _fetch_gate_data_sync(thread_id: str) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """读 checkpoint:返回(挂起关卡展示载荷列表, state values)。
 
@@ -783,8 +806,35 @@ def resume_run(request: Request, thread_id: str, body: ResumeBody) -> JSONRespon
             status_code=409,
         ))
 
+    # P0-01(2026-12-12):checkpoint 由**服务端 pending interrupts** 解析,
+    # 客户端留空不能绕过 login_gate 专用强校验。
+    requested = str(body.checkpoint or "").strip() or None
+    pending_cps = [str(g.get("checkpoint")) for g in _pending_gates if g.get("checkpoint")]
+    retry_mode = False
+    if _gate_fetch_failed or requested is None or len(pending_cps) != 1:
+        retry_mode = _resume_run_state(thread_id) in ("failed", "crashed")
+    if _gate_fetch_failed and not retry_mode:
+        raise _launch_error(ConsoleLaunchError(
+            "读取挂起关卡失败(checkpoint 不可达),无法确定恢复目标;请先检查数据库/服务状态",
+            status_code=503,
+        ))
+    if requested:
+        if pending_cps and requested not in pending_cps:
+            raise _launch_error(ConsoleLaunchError(
+                f"指定 checkpoint {requested!r} 与当前挂起关卡不一致(挂起:{pending_cps}),"
+                f"请刷新关卡状态后重试",
+                status_code=409,
+            ))
+        resolved_checkpoint = requested
+    else:
+        inferred, conflict = _resolve_pending_checkpoint(_pending_gates)
+        if conflict:
+            raise _launch_error(ConsoleLaunchError(conflict, status_code=409))
+        resolved_checkpoint = inferred
+
     # 第14期 Phase 4:login_gate 专用服务端强校验 —— 必须在启动 drive 之前。
-    if str(body.checkpoint or "") == "login_gate":
+    # 已按服务端解析结果判定,客户端是否显式填 checkpoint 不再影响校验开关。
+    if resolved_checkpoint == "login_gate":
         from web.login_gate_resume import (
             HTTP_UNAVAILABLE,
             validate_login_gate_resume,
@@ -795,17 +845,27 @@ def resume_run(request: Request, thread_id: str, body: ResumeBody) -> JSONRespon
                 status_code=HTTP_UNAVAILABLE,
             ))
         status, code = validate_login_gate_resume(
-            value=body.value, checkpoint=body.checkpoint,
+            value=body.value, checkpoint=resolved_checkpoint,
             pending_gates=_pending_gates,
         )
         if status is not None:
             raise _launch_error(ConsoleLaunchError(
                 f"登录关卡恢复校验失败: {code}", status_code=status
             ))
+        if isinstance(body.value, dict):
+            # 操作员标识仅审计;空值服务端归一 anonymous(不参与授权)
+            from nodes.storyline.node_login_gate import normalize_operator_label
+
+            body.value = {
+                **body.value,
+                "operator_label": normalize_operator_label(
+                    body.value.get("operator_label")
+                ),
+            }
 
     try:
         record = console_service.resume_run(
-            thread_id, checkpoint=body.checkpoint, value=body.value
+            thread_id, checkpoint=resolved_checkpoint, value=body.value
         )
     except ConsoleLaunchError as e:
         raise _launch_error(e) from e

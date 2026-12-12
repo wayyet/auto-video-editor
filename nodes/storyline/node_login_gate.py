@@ -97,7 +97,11 @@ PLATFORM_URLS: dict[str, str] = {
     "bili": "https://www.bilibili.com/",
 }
 
-CHECKLIST_SCHEMA_VERSION = 1
+#: 勾选清单 schema 版本:2 = 取消人工五项勾选(服务端同会话复核为准);
+#: 1 = 存量 checkpoint(仍需五项全 true),兼容保留。
+CHECKLIST_SCHEMA_VERSION = 2
+CHECKLIST_SCHEMA_VERSION_V1 = 1
+#: 仅用于 v1 存量任务回放与校验(新 manifest 写空数组)
 CHECKLIST_ITEMS: tuple[str, ...] = (
     "域名与落地页正确,未跳转登录/passport/验证页",
     "账号头像/昵称/我的主页等已登录标识可见",
@@ -107,6 +111,9 @@ CHECKLIST_ITEMS: tuple[str, ...] = (
 )
 
 STATUS_TAG_PREFIX = "storyline_login_gate"
+
+#: manifest 连续获取失败上限:超过则显式失败,避免"挂起→人工重试→仍失败"无限循环。
+_MANIFEST_FAIL_LIMIT = 3
 
 
 def _emit(event: str, *, detail: dict | None = None) -> None:
@@ -316,11 +323,24 @@ def available_actions_for(phase: str, attempt_no: int, max_attempts: int) -> lis
 # ---------------------------------------------------------------------------
 # resume 动作载荷强校验(按 action 分支,不放松 confirm 的五项硬条件)
 # ---------------------------------------------------------------------------
+def normalize_operator_label(value: Any) -> str:
+    """操作员标识归一:空白/缺失 → ``anonymous``。
+
+    该字段只用于审计,不参与授权;调用方不得把它当身份认证结果。
+    """
+    if value is None:
+        return "anonymous"
+    text = value.strip() if isinstance(value, str) else ""
+    return text or "anonymous"
+
+
 def validate_resume_value(value: Any, *, manifest: dict) -> Optional[str]:
     """服务端 resume 载荷强校验(纯函数);返回错误码或 None 表示通过。
 
     - 未带 ``action`` 视为 ``confirm``(兼容第14期 Phase 3 前端/存量测试);
-    - ``confirm`` 保持五项全 true 硬条件;
+    - schema v1(存量 checkpoint):confirm 保持五项全 true 硬条件;
+    - schema v2(新 checkpoint):confirm 不要求 ``confirmed``/``checks``;
+      老缓存前端若仍带这两个已知字段,接收但**忽略**,不作为放行证据;
     - ``retry_check / retry_session / retry_gate / cancel`` 只接受最小字段,
       不接受 ``checks`` / ``confirmed``,避免混淆;
     - 未知 action / 未知字段一律拒绝。
@@ -339,8 +359,9 @@ def validate_resume_value(value: Any, *, manifest: dict) -> Optional[str]:
         return "UNKNOWN_ACTION"
 
     label = value.get("operator_label")
-    if not isinstance(label, str) or not label.strip() or len(label) > 120:
-        return "OPERATOR_LABEL_INVALID"
+    if label is not None:
+        if not isinstance(label, str) or len(label) > 120:
+            return "OPERATOR_LABEL_INVALID"
     note = value.get("operator_note", "")
     if not isinstance(note, str) or len(note) > 1000:
         return "OPERATOR_NOTE_INVALID"
@@ -351,21 +372,29 @@ def validate_resume_value(value: Any, *, manifest: dict) -> Optional[str]:
     }
     if action == ACTION_CONFIRM:
         required = list(manifest.get("required_platforms") or [])
-        confirmed = value.get("confirmed")
-        if not isinstance(confirmed, list) or not all(isinstance(p, str) for p in confirmed):
-            return "BAD_CONFIRMED"
-        if len(set(confirmed)) != len(confirmed) or set(confirmed) != set(required):
-            return "PLATFORM_SET_MISMATCH"
-        checks = value.get("checks")
-        if not isinstance(checks, dict) or set(checks) != set(required):
-            return "CHECKS_SET_MISMATCH"
-        for platform in required:
-            row = checks.get(platform)
-            if not isinstance(row, list) or len(row) != len(CHECKLIST_ITEMS):
-                return "CHECKS_SHAPE_INVALID"
-            if not all(v is True for v in row):
-                return "CHECKS_INCOMPLETE"
-        allowed = base_allowed | {"confirmed", "checks"}
+        schema_version = int(manifest.get("checklist_schema_version") or 1)
+        if schema_version >= 2:
+            # 无勾选:老缓存字段允许携带但忽略;服务端同会话 verify_login 才是硬证据
+            allowed = base_allowed | {"confirmed", "checks"}
+        else:
+            confirmed = value.get("confirmed")
+            if not isinstance(confirmed, list) or not all(
+                isinstance(p, str) for p in confirmed
+            ):
+                return "BAD_CONFIRMED"
+            if len(set(confirmed)) != len(confirmed) or set(confirmed) != set(required):
+                return "PLATFORM_SET_MISMATCH"
+            checks = value.get("checks")
+            items = list(manifest.get("checklist_items") or CHECKLIST_ITEMS)
+            if not isinstance(checks, dict) or set(checks) != set(required):
+                return "CHECKS_SET_MISMATCH"
+            for platform in required:
+                row = checks.get(platform)
+                if not isinstance(row, list) or len(row) != len(items):
+                    return "CHECKS_SHAPE_INVALID"
+                if not all(v is True for v in row):
+                    return "CHECKS_INCOMPLETE"
+            allowed = base_allowed | {"confirmed", "checks"}
     else:
         # 非 confirm 动作:禁止携带五项检查字段(§4.6 严格规则)
         if "checks" in value or "confirmed" in value:
@@ -386,8 +415,14 @@ def validate_action_resume(value: Any, *, manifest: dict) -> tuple[str, Optional
 def build_gate_manifest(
     *, platform_chain: tuple[str, ...], preflight: dict, mode: str,
     nonce: str | None = None,
+    checklist_schema_version: int = CHECKLIST_SCHEMA_VERSION,
 ) -> dict:
-    """构造展示+校验最小 manifest(权威记录由 supervisor 持久化)。"""
+    """构造展示+校验最小 manifest(权威记录由 supervisor 持久化)。
+
+    ``checklist_schema_version`` 由调用方按**当前任务 manifest** 传入:
+    v2 写空 ``checklist_items``,v1(存量 checkpoint 回放)保留原五项。
+    """
+    version = int(checklist_schema_version or CHECKLIST_SCHEMA_VERSION_V1)
     return {
         "schema_version": SCHEMA_VERSION,
         "gate_id": GATE_ID,
@@ -417,13 +452,25 @@ def build_gate_manifest(
         },
         "required_platforms": [p for p in platform_chain if p in PLATFORM_URLS],
         "platform_urls": {p: PLATFORM_URLS[p] for p in platform_chain if p in PLATFORM_URLS},
-        "checklist_schema_version": CHECKLIST_SCHEMA_VERSION,
-        "checklist_items": list(CHECKLIST_ITEMS),
+        "checklist_schema_version": version,
+        "checklist_items": (
+            [] if version >= 2 else list(CHECKLIST_ITEMS)
+        ),
     }
 
 
 def build_login_gate_payload(manifest: dict) -> dict:
-    """构造 interrupt payload(checkpoint 契约键逐字固定)。"""
+    """构造 interrupt payload(checkpoint 契约键逐字固定)。
+
+    schema 版本与勾选项**取自任务 manifest**,不得用模块常量覆盖存量 payload;
+    manifest 缺字段(极老任务)按 v1 处理,保证老 checkpoint 仍可恢复。
+    """
+    version = int(
+        manifest.get("checklist_schema_version") or CHECKLIST_SCHEMA_VERSION_V1
+    )
+    items = manifest.get("checklist_items")
+    if not isinstance(items, list):
+        items = [] if version >= 2 else list(CHECKLIST_ITEMS)
     payload = {
         "checkpoint": CHECKPOINT,
         "legacy_id": "login_gate",
@@ -432,10 +479,13 @@ def build_login_gate_payload(manifest: dict) -> dict:
         "gate_nonce": manifest["gate_nonce"],
         "required_platforms": manifest.get("required_platforms", []),
         "platform_urls": manifest.get("platform_urls", {}),
-        "checklist_schema_version": CHECKLIST_SCHEMA_VERSION,
-        "checklist_items": list(CHECKLIST_ITEMS),
+        "checklist_schema_version": version,
+        "checklist_items": list(items),
         "preflight": manifest.get("preflight", {"verdict": "", "results": []}),
-        "instructions": "请在任务专用浏览器窗口逐平台完成登录确认并逐项勾选五项检查。",
+        "instructions": (
+            "请在任务专用浏览器窗口完成各平台登录,然后点击确认;"
+            "服务端会在同一浏览器会话中逐平台复核登录状态。"
+        ),
     }
     # Rev.2:展示/动作字段白名单(不暴露 session_ref/token/profile 路径)
     for key in (
@@ -547,11 +597,14 @@ def _write_json_atomic(path: Path, doc: dict) -> bool:
         return False
 
 
-def write_waiting_artifacts(state: WorkflowState, manifest: dict) -> None:
+def write_waiting_artifacts(
+    state: WorkflowState, manifest: dict, *, extra: dict | None = None
+) -> None:
     """等待人工期间写 login_gate.json + 兼容占位 search_web_topic.json。
 
     占位文件必须明确 ``status=waiting_login``,不得伪装成搜索结果;
-    search 节点真正执行后覆盖为真实产物 schema。
+    search 节点真正执行后覆盖为真实产物 schema。``extra`` 用于写入少量
+    非清单诊断字段(如 manifest 获取失败轮次),不进入前端展示载荷。
     """
     root = _resolve_outputs_root(state) / "storyline"
     gate_doc = {
@@ -566,6 +619,8 @@ def write_waiting_artifacts(state: WorkflowState, manifest: dict) -> None:
         "platform_results": list((manifest.get("preflight") or {}).get("results", [])),
         "updated_at": _utc_stamp(),
     }
+    if isinstance(extra, dict):
+        gate_doc.update(extra)
     _write_json_atomic(root / "login_gate.json", gate_doc)
     placeholder = {
         "schema_version": 1,
@@ -588,6 +643,64 @@ def _safe_call(client: Any, command: str, payload: dict) -> dict:
         return result if isinstance(result, dict) else {"ok": False, "error": "BAD_RESPONSE"}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": type(exc).__name__}
+
+
+#: supervisor 不认识 health 命令(旧协议/测试替身)时不据此判死会话
+_HEALTH_UNSUPPORTED = frozenset({"UNKNOWN_COMMAND", "BAD_RESPONSE"})
+
+
+def _session_health(
+    client: Any, *, thread_id: str, gate_id: str, session_id: str, identity_token: str
+) -> tuple[bool, dict]:
+    """同会话健康探测 → (healthy, 诊断字段)。未知命令按"不判死"处理。"""
+    if not session_id:
+        return False, {"failure_code": "SESSION_NOT_READY"}
+    res = _safe_call(client, "health", {
+        "thread_id": thread_id, "gate_id": gate_id,
+        "session_id": session_id, "identity_token": identity_token,
+    })
+    if not res.get("ok"):
+        err = str(res.get("error") or "")
+        if err in _HEALTH_UNSUPPORTED:
+            return True, {}
+        return False, {
+            "failure_code": err or "SESSION_HEALTH_FAILED",
+            "failure_category": str(res.get("failure_category") or ""),
+            "phase": str(res.get("phase") or ""),
+            "stderr_tail": str(res.get("stderr_tail") or "")[:400],
+        }
+    sh = res.get("session_health") if isinstance(res.get("session_health"), dict) else {}
+    healthy = (
+        bool(sh.get("process_alive", True))
+        and bool(sh.get("ipc_ok", True))
+        and bool(sh.get("cdp_connected", True))
+        and bool(sh.get("browser_context_usable", True))
+    )
+    diag = {
+        "failure_code": str(sh.get("failure_code") or ("SESSION_UNHEALTHY" if not healthy else "")),
+        "phase": str(sh.get("phase") or ""),
+        "stderr_tail": str(sh.get("stderr_tail") or "")[:400],
+    }
+    return healthy, diag
+
+
+def _persist_manifest_patch(
+    client: Any,
+    *,
+    thread_id: str,
+    gate_id: str,
+    workflow_attempt_id: str,
+    nonce: str,
+    patch: dict,
+) -> bool:
+    """CAS 持久化 manifest 补丁(旧 nonce 拒绝覆盖新状态)。"""
+    res = _safe_call(client, "update_gate_manifest", {
+        "thread_id": thread_id, "gate_id": gate_id,
+        "workflow_attempt_id": workflow_attempt_id,
+        "expected_nonce": nonce,
+        "patch": patch,
+    })
+    return bool(res.get("ok"))
 
 
 def _normalized_preflight_error(exc: Exception, platform_chain: tuple[str, ...]) -> dict:
@@ -641,6 +754,74 @@ def _supervisor_error_record(reason: str) -> dict:
     }
 
 
+def _manifest_fail_artifact(state: WorkflowState) -> Path:
+    return _resolve_outputs_root(state) / "storyline" / "login_gate.json"
+
+
+def _bump_manifest_fail_streak(state: WorkflowState) -> int:
+    """读取并累加 manifest 获取失败轮次(跨 LangGraph interrupt 重放持久化)。
+
+    LangGraph 重放时节点从入口重新执行,内存变量不保留,故用产物文件作为
+    计数器。仅当上次产物是同一用途的 waiting_login 记录时才累加,避免污染
+    其它正常关卡产物;任何读写异常都退回 1,不影响主流程 fail-closed。
+    """
+    path = _manifest_fail_artifact(state)
+    streak = 0
+    try:
+        prior = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            isinstance(prior, dict)
+            and prior.get("status") == "waiting_login"
+            and prior.get("phase") == PHASE_SESSION_UNAVAILABLE
+            and prior.get("reason_code") == "GATE_SESSION_UNAVAILABLE"
+        ):
+            streak = int(prior.get("manifest_fail_streak", 0))
+    except (OSError, ValueError, TypeError):
+        streak = 0
+    return max(0, streak) + 1
+
+
+def _synthetic_manifest_for_failure(
+    *, thread_id: str, workflow_attempt_id: str,
+    platform_chain: tuple[str, ...], mode: str,
+    max_attempts: int, reason: str,
+) -> dict:
+    """无 supervisor 时合成可 resume 校验的最小 manifest(稳定 nonce)。"""
+    nonce = hashlib.sha256(
+        f"manifest-unavailable|{thread_id}|{workflow_attempt_id}|{GATE_ID}".encode("utf-8")
+    ).hexdigest()[:32]
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "gate_id": GATE_ID,
+        "thread_id": thread_id,
+        "workflow_attempt_id": workflow_attempt_id,
+        "gate_nonce": nonce,
+        "verdict": VERDICT_PENDING,
+        "phase": PHASE_SESSION_UNAVAILABLE,
+        "reason_code": "GATE_SESSION_UNAVAILABLE",
+        "mode": mode,
+        "platform_chain": list(platform_chain),
+        "platform_chain_hash": platform_chain_hash(platform_chain),
+        "required_platforms": [p for p in platform_chain if p in PLATFORM_URLS],
+        "platform_urls": {p: PLATFORM_URLS[p] for p in platform_chain if p in PLATFORM_URLS},
+        "preflight": {
+            "verdict": "failed",
+            "failure_categories": ["session"],
+            "failure_scope": "supervisor",
+            "results": [
+                {"platform": p, "state": "NOT_CHECKED",
+                 "failure_category": "session", "failure_code": reason[:60]}
+                for p in platform_chain
+            ],
+        },
+        "blocker_platforms": list(platform_chain),
+        "attempt_no": 0,
+        "max_attempts": int(max_attempts),
+        "checklist_schema_version": CHECKLIST_SCHEMA_VERSION,
+        "checklist_items": [],
+    }
+
+
 # ---------------------------------------------------------------------------
 # 节点主函数(manifest 驱动的可重放状态机)
 # ---------------------------------------------------------------------------
@@ -679,15 +860,61 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
         "reentry_max": reentry_max,
     })
     if not mres.get("ok") or not isinstance(mres.get("manifest"), dict):
+        # F1 修复(清单分支):manifest 也拿不到时同样挂起等人,不再 return 非终态空转。
+        # 用确定性 nonce 合成最小 manifest(无 supervisor 也能 resume 校验),phase 强制
+        # session_unavailable;失败轮次落 login_gate.json 跨 interrupt 重放累计,
+        # 超过 _MANIFEST_FAIL_LIMIT 轮则显式 RuntimeError,避免永久卡死。
         err = str(mres.get("error") or "MANIFEST_UNAVAILABLE")
+        streak = _bump_manifest_fail_streak(state)
         tags.append(f"{STATUS_TAG_PREFIX}_session_unavailable")
-        _emit(STATUS_TAG_PREFIX + "_session_unavailable", detail={"reason": err})
+        _emit(STATUS_TAG_PREFIX + "_session_unavailable",
+              detail={"reason": err, "streak": streak})
+        if streak >= _MANIFEST_FAIL_LIMIT:
+            raise RuntimeError(
+                f"login gate manifest unavailable after {streak} attempts: {err}"
+            )
+        synth = _synthetic_manifest_for_failure(
+            thread_id=thread_id, workflow_attempt_id=workflow_attempt_id,
+            platform_chain=platform_chain, mode=mode,
+            max_attempts=max_attempts, reason=err,
+        )
+        write_waiting_artifacts(
+            state, synth,
+            extra={"manifest_fail_streak": streak, "failure_code": err[:60]},
+        )
+        tags.append(f"{STATUS_TAG_PREFIX}_waiting_human")
+        _emit(STATUS_TAG_PREFIX + "_waiting_human",
+              detail={"reason_code": synth["reason_code"], "attempt_no": 0})
+        payload = build_login_gate_payload(synth)
+        resume_value = interrupt(payload)
+        action, verr = validate_action_resume(resume_value, manifest=synth)
+        if action == ACTION_CANCEL and verr is None:
+            return {
+                "status_log": append_status_tag(state, *tags),
+                "login_gate": _state_record_from_manifest(
+                    {**synth, "verdict": VERDICT_CANCELLED, "phase": PHASE_CANCELLED}
+                ),
+            }
+        # retry_session / retry_gate / 非法值:继续等待,由下一轮重新取 manifest
         return {
             "status_log": append_status_tag(state, *tags),
-            "login_gate": _supervisor_error_record(err),
+            "login_gate": _state_record_from_manifest(synth),
         }
     manifest: dict = dict(mres["manifest"])
     created = bool(mres.get("created"))
+
+    # P0-09:checklist schema 版本按**任务 manifest** 决定并即时落盘 ——
+    # 新建任务用当前版本(v2,无勾选),存量任务保持原版本(v1,仍要五项全 true),
+    # 不批量改写正在运行的 checkpoint。
+    if created or not manifest.get("checklist_schema_version"):
+        manifest["checklist_schema_version"] = (
+            CHECKLIST_SCHEMA_VERSION if created else CHECKLIST_SCHEMA_VERSION_V1
+        )
+    _schema_version = int(manifest["checklist_schema_version"])
+    if not isinstance(manifest.get("checklist_items"), list):
+        manifest["checklist_items"] = (
+            [] if _schema_version >= 2 else list(CHECKLIST_ITEMS)
+        )
 
     # 终态重放:直接复用已落盘的终态记录,绝不重新 interrupt
     if manifest.get("phase") in PHASE_TERMINAL:
@@ -710,116 +937,146 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
             "cdp_port": 9222,
             "save_root": str(state.get("storyline_outputs_root") or "outputs"),
         })
-        if not session.get("ok"):
+        session_ok = bool(session.get("ok"))
+        if not session_ok:
+            # F1 修复:会话创建失败不再直接 return 非终态(会被路由送回自己形成无上限空转)。
+            # 构造全 NOT_CHECKED 的 preflight + 失败原因码,phase 强制 session_unavailable,
+            # 落入公共尾段的 interrupt,让 worker 进入 waiting_human 并展示恢复动作。
             err = str(session.get("error") or "SESSION_ERROR")
+            failure_category = str(session.get("failure_category") or "session")
+            unavailable_preflight = {
+                "verdict": "failed",
+                "failure_categories": [failure_category],
+                "failure_scope": "session",
+                "results": [
+                    {"platform": p, "state": "NOT_CHECKED",
+                     "failure_category": failure_category, "failure_code": err[:60]}
+                    for p in platform_chain
+                ],
+                "checked_at": _utc_stamp(),
+                "interactive": False,
+            }
+            manifest["preflight"] = unavailable_preflight
             manifest["phase"] = PHASE_SESSION_UNAVAILABLE
             manifest["reason_code"] = "GATE_SESSION_UNAVAILABLE"
             manifest["session_ref"] = ""
+            manifest["required_platforms"] = [p for p in platform_chain if p in PLATFORM_URLS]
+            manifest["platform_urls"] = {p: PLATFORM_URLS[p] for p in platform_chain if p in PLATFORM_URLS}
+            manifest["blocker_platforms"] = list(platform_chain)
             _safe_call(client, "update_gate_manifest", {
                 "thread_id": thread_id, "gate_id": GATE_ID,
                 "workflow_attempt_id": workflow_attempt_id,
                 "expected_nonce": manifest["gate_nonce"],
-                "patch": {"phase": PHASE_SESSION_UNAVAILABLE,
-                          "reason_code": "GATE_SESSION_UNAVAILABLE", "session_ref": ""},
+                "patch": {
+                    "phase": PHASE_SESSION_UNAVAILABLE,
+                    "reason_code": "GATE_SESSION_UNAVAILABLE",
+                    "session_ref": "",
+                    "preflight": unavailable_preflight,
+                    "required_platforms": manifest["required_platforms"],
+                    "platform_urls": manifest["platform_urls"],
+                    "blocker_platforms": manifest["blocker_platforms"],
+                    "checklist_schema_version": manifest["checklist_schema_version"],
+                    "checklist_items": manifest["checklist_items"],
+                },
             })
             tags.append(f"{STATUS_TAG_PREFIX}_session_unavailable")
             _emit(STATUS_TAG_PREFIX + "_session_unavailable", detail={"reason": err})
-            write_waiting_artifacts(state, manifest)
-            return {
-                "status_log": append_status_tag(state, *tags),
-                "login_gate": _state_record_from_manifest(manifest),
-            }
-        session_id = session.get("session_id", "")
-        identity_token = session.get("identity_token", "")
-        profile_id = session.get("profile_id", "")
-        manifest["session_ref"] = session_id
-
-        try:
-            evidence = _run_noninteractive_preflight(platform_chain)
-            preflight = dict(evidence.get("preflight") or {})
-        except Exception as exc:  # noqa: BLE001
-            preflight = _normalized_preflight_error(exc, platform_chain)
-        view = build_gate_manifest(
-            platform_chain=platform_chain, preflight=preflight, mode=mode,
-            nonce=manifest["gate_nonce"],
-        )
-        classification = classify_preflight(preflight)
-        blocker = blocker_check(preflight)
-        reason_code = reason_code_for(classification, blocker)
-        decision = decide_gate_action(mode, preflight)
-
-        manifest["preflight"] = view["preflight"]
-        manifest["required_platforms"] = view["required_platforms"]
-        manifest["platform_urls"] = view["platform_urls"]
-        manifest["reason_code"] = reason_code
-        manifest["blocker_platforms"] = [
-            str(r.get("platform") or "")
-            for r in (preflight.get("results") or [])
-            if isinstance(r, dict)
-            and str(r.get("state") or "") in {"NOT_CHECKED", "CHECK_ERROR",
-                                              "NOT_LOGGED_IN", "LOGIN_EXPIRED"}
-        ]
-
-        # auto_on_fail + 全绿:写 pass 终态,不进入人工
-        if decision == DECISION_AUTO_PASS:
-            rec = _verified_record(manifest, session_id=session_id, profile_id=profile_id)
-            _safe_call(client, "mark_gate_terminal", {
-                "thread_id": thread_id, "gate_id": GATE_ID,
-                "workflow_attempt_id": workflow_attempt_id,
-                "expected_nonce": manifest["gate_nonce"],
-                "verdict": VERDICT_PASS, "phase": PHASE_PASSED,
-            })
-            tags.append(f"{STATUS_TAG_PREFIX}_auto_passed")
-            _emit(STATUS_TAG_PREFIX + "_recheck_passed")
-            return {"status_log": append_status_tag(state, *tags), "login_gate": rec}
-
-        # 配置错误:不诱导扫码
-        if decision == DECISION_CONFIGURATION_ERROR:
-            manifest["phase"] = PHASE_CONFIGURATION_ERROR
-            manifest["verdict"] = VERDICT_CONFIGURATION_ERROR
-            _safe_call(client, "mark_gate_terminal", {
-                "thread_id": thread_id, "gate_id": GATE_ID,
-                "workflow_attempt_id": workflow_attempt_id,
-                "expected_nonce": manifest["gate_nonce"],
-                "verdict": VERDICT_CONFIGURATION_ERROR, "phase": PHASE_CONFIGURATION_ERROR,
-            })
-            tags.append(f"{STATUS_TAG_PREFIX}_configuration_error")
-            return {
-                "status_log": append_status_tag(state, *tags),
-                "login_gate": _state_record_from_manifest(manifest),
-            }
-
-        # 需要人工 / 会话重试:打开平台标签页(必须校验返回结果)
-        opened = _safe_call(client, "open_platform_tabs", {
-            "thread_id": thread_id, "gate_id": GATE_ID,
-            "session_id": session_id, "identity_token": identity_token,
-            "platforms": manifest.get("required_platforms", []),
-        })
-        if not opened.get("ok"):
-            manifest["phase"] = PHASE_SESSION_UNAVAILABLE
-            manifest["reason_code"] = "GATE_SESSION_UNAVAILABLE"
         else:
-            manifest["phase"] = PHASE_WAITING_HUMAN
-        manifest["verdict"] = VERDICT_PENDING
+            session_id = session.get("session_id", "")
+            identity_token = session.get("identity_token", "")
+            profile_id = session.get("profile_id", "")
+            manifest["session_ref"] = session_id
 
-        _safe_call(client, "update_gate_manifest", {
-            "thread_id": thread_id, "gate_id": GATE_ID,
-            "workflow_attempt_id": workflow_attempt_id,
-            "expected_nonce": manifest["gate_nonce"],
-            "patch": {
-                "phase": manifest["phase"],
-                "verdict": VERDICT_PENDING,
-                "reason_code": manifest.get("reason_code", ""),
-                "session_ref": session_id,
-                "preflight": manifest["preflight"],
-                "required_platforms": manifest["required_platforms"],
-                "platform_urls": manifest["platform_urls"],
-                "blocker_platforms": manifest.get("blocker_platforms", []),
-            },
-        })
-        _emit(STATUS_TAG_PREFIX + "_preflight_completed",
-              detail={"verdict": str(preflight.get("verdict") or "failed"),
-                      "classification": classification})
+            try:
+                evidence = _run_noninteractive_preflight(platform_chain)
+                preflight = dict(evidence.get("preflight") or {})
+            except Exception as exc:  # noqa: BLE001
+                preflight = _normalized_preflight_error(exc, platform_chain)
+            view = build_gate_manifest(
+                platform_chain=platform_chain, preflight=preflight, mode=mode,
+                nonce=manifest["gate_nonce"],
+                checklist_schema_version=int(manifest.get("checklist_schema_version") or CHECKLIST_SCHEMA_VERSION_V1),
+            )
+            classification = classify_preflight(preflight)
+            blocker = blocker_check(preflight)
+            reason_code = reason_code_for(classification, blocker)
+            decision = decide_gate_action(mode, preflight)
+
+            manifest["preflight"] = view["preflight"]
+            manifest["required_platforms"] = view["required_platforms"]
+            manifest["platform_urls"] = view["platform_urls"]
+            manifest["reason_code"] = reason_code
+            manifest["blocker_platforms"] = [
+                str(r.get("platform") or "")
+                for r in (preflight.get("results") or [])
+                if isinstance(r, dict)
+                and str(r.get("state") or "") in {"NOT_CHECKED", "CHECK_ERROR",
+                                                  "NOT_LOGGED_IN", "LOGIN_EXPIRED"}
+            ]
+
+            # auto_on_fail + 全绿:写 pass 终态,不进入人工
+            if decision == DECISION_AUTO_PASS:
+                rec = _verified_record(manifest, session_id=session_id, profile_id=profile_id)
+                _safe_call(client, "mark_gate_terminal", {
+                    "thread_id": thread_id, "gate_id": GATE_ID,
+                    "workflow_attempt_id": workflow_attempt_id,
+                    "expected_nonce": manifest["gate_nonce"],
+                    "verdict": VERDICT_PASS, "phase": PHASE_PASSED,
+                })
+                tags.append(f"{STATUS_TAG_PREFIX}_auto_passed")
+                _emit(STATUS_TAG_PREFIX + "_recheck_passed")
+                return {"status_log": append_status_tag(state, *tags), "login_gate": rec}
+
+            # 配置错误:不诱导扫码
+            if decision == DECISION_CONFIGURATION_ERROR:
+                manifest["phase"] = PHASE_CONFIGURATION_ERROR
+                manifest["verdict"] = VERDICT_CONFIGURATION_ERROR
+                _safe_call(client, "mark_gate_terminal", {
+                    "thread_id": thread_id, "gate_id": GATE_ID,
+                    "workflow_attempt_id": workflow_attempt_id,
+                    "expected_nonce": manifest["gate_nonce"],
+                    "verdict": VERDICT_CONFIGURATION_ERROR, "phase": PHASE_CONFIGURATION_ERROR,
+                })
+                tags.append(f"{STATUS_TAG_PREFIX}_configuration_error")
+                return {
+                    "status_log": append_status_tag(state, *tags),
+                    "login_gate": _state_record_from_manifest(manifest),
+                }
+
+            # 需要人工 / 会话重试:打开平台标签页(必须校验返回结果)
+            opened = _safe_call(client, "open_platform_tabs", {
+                "thread_id": thread_id, "gate_id": GATE_ID,
+                "session_id": session_id, "identity_token": identity_token,
+                "platforms": manifest.get("required_platforms", []),
+            })
+            if not opened.get("ok"):
+                manifest["phase"] = PHASE_SESSION_UNAVAILABLE
+                manifest["reason_code"] = "GATE_SESSION_UNAVAILABLE"
+            else:
+                manifest["phase"] = PHASE_WAITING_HUMAN
+            manifest["verdict"] = VERDICT_PENDING
+
+            _safe_call(client, "update_gate_manifest", {
+                "thread_id": thread_id, "gate_id": GATE_ID,
+                "workflow_attempt_id": workflow_attempt_id,
+                "expected_nonce": manifest["gate_nonce"],
+                "patch": {
+                    "phase": manifest["phase"],
+                    "verdict": VERDICT_PENDING,
+                    "reason_code": manifest.get("reason_code", ""),
+                    "session_ref": session_id,
+                    "preflight": manifest["preflight"],
+                    "required_platforms": manifest["required_platforms"],
+                    "platform_urls": manifest["platform_urls"],
+                    "blocker_platforms": manifest.get("blocker_platforms", []),
+                    # P0-09:schema 版本与勾选项随 manifest 落盘,重放/前端都读它
+                    "checklist_schema_version": manifest["checklist_schema_version"],
+                    "checklist_items": manifest["checklist_items"],
+                },
+            })
+            _emit(STATUS_TAG_PREFIX + "_preflight_completed",
+                  detail={"verdict": str(preflight.get("verdict") or "failed"),
+                          "classification": classification})
     else:
         # 重放:复用 manifest 已持久化的 preflight/nonce/session_ref
         session_id = str(manifest.get("session_ref") or "")
@@ -889,6 +1146,14 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
 
     if action == ACTION_RETRY_GATE:
         # 新一轮人工确认:重置本轮 confirm counter,保留审计(attempt_no 归零)
+        # P0-05:phase/reason 也必须落盘,否则 worker 重放会读到 blocked_retryable
+        _persist_manifest_patch(
+            client, thread_id=thread_id, gate_id=GATE_ID,
+            workflow_attempt_id=workflow_attempt_id,
+            nonce=manifest["gate_nonce"],
+            patch={"phase": PHASE_WAITING_HUMAN, "verdict": VERDICT_PENDING,
+                   "reason_code": "", "attempt_no": 0},
+        )
         rotated = _safe_call(client, "rotate_gate_nonce", {
             "thread_id": thread_id, "gate_id": GATE_ID,
             "workflow_attempt_id": workflow_attempt_id,
@@ -898,6 +1163,7 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
             manifest["gate_nonce"] = rotated.get("gate_nonce", manifest["gate_nonce"])
             manifest["attempt_no"] = 0
         manifest["phase"] = PHASE_WAITING_HUMAN
+        manifest["reason_code"] = ""
         _emit(STATUS_TAG_PREFIX + "_retry_check", detail={"action": action})
         return {
             "status_log": append_status_tag(state, *tags),
@@ -905,66 +1171,206 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
         }
 
     if action == ACTION_RETRY_SESSION:
-        # 会话不可用/过期:重建 session(close 旧 + create_or_get 新),再开标签页
+        # P0-05:会话重建是一次**原子状态迁移** —— 只有新会话健康、预检有效、
+        # 平台页打开成功,才允许进入 waiting_human;任一步失败都留在
+        # session_unavailable 并写入结构化原因(本地变量与 manifest 同步)。
+        _emit(STATUS_TAG_PREFIX + "_retry_session", detail={"stage": "start"})
+        # 旧 session 可能已不可用;close 幂等,失败不阻断重建(诊断由新会话给出)
         _safe_call(client, "close", {
             "thread_id": thread_id, "gate_id": GATE_ID,
             "session_id": session_id, "identity_token": identity_token,
             "reason": "retry_session",
         })
+        # F1 配套:重建时旧记录已被 close 置为 CLOSED,必须显式 allow_rebuild,
+        # 否则 supervisor 会以 PROFILE_OWNER_CONFLICT 拒绝,"重启登录会话"永不生效。
         session = _safe_call(client, "create_or_get", {
             "thread_id": thread_id, "gate_id": GATE_ID,
             "platform_chain": list(platform_chain),
             "headless": False, "cdp_port": 9222,
             "save_root": str(state.get("storyline_outputs_root") or "outputs"),
+            "allow_rebuild": True,
         })
-        if session.get("ok"):
+        healthy = bool(session.get("ok"))
+        failure: dict = {}
+        if healthy:
             session_id = str(session.get("session_id") or "")
             identity_token = str(session.get("identity_token") or "")
             profile_id = str(session.get("profile_id") or profile_id)
-            _safe_call(client, "open_platform_tabs", {
+        else:
+            failure = {
+                "failure_code": str(session.get("error") or "SESSION_CREATE_FAILED"),
+                "failure_category": str(session.get("failure_category") or ""),
+                "phase": str(session.get("phase") or ""),
+                "stderr_tail": str(session.get("stderr_tail") or "")[:400],
+            }
+        preflight_patch: dict = {}
+        if healthy:
+            healthy, diag = _session_health(
+                client, thread_id=thread_id, gate_id=GATE_ID,
+                session_id=session_id, identity_token=identity_token,
+            )
+            if not healthy:
+                failure = diag
+        if healthy:
+            try:
+                evidence = _run_noninteractive_preflight(platform_chain)
+                preflight = dict(evidence.get("preflight") or {})
+            except Exception as exc:  # noqa: BLE001
+                preflight = _normalized_preflight_error(exc, platform_chain)
+            classification = classify_preflight(preflight)
+            view = build_gate_manifest(
+                platform_chain=platform_chain, preflight=preflight, mode=mode,
+                nonce=manifest["gate_nonce"],
+                checklist_schema_version=int(
+                    manifest.get("checklist_schema_version") or CHECKLIST_SCHEMA_VERSION_V1
+                ),
+            )
+            preflight_patch = {
+                "preflight": view["preflight"],
+                "required_platforms": view["required_platforms"],
+                "platform_urls": view["platform_urls"],
+                "blocker_platforms": [
+                    str(r.get("platform") or "")
+                    for r in (preflight.get("results") or [])
+                    if isinstance(r, dict)
+                    and str(r.get("state") or "") in {
+                        "NOT_CHECKED", "CHECK_ERROR", "NOT_LOGGED_IN", "LOGIN_EXPIRED",
+                    }
+                ],
+            }
+            if classification in (
+                CLASS_SESSION_UNAVAILABLE, CLASS_LOCK_CONFLICT, CLASS_CONFIGURATION_ERROR,
+            ):
+                # 会话/锁/配置仍不可用:不得伪装成 waiting_human
+                healthy = False
+                failure = {"failure_code": reason_code_for(classification, blocker_check(preflight))}
+        if healthy:
+            # 注:open_tabs 是轻量 ready 元数据(不做真实导航),只作为 supervisor
+            # 层可用性检查;真实页面由预检导航打开。
+            opened = _safe_call(client, "open_platform_tabs", {
                 "thread_id": thread_id, "gate_id": GATE_ID,
                 "session_id": session_id, "identity_token": identity_token,
                 "platforms": manifest.get("required_platforms", []),
             })
-        rotated = _safe_call(client, "rotate_gate_nonce", {
-            "thread_id": thread_id, "gate_id": GATE_ID,
-            "workflow_attempt_id": workflow_attempt_id,
-            "expected_nonce": manifest["gate_nonce"],
-        })
-        if rotated.get("ok"):
-            manifest["gate_nonce"] = rotated.get("gate_nonce", manifest["gate_nonce"])
-        manifest["phase"] = PHASE_WAITING_HUMAN
-        manifest["session_ref"] = session_id
-        manifest["reason_code"] = ""
-        _emit(STATUS_TAG_PREFIX + "_retry_session")
+            if not opened.get("ok"):
+                healthy = False
+                failure = {
+                    "failure_code": str(opened.get("error") or "OPEN_TABS_FAILED"),
+                    "phase": "open_platform_tabs",
+                }
+        if healthy:
+            # open_tabs 之后再核验一次:期间掉线同样不得放行 confirm
+            healthy, diag = _session_health(
+                client, thread_id=thread_id, gate_id=GATE_ID,
+                session_id=session_id, identity_token=identity_token,
+            )
+            if not healthy:
+                failure = diag
+
+        new_phase = PHASE_WAITING_HUMAN if healthy else PHASE_SESSION_UNAVAILABLE
+        reason_code = "" if healthy else "GATE_SESSION_UNAVAILABLE"
+        patch = {
+            "phase": new_phase,
+            "verdict": VERDICT_PENDING,
+            "reason_code": reason_code,
+            "session_ref": session_id if healthy else "",
+            **preflight_patch,
+        }
+        if not healthy:
+            patch["blocker_platforms"] = list(manifest.get("blocker_platforms", []))
+        persisted = _persist_manifest_patch(
+            client, thread_id=thread_id, gate_id=GATE_ID,
+            workflow_attempt_id=workflow_attempt_id,
+            nonce=manifest["gate_nonce"], patch=patch,
+        )
+        if persisted:
+            manifest.update(patch)
+            rotated = _safe_call(client, "rotate_gate_nonce", {
+                "thread_id": thread_id, "gate_id": GATE_ID,
+                "workflow_attempt_id": workflow_attempt_id,
+                "expected_nonce": manifest["gate_nonce"],
+            })
+            if rotated.get("ok"):
+                manifest["gate_nonce"] = rotated.get(
+                    "gate_nonce", manifest["gate_nonce"]
+                )
+        manifest["phase"] = new_phase if persisted else str(
+            manifest.get("phase") or PHASE_SESSION_UNAVAILABLE
+        )
+        manifest["reason_code"] = reason_code if persisted else "GATE_STATE_STALE"
+        if not healthy:
+            manifest["failure"] = failure
+            _emit(
+                STATUS_TAG_PREFIX + "_retry_session_failed",
+                detail={"failure_code": str(failure.get("failure_code") or "")},
+            )
+        _emit(STATUS_TAG_PREFIX + "_retry_session", detail={"phase": new_phase})
         return {
             "status_log": append_status_tag(state, *tags),
             "login_gate": _state_record_from_manifest(manifest),
         }
 
     if action == ACTION_RETRY_CHECK:
-        # 同 session 重跑非交互预检,不重建浏览器
+        # 同 session 重跑非交互预检;会话不可用时必须保持 session_unavailable
         try:
             evidence = _run_noninteractive_preflight(platform_chain)
             preflight = dict(evidence.get("preflight") or {})
         except Exception as exc:  # noqa: BLE001
             preflight = _normalized_preflight_error(exc, platform_chain)
+        classification = classify_preflight(preflight)
         view = build_gate_manifest(
             platform_chain=platform_chain, preflight=preflight, mode=mode,
             nonce=manifest["gate_nonce"],
+            checklist_schema_version=int(manifest.get("checklist_schema_version") or CHECKLIST_SCHEMA_VERSION_V1),
         )
-        classification = classify_preflight(preflight)
-        manifest["preflight"] = view["preflight"]
-        manifest["reason_code"] = reason_code_for(classification, blocker_check(preflight))
-        rotated = _safe_call(client, "rotate_gate_nonce", {
-            "thread_id": thread_id, "gate_id": GATE_ID,
-            "workflow_attempt_id": workflow_attempt_id,
-            "expected_nonce": manifest["gate_nonce"],
-        })
-        if rotated.get("ok"):
-            manifest["gate_nonce"] = rotated.get("gate_nonce", manifest["gate_nonce"])
-        manifest["phase"] = PHASE_WAITING_HUMAN
-        _emit(STATUS_TAG_PREFIX + "_retry_check")
+        session_ok, health_diag = _session_health(
+            client, thread_id=thread_id, gate_id=GATE_ID,
+            session_id=session_id, identity_token=identity_token,
+        )
+        unhealthy = (
+            not session_ok
+            or classification in (
+                CLASS_SESSION_UNAVAILABLE, CLASS_LOCK_CONFLICT, CLASS_CONFIGURATION_ERROR,
+            )
+        )
+        new_phase = PHASE_SESSION_UNAVAILABLE if unhealthy else PHASE_WAITING_HUMAN
+        reason_code = (
+            "GATE_SESSION_UNAVAILABLE" if unhealthy
+            else reason_code_for(classification, blocker_check(preflight))
+        )
+        patch = {
+            "phase": new_phase,
+            "verdict": VERDICT_PENDING,
+            "reason_code": reason_code,
+            "preflight": view["preflight"],
+            "required_platforms": view["required_platforms"],
+            "platform_urls": view["platform_urls"],
+            "session_ref": session_id,
+        }
+        if _persist_manifest_patch(
+            client, thread_id=thread_id, gate_id=GATE_ID,
+            workflow_attempt_id=workflow_attempt_id,
+            nonce=manifest["gate_nonce"], patch=patch,
+        ):
+            manifest.update(patch)
+            rotated = _safe_call(client, "rotate_gate_nonce", {
+                "thread_id": thread_id, "gate_id": GATE_ID,
+                "workflow_attempt_id": workflow_attempt_id,
+                "expected_nonce": manifest["gate_nonce"],
+            })
+            if rotated.get("ok"):
+                manifest["gate_nonce"] = rotated.get(
+                    "gate_nonce", manifest["gate_nonce"]
+                )
+        else:
+            new_phase = str(manifest.get("phase") or PHASE_SESSION_UNAVAILABLE)
+            reason_code = "GATE_STATE_STALE"
+        manifest["phase"] = new_phase
+        manifest["reason_code"] = reason_code
+        if unhealthy:
+            manifest["failure"] = health_diag
+            _emit(STATUS_TAG_PREFIX + "_retry_check_failed", detail={"phase": new_phase})
+        _emit(STATUS_TAG_PREFIX + "_retry_check", detail={"phase": new_phase})
         return {
             "status_log": append_status_tag(state, *tags),
             "login_gate": _state_record_from_manifest(manifest),
@@ -1038,5 +1444,6 @@ __all__ = [
     "blocker_check", "categories_from_preflight", "classify_preflight",
     "reason_code_for", "available_actions_for", "validate_resume_value",
     "validate_action_resume", "build_gate_manifest", "build_login_gate_payload",
-    "verify_human_gate", "write_waiting_artifacts", "storyline_login_gate_node",
+    "verify_human_gate", "write_waiting_artifacts", "normalize_operator_label",
+    "storyline_login_gate_node",
 ]
