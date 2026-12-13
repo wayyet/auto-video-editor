@@ -27,14 +27,16 @@ from __future__ import annotations
 import argparse
 import contextlib
 import hashlib
+import itertools
 import json
 import os
 import secrets
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Mapping, Optional
 
 PROTOCOL_VERSION = 1
 
@@ -60,6 +62,26 @@ ERR_UNKNOWN_COMMAND = "UNKNOWN_COMMAND"
 # Rev.2 gate manifest CAS 错误码
 ERR_GATE_MANIFEST_NOT_FOUND = "GATE_MANIFEST_NOT_FOUND"
 ERR_GATE_NONCE_STALE = "GATE_NONCE_STALE"
+ERR_SUPERVISOR_UNREACHABLE = "SUPERVISOR_UNREACHABLE"
+
+#: 请求文件存活上限(秒)。超过即视为调用方早已超时放弃的历史请求:只归档不执行。
+#: 必须大于最长的一次 IPC 等待(``PRODUCTION_COMMAND_TIMEOUTS`` 最大值),否则排队中的
+#: 合法请求会被误丢弃。事故 console-278d934ce278:新管家重放上一事故留下的 2160 个
+#: 历史请求,卡在第 6 个 ``create_or_get``(替早已结束的旧线程启动浏览器),ping 无人应答。
+REQUEST_TTL_S = 600.0
+
+#: 生产客户端的按命令等待上限(秒)。默认 ``timeout_s``(5 秒)只够轻量命令;
+#: 会话启动(上限 420 秒)与登录复核(上限 120 秒)必须给足,否则正常的慢启动会被
+#: 误判成 IPC_TIMEOUT。
+PRODUCTION_COMMAND_TIMEOUTS: dict[str, float] = {
+    "create_or_get": 480.0,
+    "verify_login": 150.0,
+    "close": 60.0,
+    "open_platform_tabs": 30.0,
+    "health": 30.0,
+    "mark_state": 30.0,
+    "mark_gate_terminal": 30.0,
+}
 
 GATE_MANIFEST_SCHEMA_VERSION = 2
 
@@ -77,9 +99,15 @@ def _short_id(value: str) -> str:
     return hashlib.sha256(str(value).encode("utf-8")).hexdigest()[:16]
 
 
+#: 临时文件序号:主循环与 ping 看门狗线程可能并发写同一目标,临时名必须每次唯一
+_TMP_SEQ = itertools.count()
+
+
 def _atomic_write(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(path.name + f".tmp.{os.getpid()}")
+    tmp = path.with_name(
+        path.name + f".tmp.{os.getpid()}.{threading.get_ident()}.{next(_TMP_SEQ)}"
+    )
     with tmp.open("w", encoding="utf-8", newline="\n") as fh:
         json.dump(payload, fh, ensure_ascii=False, sort_keys=True, default=str)
         fh.flush()
@@ -183,7 +211,8 @@ class SessionBackend:
     def health(self, *, session_id: str) -> dict[str, Any]:
         raise NotImplementedError
 
-    def open_tabs(self, *, session_id: str, platforms: list[str]) -> dict[str, Any]:
+    def open_tabs(self, *, session_id: str, platforms: list[str],
+                  urls: Optional[dict[str, str]] = None) -> dict[str, Any]:
         raise NotImplementedError
 
     def verify_login(self, *, session_id: str, platform: str,
@@ -226,7 +255,7 @@ class FakeBackend(SessionBackend):
             "browser_context_usable": alive,
         }
 
-    def open_tabs(self, *, session_id, platforms):
+    def open_tabs(self, *, session_id, platforms, urls=None):
         s = self.sessions.get(session_id)
         if not s or s["closed"]:
             return {"ok": False, "error": ERR_SESSION_NOT_FOUND}
@@ -358,6 +387,8 @@ class SessionSupervisor:
             "reentry_count", "reentry_max", "session_ref", "preflight",
             "expires_at", "checked_at", "available_actions", "blocker_platforms",
             "required_platforms", "platform_urls",
+            # 关卡确认窗口的展示补充:失败原因一句话、登录页是否已自动打开
+            "failure_detail", "pages_opened",
             # P0-09:checklist schema 版本与勾选项(新任务 v2 写空数组)
             "checklist_schema_version", "checklist_items",
         }
@@ -626,12 +657,17 @@ class SessionSupervisor:
         return rec, None
 
     def open_platform_tabs(self, *, thread_id, gate_id, session_id,
-                           identity_token, platforms) -> dict[str, Any]:
+                           identity_token, platforms,
+                           urls: Optional[dict[str, str]] = None) -> dict[str, Any]:
         _, err = self._resolve(thread_id=thread_id, gate_id=gate_id,
                                session_id=session_id, identity_token=identity_token)
         if err is not None:
             return err
-        result = self.backend.open_tabs(session_id=session_id, platforms=list(platforms))
+        # urls 由调用方给(平台登录页事实源在节点侧);旧测试替身不认识该参数,缺省不传
+        extra = {"urls": dict(urls)} if urls else {}
+        result = self.backend.open_tabs(
+            session_id=session_id, platforms=list(platforms), **extra
+        )
         if not result.get("ok", True):
             return self._err(ERR_BACKEND_FAILED, message=str(result.get("error", "")))
         return {"ok": True, "platforms": result.get("platforms", {})}
@@ -718,13 +754,17 @@ def _dt_parse(value: str) -> float:
 # 文件 mailbox IPC（进程无关；worker 重启后重新创建 client 即可 attach）
 # ---------------------------------------------------------------------------
 class SupervisorClient:
-    def __init__(self, mailbox_dir: Path, *, timeout_s: float = 30.0) -> None:
+    def __init__(self, mailbox_dir: Path, *, timeout_s: float = 30.0,
+                 command_timeouts: Optional[Mapping[str, float]] = None) -> None:
         self.mailbox_dir = Path(mailbox_dir)
         self.req_dir = self.mailbox_dir / "requests"
         self.resp_dir = self.mailbox_dir / "responses"
         self.timeout_s = float(timeout_s)
+        self.command_timeouts = {
+            str(k): float(v) for k, v in (command_timeouts or {}).items()
+        }
 
-    def call(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+    def _write_request(self, command: str, payload: dict[str, Any]) -> str:
         self.req_dir.mkdir(parents=True, exist_ok=True)
         self.resp_dir.mkdir(parents=True, exist_ok=True)
         request_id = uuid.uuid4().hex
@@ -734,14 +774,26 @@ class SupervisorClient:
             "command": command,
             "payload": payload,
         })
+        return request_id
+
+    def _wait_response(self, request_id: str, timeout: float) -> dict[str, Any]:
         resp_path = self.resp_dir / f"{request_id}.json"
-        deadline = time.monotonic() + self.timeout_s
+        deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             data = _read_json(resp_path)
             if data is not None:
                 return data
             time.sleep(0.02)
         return {"ok": False, "error": "IPC_TIMEOUT"}
+
+    def call(self, command: str, payload: dict[str, Any]) -> dict[str, Any]:
+        timeout = float(self.command_timeouts.get(command, self.timeout_s))
+        if timeout > self.timeout_s:
+            # 长耗时命令先探活:管家已死时立即失败,不白等几分钟(ping 自身不递归)
+            if not self.call("ping", {}).get("ok"):
+                return {"ok": False, "error": ERR_SUPERVISOR_UNREACHABLE}
+        request_id = self._write_request(command, payload)
+        return self._wait_response(request_id, timeout)
 
 
 _DISPATCH: dict[str, str] = {
@@ -758,6 +810,54 @@ _DISPATCH: dict[str, str] = {
     "rotate_gate_nonce": "rotate_gate_nonce",
     "mark_gate_terminal": "mark_gate_terminal",
 }
+
+
+def _request_age_s(req_path: Path) -> float:
+    """请求文件自写入起经过的秒数;取不到 stat 按 0(保守不丢弃)。"""
+    try:
+        return max(0.0, time.time() - req_path.stat().st_mtime)
+    except OSError:
+        return 0.0
+
+
+def _ping_watchdog(
+    *,
+    req_dir: Path,
+    resp_dir: Path,
+    processed_dir: Path,
+    supervisor: "SessionSupervisor",
+    main_busy: threading.Event,
+    stop_evt: threading.Event,
+) -> None:
+    """主循环被长耗时命令(会话启动/登录复核)占住时,代为应答 ping。
+
+    管家是单线程的:``create_or_get`` 最长可阻塞 420 秒,期间 ``ensure_supervisor``
+    的 ping 探测得不到应答,调用方会误判管家已死。ping 是只读命令,可安全地由
+    旁路线程应答;非 ping 请求一律留给主循环(状态机不是线程安全的)。
+    """
+    answered: set[str] = set()
+    while not stop_evt.wait(0.2):
+        if not main_busy.is_set():
+            answered.clear()
+            continue
+        for req_path in sorted(req_dir.glob("*.json")):
+            if stop_evt.is_set():
+                return
+            request_id = req_path.stem
+            if request_id in answered:
+                continue
+            stale = _request_age_s(req_path) > REQUEST_TTL_S
+            req = None if stale else _read_json(req_path)
+            if req is not None and str(req.get("command") or "") != "ping":
+                continue
+            if not stale:
+                _atomic_write(resp_dir / f"{request_id}.json", {
+                    "protocol_version": PROTOCOL_VERSION,
+                    "request_id": request_id,
+                    **supervisor.ping(),
+                })
+            _archive_request(req_path, processed_dir)
+            answered.add(request_id)
 
 
 def serve_forever(*, mailbox_dir: Path, state_dir: Path, backend: SessionBackend,
@@ -777,6 +877,7 @@ def serve_forever(*, mailbox_dir: Path, state_dir: Path, backend: SessionBackend
     instance_lock = _acquire_instance_lock(state_dir)
     if instance_lock is None:
         return  # 已有存活管家:不启动第二个 serve
+    stop_evt = threading.Event()  # finally 要用:必须在 try 之前定义
     try:
         supervisor = SessionSupervisor(
             state_dir=state_dir, backend=backend, session_ttl_s=session_ttl_s
@@ -787,6 +888,14 @@ def serve_forever(*, mailbox_dir: Path, state_dir: Path, backend: SessionBackend
         processed_dir = req_dir / "processed"
         with contextlib.suppress(OSError):
             processed_dir.mkdir(parents=True, exist_ok=True)
+        # ping 看门狗:主循环忙于长耗时命令时保证存活探测仍有人应答
+        main_busy = threading.Event()
+        threading.Thread(
+            target=_ping_watchdog,
+            kwargs=dict(req_dir=req_dir, resp_dir=resp_dir, processed_dir=processed_dir,
+                        supervisor=supervisor, main_busy=main_busy, stop_evt=stop_evt),
+            daemon=True, name="supervisor-ping-watchdog",
+        ).start()
         done: set[str] = set()
         iteration = 0
         while True:
@@ -799,33 +908,52 @@ def serve_forever(*, mailbox_dir: Path, state_dir: Path, backend: SessionBackend
                 request_id = req_path.stem
                 if request_id in done:
                     continue
-                req = _read_json(req_path)
-                if req is None:
+                # "忙"标记覆盖单个请求的整个处理过程(含归档):启动时一口气归档上千个
+                # 历史请求的那几秒,同样由看门狗代答 ping
+                main_busy.set()
+                try:
+                    # F3 存量:归档机制上线前遗留的历史请求。调用方早已超时放弃,
+                    # 只归档不执行 —— 否则新管家会替早已结束的线程启动浏览器并占住
+                    # 单会话锁。
+                    if _request_age_s(req_path) > REQUEST_TTL_S:
+                        _archive_request(req_path, processed_dir)
+                        done.add(request_id)
+                        continue
+                    req = _read_json(req_path)
+                    if req is None:
+                        _archive_request(req_path, processed_dir)
+                        done.add(request_id)
+                        continue
+                    command = str(req.get("command") or "")
+                    payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
+                    method = _DISPATCH.get(command)
+                    if method is None:
+                        response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=command)
+                    else:
+                        try:
+                            response = getattr(supervisor, method)(**payload)
+                        except TypeError as exc:
+                            response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=str(exc)[:200])
+                        except Exception as exc:  # noqa: BLE001
+                            response = SessionSupervisor._err(ERR_BACKEND_FAILED, message=type(exc).__name__)
+                    try:
+                        _atomic_write(resp_dir / f"{request_id}.json", {
+                            "protocol_version": PROTOCOL_VERSION,
+                            "request_id": request_id,
+                            **response,
+                        })
+                    except OSError:
+                        # 响应写不出(磁盘/占用):丢弃该请求,绝不让管家退出,
+                        # 也不留着重放有副作用的命令;调用方按 IPC 超时归一化。
+                        pass
+                    # 先写响应再归档请求:调用方凭 response 文件取结果,请求移走不影响它。
                     _archive_request(req_path, processed_dir)
                     done.add(request_id)
-                    continue
-                command = str(req.get("command") or "")
-                payload = req.get("payload") if isinstance(req.get("payload"), dict) else {}
-                method = _DISPATCH.get(command)
-                if method is None:
-                    response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=command)
-                else:
-                    try:
-                        response = getattr(supervisor, method)(**payload)
-                    except TypeError as exc:
-                        response = SessionSupervisor._err(ERR_UNKNOWN_COMMAND, message=str(exc)[:200])
-                    except Exception as exc:  # noqa: BLE001
-                        response = SessionSupervisor._err(ERR_BACKEND_FAILED, message=type(exc).__name__)
-                _atomic_write(resp_dir / f"{request_id}.json", {
-                    "protocol_version": PROTOCOL_VERSION,
-                    "request_id": request_id,
-                    **response,
-                })
-                # 先写响应再归档请求:调用方凭 response 文件取结果,请求移走不影响它。
-                _archive_request(req_path, processed_dir)
-                done.add(request_id)
+                finally:
+                    main_busy.clear()
             time.sleep(0.02)
     finally:
+        stop_evt.set()
         _release_instance_lock(instance_lock)
 
 
@@ -841,7 +969,10 @@ def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
 
     mailbox_dir = Path(mailbox_dir)
     state_dir = Path(state_dir)
-    client = SupervisorClient(mailbox_dir, timeout_s=min(timeout_s, 5.0))
+    client = SupervisorClient(
+        mailbox_dir, timeout_s=min(timeout_s, 5.0),
+        command_timeouts=PRODUCTION_COMMAND_TIMEOUTS,
+    )
     pong = client.call("ping", {})
     if pong.get("ok") and pong.get("pong"):
         return client  # 已存活，绝不重复启动
@@ -879,11 +1010,18 @@ def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
         "--mailbox-dir", str(mailbox_dir),
         "--state-dir", str(state_dir),
     ]
+    # 管家输出落盘:此前 stdout/stderr 直接丢弃,两起事故里管家的死因都无从查证。
+    # 打不开日志时退回丢弃,不因日志问题影响启动。
+    log_fh = None
+    with contextlib.suppress(OSError):
+        log_path = state_dir.parent / "logs" / "supervisor.log"
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        log_fh = log_path.open("ab")
     kwargs: dict[str, Any] = {
         "cwd": str(Path(__file__).resolve().parents[1]),
         "stdin": subprocess.DEVNULL,
-        "stdout": subprocess.DEVNULL,
-        "stderr": subprocess.DEVNULL,
+        "stdout": log_fh if log_fh is not None else subprocess.DEVNULL,
+        "stderr": subprocess.STDOUT if log_fh is not None else subprocess.DEVNULL,
     }
     if os.name == "nt":
         kwargs["creationflags"] = (
@@ -892,7 +1030,11 @@ def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
         )
     else:  # pragma: no cover - POSIX 分支
         kwargs["start_new_session"] = True
-    subprocess.Popen(cmd, **kwargs)
+    try:
+        subprocess.Popen(cmd, **kwargs)
+    finally:
+        if log_fh is not None:
+            log_fh.close()
 
     deadline = time.monotonic() + timeout_s
     while time.monotonic() < deadline:
@@ -914,6 +1056,11 @@ def _main(argv: Optional[list[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     # 生产后端延迟 import：外部 MC 未安装时仍可用 FakeBackend 跑生命周期测试。
+    print(
+        f"[supervisor] serve starting pid={os.getpid()} "
+        f"mailbox={args.mailbox_dir}",
+        flush=True,
+    )
     backend = _build_production_backend()
     serve_forever(
         mailbox_dir=Path(args.mailbox_dir),

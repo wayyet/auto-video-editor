@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -304,3 +305,176 @@ def test_serve_does_not_replay_processed_requests(tmp_path):
         max_iterations=2,
     )
     assert backend.launch_count == 1, "新管家不得重放已归档的历史请求"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-13 事故 console-278d934ce278:历史积压重放 / 忙时 ping 无应答 /
+# 5 秒 IPC 超时不够长耗时命令
+# ---------------------------------------------------------------------------
+def _write_request(req_dir: Path, req_id: str, command: str, payload: dict | None = None):
+    import json
+
+    (req_dir / f"{req_id}.json").write_text(json.dumps({
+        "protocol_version": 1, "request_id": req_id, "command": command,
+        "payload": payload or {},
+    }), encoding="utf-8")
+
+
+def _backlog(tmp_path: Path) -> tuple[Path, Path]:
+    mailbox = tmp_path / "mailbox"
+    (mailbox / "requests").mkdir(parents=True)
+    (mailbox / "responses").mkdir(parents=True)
+    return mailbox, tmp_path / "state"
+
+
+def test_serve_archives_stale_backlog_without_executing(tmp_path):
+    """归档机制上线前遗留的历史请求只归档不执行。
+
+    事故现场:信箱里 2160 个上一事故留下的请求,其中 541 个 create_or_get。新管家
+    按文件名顺序重放,卡在第 6 个(替早已结束的线程启动浏览器),ping 无人应答。
+    """
+    import os
+    from login_gate.session_supervisor import REQUEST_TTL_S, serve_forever
+
+    mailbox, state = _backlog(tmp_path)
+    req_dir = mailbox / "requests"
+    create_payload = {"thread_id": "old", "gate_id": "login_gate",
+                      "platform_chain": ["xhs"], "headless": False,
+                      "cdp_port": 9222, "save_root": "C:/old"}
+    # 文件名排序在前 5 个的是轻量命令,第 6 个起是 create_or_get(与事故顺序一致)
+    stale_ids = [f"00{n}-stale" for n in range(8)]
+    for index, req_id in enumerate(stale_ids):
+        _write_request(req_dir, req_id,
+                       "get_or_create_gate_manifest" if index < 5 else "create_or_get",
+                       create_payload if index >= 5 else None)
+    old = time.time() - REQUEST_TTL_S - 60
+    for req_id in stale_ids:
+        os.utime(req_dir / f"{req_id}.json", (old, old))
+
+    backend = FakeBackend()
+    serve_forever(mailbox_dir=mailbox, state_dir=state, backend=backend, max_iterations=2)
+
+    assert backend.launch_count == 0, "历史 create_or_get 不得被执行"
+    for req_id in stale_ids:
+        assert not (req_dir / f"{req_id}.json").exists(), "历史请求必须移出 requests/"
+        assert (req_dir / "processed" / f"{req_id}.json").exists()
+
+
+def test_serve_still_executes_fresh_requests(tmp_path):
+    """TTL 只清理历史积压;刚写入的请求(含 create_or_get)照常执行。"""
+    from login_gate.session_supervisor import serve_forever
+
+    mailbox, state = _backlog(tmp_path)
+    _write_request(mailbox / "requests", "fresh-create", "create_or_get", {
+        "thread_id": "t", "gate_id": "login_gate", "platform_chain": ["xhs"],
+        "headless": False, "cdp_port": 9222, "save_root": "C:/p",
+    })
+    backend = FakeBackend()
+    serve_forever(mailbox_dir=mailbox, state_dir=state, backend=backend, max_iterations=2)
+    assert backend.launch_count == 1
+
+
+class _BlockingBackend(FakeBackend):
+    """create 阻塞到 release 置位(10 秒兜底),模拟真实后端最长 420 秒的"等待会话就绪"。"""
+
+    def __init__(self, release: "threading.Event") -> None:
+        super().__init__()
+        self._release = release
+
+    def start(self, **kwargs):
+        deadline = time.monotonic() + 10
+        while not self._release.is_set() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        return super().start(**kwargs)
+
+
+def _run_blocking_server(mailbox_dir: str, state_dir: str, stop_file: str) -> None:
+    """独立进程入口:每个 create 阻塞 4 秒(模块级函数,spawn 可导入)。"""
+    from login_gate.session_supervisor import serve_forever
+
+    release = threading.Event()
+    threading.Timer(4.0, release.set).start()
+    serve_forever(
+        mailbox_dir=Path(mailbox_dir), state_dir=Path(state_dir),
+        backend=_BlockingBackend(release), stop_file=Path(stop_file),
+    )
+
+
+def test_ping_answered_while_supervisor_is_busy(tmp_path):
+    """主循环被长耗时命令占住时,ping 仍必须有人应答。
+
+    ensure_supervisor 只凭 ping 判定管家是否存活:忙时不应答 → 调用方误判管家
+    已死 → 再拉一个,或直接 "supervisor 启动后 ping 超时"。
+    """
+    import multiprocessing as mp
+    import threading
+    from login_gate.session_supervisor import SupervisorClient
+
+    mailbox, state = _backlog(tmp_path)
+    stop = tmp_path / "stop.flag"
+    proc = mp.get_context("spawn").Process(
+        target=_run_blocking_server, args=(str(mailbox), str(state), str(stop)), daemon=True
+    )
+    proc.start()
+    client = SupervisorClient(mailbox, timeout_s=5.0)
+    try:
+        deadline = time.time() + 20
+        while time.time() < deadline:
+            if client.call("ping", {}).get("pong"):
+                break
+            time.sleep(0.05)
+        else:  # pragma: no cover - 启动失败兜底
+            raise AssertionError("supervisor 未启动")
+
+        # 一条会让主循环阻塞约 4 秒的 create_or_get,与 ping 并发
+        slow = threading.Thread(
+            target=lambda: client.call("create_or_get", {
+                "thread_id": "busy", "gate_id": "login_gate", "platform_chain": ["xhs"],
+                "headless": False, "cdp_port": 9222, "save_root": "C:/p",
+            }),
+            daemon=True,
+        )
+        slow.start()
+        time.sleep(1.0)  # 主循环已进入阻塞的 backend.start
+        started = time.monotonic()
+        pong = client.call("ping", {})
+        elapsed = time.monotonic() - started
+        assert pong.get("pong") is True, "管家忙时也必须应答 ping"
+        assert elapsed < 3.0, f"ping 等待过久:{elapsed:.1f}s"
+        slow.join(timeout=20)
+    finally:
+        stop.touch()
+        proc.join(timeout=10)
+        if proc.is_alive():
+            proc.terminate()
+            proc.join(timeout=2)
+
+
+def test_long_command_fails_fast_when_supervisor_dead(tmp_path):
+    """长耗时命令先探活:管家已死时立即失败,不白等数分钟。"""
+    from login_gate.session_supervisor import (
+        ERR_SUPERVISOR_UNREACHABLE,
+        PRODUCTION_COMMAND_TIMEOUTS,
+        SupervisorClient,
+    )
+
+    mailbox, _state = _backlog(tmp_path)
+    client = SupervisorClient(mailbox, timeout_s=0.3, command_timeouts=PRODUCTION_COMMAND_TIMEOUTS)
+    started = time.monotonic()
+    res = client.call("create_or_get", {"thread_id": "t", "gate_id": "login_gate",
+                                        "platform_chain": ["xhs"], "headless": False,
+                                        "cdp_port": 9222, "save_root": "C:/p"})
+    assert res["ok"] is False and res["error"] == ERR_SUPERVISOR_UNREACHABLE
+    assert time.monotonic() - started < 10
+
+
+def test_command_timeout_exceeds_default_when_configured(tmp_path):
+    """配置了按命令超时后,慢命令的等待上限取该命令的值,而不是默认 5 秒。"""
+    from login_gate.session_supervisor import PRODUCTION_COMMAND_TIMEOUTS, SupervisorClient
+
+    mailbox, _state = _backlog(tmp_path)
+    client = SupervisorClient(mailbox, timeout_s=5.0, command_timeouts=PRODUCTION_COMMAND_TIMEOUTS)
+    assert client.command_timeouts["create_or_get"] > 5.0
+    assert client.command_timeouts["verify_login"] > 5.0
+    # 未单独配置的命令仍用默认超时
+    assert "ping" not in client.command_timeouts

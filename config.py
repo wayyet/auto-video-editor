@@ -312,6 +312,24 @@ if _raw_login_human_gate not in _LOGIN_HUMAN_GATE_MODES:
     )
 STORYLINE_LOGIN_HUMAN_GATE: str = _raw_login_human_gate
 
+# 人工登录关卡确认的平台范围(2026-12-13):默认只确认小红书 + 抖音。逗号分隔,
+# 须为已准入平台;空串 = 退回整条检索平台链。只决定人工关卡**展示与复核**的平台,
+# 不改变检索节点自身的平台链与回退顺序。非法值导入期 fail-fast。
+_raw_login_gate_platforms = os.environ.get(
+    "STORYLINE_LOGIN_GATE_PLATFORMS", "xhs,dy"
+).strip().lower()
+STORYLINE_LOGIN_GATE_PLATFORMS: tuple[str, ...] = tuple(
+    chunk.strip() for chunk in _raw_login_gate_platforms.split(",") if chunk.strip()
+)
+_bad_login_gate_platforms = sorted(
+    {p for p in STORYLINE_LOGIN_GATE_PLATFORMS if p not in _MC_PLATFORM_WHITELIST}
+)
+if _bad_login_gate_platforms:
+    raise ValueError(
+        f"STORYLINE_LOGIN_GATE_PLATFORMS={_raw_login_gate_platforms!r} 非法；"
+        f"包含未准入平台 {_bad_login_gate_platforms}(白名单 {_MC_PLATFORM_WHITELIST})"
+    )
+
 # 人工关卡窗口租约/新鲜度/截图/override 上限(第14期 §6)。v1:
 # 截图默认关闭;override 上限 0(禁止通用 runtime override);提醒间隔仅登记不启用。
 _raw_login_gate_ttl_min = int(

@@ -115,8 +115,8 @@ def test_session_failure_ends_in_interrupt_not_loop(monkeypatch, tmp_path):
     sup = _FailSupervisor()
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
     monkeypatch.setattr(
-        ng, "_run_noninteractive_preflight",
-        lambda chain: {"preflight": {"verdict": "failed", "results": []}, "verdict": "failed"},
+        ng, "_run_session_preflight",
+        lambda chain, **kw: {"preflight": {"verdict": "failed", "results": []}, "verdict": "failed"},
     )
     graph = _build_min_graph()
     thread = "graph-session-failure"
@@ -148,3 +148,42 @@ def test_session_failure_ends_in_interrupt_not_loop(monkeypatch, tmp_path):
     assert not snap2.interrupts, "取消后不得再次挂起"
     assert not snap2.next, "取消后流应结束,不得回到 gate 继续循环"
     assert "searched" not in graph.get_state(config_dict).values, "取消不得进入检索"
+
+
+def test_supervisor_boot_failure_pauses_instead_of_failing_run(monkeypatch, tmp_path):
+    """事故 console-278d934ce278 复现:ensure_supervisor 抛 RuntimeError。
+
+    修复前:异常从节点冒出,整条运行 failed,既不暂停也没有确认窗口。
+    修复后:流停在 interrupt,载荷带原始原因;人工取消后正常收尾。
+    """
+
+    def _raise_boot_failure():
+        raise RuntimeError("supervisor 启动后 ping 超时")
+
+    monkeypatch.setattr(ng, "_get_supervisor_client", _raise_boot_failure)
+    graph = _build_min_graph()
+    thread = "graph-boot-failure"
+    state = {
+        "session_id": thread, "status_log": [], "error_log": [],
+        "storyline_outputs_root": str(tmp_path), "workflow_attempt_id": "attempt-1",
+    }
+    config_dict = {"configurable": {"thread_id": thread}, "recursion_limit": 15}
+
+    graph.invoke(state, config=config_dict)  # 不得抛 RuntimeError
+    snap = graph.get_state(config_dict)
+    assert snap.interrupts, "会话管家拉不起来必须挂起,不得让运行 failed"
+    assert "searched" not in snap.values
+    payload = snap.interrupts[0].value
+    assert payload["phase"] == "session_unavailable"
+    assert payload["available_actions"] == ["retry_session", "cancel"]
+    assert "supervisor 启动后 ping 超时" in payload["failure_detail"]
+
+    cancel_value = {
+        "checkpoint": ng.CHECKPOINT, "gate_id": ng.GATE_ID,
+        "gate_nonce": payload["gate_nonce"], "action": "cancel",
+        "operator_label": "op",
+    }
+    graph.invoke(Command(resume=cancel_value), config=config_dict)
+    snap2 = graph.get_state(config_dict)
+    assert not snap2.interrupts and not snap2.next
+    assert snap2.values["login_gate"]["verdict"] == "cancelled"

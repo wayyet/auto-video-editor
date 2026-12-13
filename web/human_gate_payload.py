@@ -61,8 +61,9 @@ _FALLBACK_META = {
 #: login_gate 按 phase 给出的操作指引(P1:不再提示"逐项勾选五项")
 _LOGIN_HINTS: dict[str, str] = {
     "waiting_human": (
-        "在任务专用浏览器窗口逐平台完成登录,然后点击「确认恢复」;"
-        "服务端会在同一会话中逐平台复核登录状态,复核通过才继续检索。"
+        "请在已弹出的任务专用浏览器窗口完成登录(登录页已为你打开),"
+        "可点「重新检测登录态」刷新状态;全部显示已登录后再点「确认恢复」。"
+        "服务端会在同一浏览器会话中逐平台复核,复核通过才继续下一个节点。"
     ),
     "session_unavailable": (
         "当前没有可用的登录浏览器会话(可能是另一任务占用、浏览器异常或启动失败)。"
@@ -239,6 +240,8 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
                         "state": str(r.get("state") or "")[:20],
                         "failure_category": str(r.get("failure_category") or "")[:40],
                         "failure_code": str(r.get("failure_code") or "")[:60],
+                        # 平台侧一句话原因(MC 侧已脱敏限长),只用于展示
+                        "message": str(r.get("message") or "")[:200],
                     }
                     for r in (preflight.get("results") or [])
                     if isinstance(r, dict)
@@ -246,6 +249,15 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
             }
         else:
             gate["preflight"] = {"verdict": "", "results": []}
+        # 失败原因一句话(如会话管家拉不起来 / 会话启动失败),不含凭据
+        gate["failure_detail"] = str(payload.get("failure_detail") or "")[:200]
+        # 登录页是否已自动开进任务专用浏览器窗口(逐平台;缺字段按未知处理)
+        pages_opened = payload.get("pages_opened")
+        gate["pages_opened"] = {
+            str(p): bool(v)
+            for p, v in pages_opened.items()
+            if isinstance(p, str) and p in PLATFORM_URLS
+        } if isinstance(pages_opened, dict) else {}
         # Rev.2:展示 reason_code / 平台状态摘要 / 轮次 / 可用动作(全部白名单+清洗)
         gate["reason_code"] = str(payload.get("reason_code") or "")[:60]
         gate["phase"] = str(payload.get("phase") or "")[:40]

@@ -166,7 +166,7 @@ def test_check_error_interrupts_and_writes_waiting_artifacts(monkeypatch, tmp_pa
     # interrupt 载荷自带当前 manifest nonce,直接回传 confirm 即可完成本回合。
     captured: list[dict] = []
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight", lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "_run_session_preflight", lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
     monkeypatch.setattr(ng, "interrupt", lambda p: captured.append(p) or _confirm(p))
     ng.storyline_login_gate_node(_state())
     assert captured, "CHECK_ERROR 必须进入 interrupt,不得静默 unavailable"
@@ -187,7 +187,7 @@ def test_replay_reuses_nonce_and_preflight(monkeypatch):
     captured: list[dict] = []
     preflight_calls = {"n": 0}
 
-    def pf(chain):
+    def pf(chain, **kw):
         preflight_calls["n"] += 1
         return {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"}
 
@@ -201,7 +201,7 @@ def test_replay_reuses_nonce_and_preflight(monkeypatch):
         return _confirm(payload)
 
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight", pf)
+    monkeypatch.setattr(ng, "_run_session_preflight", pf)
     monkeypatch.setattr(ng, "interrupt", interrupt_first_then_resume)
     with pytest.raises(_GraphInterrupt):
         ng.storyline_login_gate_node(_state())
@@ -215,7 +215,7 @@ def test_confirm_all_logged_in_passes(monkeypatch):
     sup = FakeSupervisor(login_states={p: "LOGGED_IN" for p in CHAIN})
     captured: list[dict] = []
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight", lambda chain: {"preflight": dict(PASS_PF), "verdict": "pass"})
+    monkeypatch.setattr(ng, "_run_session_preflight", lambda chain, **kw: {"preflight": dict(PASS_PF), "verdict": "pass"})
     monkeypatch.setattr(ng, "interrupt", lambda p: captured.append(p) or _confirm(p))
     out = ng.storyline_login_gate_node(_state())
     assert out["login_gate"]["verdict"] == "pass"
@@ -232,7 +232,7 @@ def test_confirm_failure_reinterrupts_with_rotated_nonce(monkeypatch):
         return _confirm(payload)  # 每次 confirm 都用当前 payload 的 nonce
 
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight", lambda chain: {"preflight": dict(PASS_PF), "verdict": "pass"})
+    monkeypatch.setattr(ng, "_run_session_preflight", lambda chain, **kw: {"preflight": dict(PASS_PF), "verdict": "pass"})
     monkeypatch.setattr(ng, "interrupt", fake_interrupt)
     # 第一次 confirm 失败:节点返回 recheck_failed(非终态),状态机由 graph 回到 gate
     out = ng.storyline_login_gate_node(_state())
@@ -249,7 +249,7 @@ def test_max_attempts_stays_waiting(monkeypatch):
     monkeypatch.setattr(config, "STORYLINE_LOGIN_GATE_MAX_ATTEMPTS", 1)
     captured: list[dict] = []
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight", lambda chain: {"preflight": dict(PASS_PF), "verdict": "pass"})
+    monkeypatch.setattr(ng, "_run_session_preflight", lambda chain, **kw: {"preflight": dict(PASS_PF), "verdict": "pass"})
     monkeypatch.setattr(ng, "interrupt", lambda p: captured.append(p) or _confirm(p))
     out = ng.storyline_login_gate_node(_state())
     assert out["login_gate"]["verdict"] == "recheck_failed"  # 非终态,不进入 search
@@ -263,7 +263,7 @@ def test_cancel_marks_cancelled(monkeypatch):
     sup = FakeSupervisor()
     captured: list[dict] = []
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight", lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "_run_session_preflight", lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
 
     def cancel_value(payload):
         return {
@@ -282,7 +282,7 @@ def test_retry_session_rebuilds_session(monkeypatch):
     sup = FakeSupervisor()
     captured: list[dict] = []
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight", lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "_run_session_preflight", lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
 
     def retry_value(payload):
         return {
@@ -323,8 +323,8 @@ def test_first_create_failure_interrupts_instead_of_returning(monkeypatch):
 
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
     monkeypatch.setattr(
-        ng, "_run_noninteractive_preflight",
-        lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"},
+        ng, "_run_session_preflight",
+        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"},
     )
     monkeypatch.setattr(ng, "interrupt", fake_interrupt)
     out = ng.storyline_login_gate_node(_state())
@@ -389,8 +389,8 @@ def _manifest(sup) -> dict:
 def test_retry_session_success_persists_waiting_human(monkeypatch):
     sup = FakeSupervisor()
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight",
-                        lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
     monkeypatch.setattr(ng, "interrupt", lambda p: _retry_action("retry_session")(p))
     out = ng.storyline_login_gate_node(_state())
     assert out["login_gate"]["phase"] == "waiting_human"
@@ -404,8 +404,8 @@ def test_retry_session_success_persists_waiting_human(monkeypatch):
 def test_retry_session_create_failure_keeps_unavailable(monkeypatch):
     sup = FakeSupervisor()
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight",
-                        lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
 
     def retry(payload):
         sup.create_ok = False  # 首次建会话成功后,重建失败
@@ -428,8 +428,8 @@ def test_retry_session_create_failure_keeps_unavailable(monkeypatch):
 def test_retry_session_open_tabs_failure_keeps_unavailable(monkeypatch):
     sup = FakeSupervisor()
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight",
-                        lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
 
     def retry(payload):
         sup.open_ok = False
@@ -444,8 +444,8 @@ def test_retry_session_open_tabs_failure_keeps_unavailable(monkeypatch):
 def test_retry_session_unhealthy_after_open_tabs_keeps_unavailable(monkeypatch):
     sup = FakeSupervisor()
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight",
-                        lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
 
     def retry(payload):
         sup.session_health = {"process_alive": False, "ipc_ok": True,
@@ -460,8 +460,8 @@ def test_retry_session_unhealthy_after_open_tabs_keeps_unavailable(monkeypatch):
 def test_retry_check_unhealthy_session_does_not_fake_waiting_human(monkeypatch):
     sup = FakeSupervisor()
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight",
-                        lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
 
     def retry(payload):
         sup.session_health = {"process_alive": False, "ipc_ok": False,
@@ -478,8 +478,8 @@ def test_retry_session_stale_nonce_returns_state_stale(monkeypatch):
     """CAS 失败(并发换 nonce)不得把本地状态伪装成已迁移。"""
     sup = FakeSupervisor()
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
-    monkeypatch.setattr(ng, "_run_noninteractive_preflight",
-                        lambda chain: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
 
     def retry(payload):
         rec = _manifest(sup)
@@ -489,3 +489,154 @@ def test_retry_session_stale_nonce_returns_state_stale(monkeypatch):
     monkeypatch.setattr(ng, "interrupt", retry)
     out = ng.storyline_login_gate_node(_state())
     assert out["login_gate"]["reason_code"] == "GATE_STATE_STALE"
+
+
+# ---- 2026-12-13 事故 console-278d934ce278:节点必须在任何情况下先挂起 ---------
+def _cancel_value(payload):
+    return {
+        "checkpoint": ng.CHECKPOINT, "gate_id": ng.GATE_ID,
+        "gate_nonce": payload["gate_nonce"], "action": "cancel",
+        "operator_label": "op",
+    }
+
+
+def test_supervisor_startup_failure_still_interrupts(monkeypatch):
+    """ensure_supervisor 抛 RuntimeError("supervisor 启动后 ping 超时") 时不得打断节点。
+
+    事故现场:节点在 _get_supervisor_client() 处抛错,既没暂停也没有确认窗口,
+    整个任务直接 failed。修复后必须走到 interrupt,并把原始原因展示出来。
+    """
+    captured: list[dict] = []
+
+    def raise_boot_failure():
+        raise RuntimeError("supervisor 启动后 ping 超时")
+
+    monkeypatch.setattr(ng, "_get_supervisor_client", raise_boot_failure)
+    monkeypatch.setattr(ng, "interrupt", lambda p: captured.append(p) or _cancel_value(p))
+    out = ng.storyline_login_gate_node(_state())  # 不得抛异常
+
+    assert len(captured) == 1, "会话管家拉不起来也必须挂起等人"
+    payload = captured[0]
+    assert payload["phase"] == "session_unavailable"
+    assert payload["available_actions"] == ["retry_session", "cancel"]
+    assert "supervisor 启动后 ping 超时" in payload["failure_detail"]
+    assert [r["state"] for r in payload["preflight"]["results"]] == ["NOT_CHECKED", "NOT_CHECKED"]
+    assert out["login_gate"]["verdict"] == "cancelled"  # 人工取消 → 正常终态
+
+
+def test_gate_covers_xhs_and_dy_only_but_hashes_full_chain(monkeypatch):
+    """关卡只展示/复核小红书+抖音;平台链 hash 仍按整条检索链(搜索节点同链校验)。"""
+    sup = FakeSupervisor(login_states={"dy": "NOT_LOGGED_IN"})
+    captured: list[dict] = []
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
+    monkeypatch.setattr(ng, "interrupt", lambda p: captured.append(p) or _cancel_value(p))
+    ng.storyline_login_gate_node(_state())
+
+    payload = captured[0]
+    assert payload["required_platforms"] == ["xhs", "dy"]
+    assert set(payload["platform_urls"]) == {"xhs", "dy"}
+    states = {r["platform"]: r["state"] for r in payload["preflight"]["results"]}
+    assert states == {"xhs": "LOGGED_IN", "dy": "NOT_LOGGED_IN"}
+    assert payload["blocker_platforms"] == ["dy"]
+    assert payload["reason_code"] == "GATE_AUTH_REQUIRED"  # 确有平台未登录
+    # 检测只针对关卡平台,且都在关卡会话内完成
+    verified = [c[1]["platform"] for c in sup.calls if c[0] == "verify_login"]
+    assert verified == ["xhs", "dy"]
+    tabs = [c[1] for c in sup.calls if c[0] == "open_platform_tabs"]
+    assert tabs and tabs[0]["platforms"] == ["xhs", "dy"]
+    assert set(tabs[0]["urls"]) == {"xhs", "dy"}
+    # 会话/清单仍按整条链登记:搜索节点的 verify_human_gate 才能通过
+    manifest = _manifest(sup)
+    assert manifest["platform_chain_hash"] == ng.platform_chain_hash(CHAIN)
+    assert _manifest(sup)["session_ref"] == "sess-1"
+
+
+def test_pass_and_cancel_release_gate_session(monkeypatch):
+    """通过/取消都必须关闭登录浏览器会话,否则检索节点起不了自己的会话。"""
+    sup = FakeSupervisor(login_states={p: "LOGGED_IN" for p in CHAIN})
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(PASS_PF), "verdict": "pass"})
+    seen: list[dict] = []
+
+    def confirm_after_pause(payload):
+        seen.append(payload)
+        return _confirm(payload)
+
+    monkeypatch.setattr(ng, "interrupt", confirm_after_pause)
+    out = ng.storyline_login_gate_node(_state())
+    assert out["login_gate"]["verdict"] == "pass"
+    # 全部已登录时窗口不得误报"有平台尚未登录"(真机冒烟实测暴露)
+    assert seen[0]["reason_code"] == "GATE_MANUAL_CONFIRM_REQUIRED"
+    closes = [c[1] for c in sup.calls if c[0] == "close"]
+    assert len(closes) == 1 and closes[0]["reason"] == "gate_passed"
+
+    sup2 = FakeSupervisor()
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup2)
+    monkeypatch.setattr(ng, "interrupt", lambda p: _cancel_value(p))
+    out2 = ng.storyline_login_gate_node(_state())
+    assert out2["login_gate"]["verdict"] == "cancelled"
+    closes2 = [c[1] for c in sup2.calls if c[0] == "close"]
+    assert len(closes2) == 1 and closes2[0]["reason"] == "gate_cancelled"
+
+
+def test_failed_confirm_shows_latest_platform_states(monkeypatch):
+    """确认复核未通过 → 再次暂停时窗口展示的是**复核当时**的状态,不是进关卡时的旧状态。"""
+    sup = FakeSupervisor(login_states={"xhs": "NOT_LOGGED_IN", "dy": "LOGGED_IN"})
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
+    # 进关卡时两项都"已登录",点确认后 xhs 复核未通过
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(PASS_PF), "verdict": "pass"})
+    monkeypatch.setattr(ng, "interrupt", lambda p: _confirm(p))
+    ng.storyline_login_gate_node(_state())
+    manifest = _manifest(sup)
+    states = {r["platform"]: r["state"] for r in manifest["preflight"]["results"]}
+    assert states == {"xhs": "NOT_LOGGED_IN", "dy": "LOGGED_IN"}
+    assert manifest["blocker_platforms"] == ["xhs"]
+
+
+def test_node_drives_real_supervisor_state_machine(monkeypatch, tmp_path):
+    """节点 ↔ 真实 SessionSupervisor(进程内直连,免文件信箱)的契约测试。
+
+    FakeSupervisor 是手写替身,测不出节点与管家的签名/字段漂移(例如 open_platform_tabs
+    新增的 urls)。这里用真实状态机走完:首次挂起 → 确认 → 通过并关闭会话。
+    """
+    from login_gate.session_supervisor import _DISPATCH, FakeBackend, SessionSupervisor
+
+    sup = SessionSupervisor(state_dir=tmp_path / "sup_state", backend=FakeBackend())
+
+    class _DirectClient:
+        def call(self, command, payload):
+            return getattr(sup, _DISPATCH[command])(**payload)
+
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: _DirectClient())
+    captured: list[dict] = []
+
+    class _Suspended(Exception):
+        pass
+
+    def suspend(payload):
+        captured.append(payload)
+        raise _Suspended()  # 首次执行:挂起
+
+    monkeypatch.setattr(ng, "interrupt", suspend)
+    with pytest.raises(_Suspended):
+        ng.storyline_login_gate_node(_state())
+    payload = captured[0]
+    assert payload["phase"] == "waiting_human"
+    assert payload["required_platforms"] == ["xhs", "dy"]
+    assert payload["pages_opened"] == {"xhs": True, "dy": True}
+    assert payload["available_actions"] == ["confirm", "retry_check", "retry_session", "cancel"]
+    states = {r["platform"]: r["state"] for r in payload["preflight"]["results"]}
+    assert states == {"xhs": "LOGGED_IN", "dy": "LOGGED_IN"}
+    key = sup._manifest_key("thread-1", ng.GATE_ID, "initial")
+    assert sup._manifests[key]["phase"] == "waiting_human"      # 已持久化
+    session_key = sup._key("thread-1", ng.GATE_ID)
+    assert sup._registry[session_key]["state"] == "ready"
+
+    # 恢复:确认 → 同会话复核通过 → 关卡通过,登录浏览器会话被关闭
+    monkeypatch.setattr(ng, "interrupt", lambda p: _confirm(p))
+    out = ng.storyline_login_gate_node(_state())
+    assert out["login_gate"]["verdict"] == "pass"
+    assert sup._manifests[key]["phase"] == "passed"
+    assert sup._registry[session_key]["state"] == "closed"

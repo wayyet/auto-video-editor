@@ -77,3 +77,24 @@ def test_cancel_reused_for_termination():
     # 终止任务复用现有 cancel API,不用 resume(value="reject") 模拟
     assert "cancelRun" in HTML
     assert "resume" in HTML
+
+
+def test_login_gate_shows_chinese_platform_and_state_labels():
+    """确认窗口用中文明示"哪个平台、是否已登录",而不是 xhs · LOGGED_IN 这类代码。"""
+    for token in ('xhs: "小红书"', 'dy: "抖音"',
+                  'LOGGED_IN: "已登录"', 'NOT_LOGGED_IN: "未登录"',
+                  'CHECK_ERROR: "检测失败', 'NOT_CHECKED: "未检测"'):
+        assert token in HTML, token
+    # 会话管家/锁占用等错误码有中文解释,且保留原始码便于排查
+    assert "登录浏览器会话管家没有应答" in HTML
+    assert "另一个任务正占用登录浏览器" in HTML
+
+
+def test_login_page_is_not_a_clickable_link():
+    """登录页链接会在当前这个普通浏览器里打开(不是任务专用窗口),登了也无效。
+
+    页面只展示网址文本,并说明要登录在任务专用浏览器窗口;自动开页失败时有明确提示。
+    """
+    assert "打开登录确认页" not in HTML
+    assert "任务专用浏览器窗口" in HTML
+    assert "登录页未能自动打开" in HTML

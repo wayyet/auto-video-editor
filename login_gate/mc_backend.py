@@ -31,6 +31,28 @@ LOCK_CDP_BUSY = "CDP_LOCK_BUSY"
 _HEALTH_REQUIRED_TRUTHY = ("process_alive", "ipc_ok", "cdp_connected", "browser_context_usable")
 
 
+def _cdp_open_tab(port: int, url: str, *, timeout: float = 5.0) -> tuple[bool, str]:
+    """经 DevTools HTTP 端点在会话浏览器里新开一个标签页,返回 (是否成功, 错误名)。
+
+    Chromium 要求 ``PUT /json/new?<url>``(GET 已被拒绝);URL 原样跟在 ``?`` 后,
+    不做百分号编码(端点按原文取地址)。只连回环且不走系统代理,与 MC 侧 CDP
+    流量纪律一致。
+    """
+    import urllib.error
+    import urllib.request
+
+    target = f"http://127.0.0.1:{int(port)}/json/new?{url}"
+    request = urllib.request.Request(target, method="PUT")
+    request.add_header("Connection", "close")
+    # ProxyHandler({}) : 127.0.0.1 流量绝不经 HTTP_PROXY 等系统代理
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    try:
+        with opener.open(request, timeout=timeout) as resp:
+            return 200 <= int(resp.status) < 300, ""
+    except (urllib.error.URLError, OSError, ValueError) as exc:
+        return False, type(exc).__name__
+
+
 class MediacrawlerSessionBackend(SessionBackend):
     """在 supervisor 进程内持有 MCWebTopicSession 实例（每 session_id 一个）。"""
 
@@ -244,21 +266,24 @@ class MediacrawlerSessionBackend(SessionBackend):
             "stderr_tail": str(h.get("stderr_tail") or "")[:1200],
         }
 
-    def open_tabs(self, *, session_id, platforms):
-        """非交互 verify_login 天然打开平台首页标签页并停在登录检查点。
+    def open_tabs(self, *, session_id, platforms, urls=None):
+        """把各平台登录页开进任务专用浏览器窗口(人工登录入口)。
 
-        这里只做轻量 ready 确认：真实页面由 login_gate 的非交互预检打开；
-        人工等待期间页面保持可见由 supervisor 会话持有保证。
+        经会话浏览器的 DevTools HTTP 端点新开标签页并保持打开,供人工登录;
+        与 ``verify_login`` 是同一浏览器配置,所以人工登录的结果会被复核看到。
+        开页失败(端口未监听/端点拒绝)只逐平台上报,不判定会话不可用 ——
+        会话是否可用由 health/verify_login 证明,人工仍可在窗口里手动输入网址。
         """
         session = self._sessions.get(session_id)
         if session is None:
             return {"ok": False, "error": "SESSION_NOT_FOUND"}
+        summary = session.summary() if hasattr(session, "summary") else {}
+        port = int((summary or {}).get("cdp_port") or self.cdp_port)
         result = {}
         for platform in platforms:
-            result[platform] = {
-                "ready": True,
-                "url": None,  # 完整 URL 由前端按 PLATFORM_URLS 展示，不给内部 token
-            }
+            url = str((urls or {}).get(platform) or "")
+            opened, error = _cdp_open_tab(port, url) if url else (False, "NO_URL")
+            result[platform] = {"ready": opened, "error": error}
         return {"ok": True, "platforms": result}
 
     def verify_login(self, *, session_id, platform, interactive):

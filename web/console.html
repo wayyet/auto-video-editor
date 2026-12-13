@@ -1344,6 +1344,30 @@
       retry_gate: "重新开始登录确认",
       cancel: "终止任务",
     };
+    // 确认窗口用中文明示"哪个平台、是否已登录";原始代码只在旁边小字保留
+    const LOGIN_PLATFORM_LABELS = { xhs: "小红书", dy: "抖音", ks: "快手", bili: "哔哩哔哩" };
+    const LOGIN_STATE_LABELS = {
+      LOGGED_IN: "已登录",
+      NOT_LOGGED_IN: "未登录",
+      LOGIN_EXPIRED: "登录已过期",
+      CHECK_ERROR: "检测失败(不代表未登录)",
+      NOT_CHECKED: "未检测",
+    };
+    const LOGIN_CODE_HINTS = {
+      SUPERVISOR_UNREACHABLE: "登录浏览器会话管家没有应答(服务组件未启动或启动失败)",
+      IPC_TIMEOUT: "登录浏览器会话管家未在时限内应答",
+      SESSION_LOCK_BUSY: "另一个任务正占用登录浏览器(同一时间只允许一个登录窗口)",
+      CDP_LOCK_BUSY: "浏览器调试端口被另一个任务占用",
+      GATE_SESSION_UNAVAILABLE: "登录浏览器会话不可用",
+      GATE_RECHECK_FAILED: "确认时复核未全部通过:请看下方各平台最新状态",
+      GATE_MANUAL_CONFIRM_REQUIRED: "各平台登录状态正常;按配置需你点击「确认恢复」后才继续",
+      GATE_AUTH_REQUIRED: "有平台尚未登录",
+      GATE_STATE_STALE: "关卡状态已被其他操作更新,请刷新页面",
+    };
+    function loginCodeText(code) {
+      const raw = String(code || "");
+      return LOGIN_CODE_HINTS[raw] ? `${LOGIN_CODE_HINTS[raw]}(${raw})` : raw;
+    }
     function renderLoginGateCard(g, single) {
       const card = document.createElement("fieldset");
       card.style.cssText = "margin:6px 0;padding:8px;border:1px solid var(--st-wait);border-radius:6px";
@@ -1355,13 +1379,15 @@
       const pf = g.preflight || {};
       // 平台状态行(服务端白名单,已清洗)
       const states = g.platform_states || {};
+      const pagesOpened = g.pages_opened && typeof g.pages_opened === "object" ? g.pages_opened : {};
       const reason = esc(g.reason_code || "");
+      const detail = esc(g.failure_detail || "");
+      const phase = String(g.phase || "waiting_human");
       const attempt = Number(g.attempt_no || 0), maxAttempt = Number(g.max_attempts || 0);
       const metaRow =
-        (reason ? `<div class="hint" style="margin-top:4px">原因:${reason}</div>` : "") +
-        (maxAttempt ? `<div class="hint">确认轮次:${attempt} / ${maxAttempt}</div>` : "") +
-        Object.keys(states).map((p) =>
-          `<div class="hint">${esc(p)} · ${esc(states[p])}</div>`).join("");
+        (reason ? `<div class="hint" style="margin-top:4px">原因:${esc(loginCodeText(g.reason_code))}</div>` : "") +
+        (detail ? `<div class="hint">详情:${esc(loginCodeText(g.failure_detail))}</div>` : "") +
+        (maxAttempt ? `<div class="hint">确认轮次:${attempt} / ${maxAttempt}</div>` : "");
       const pfByPlatform = {};
       for (const r of (Array.isArray(pf.results) ? pf.results : [])) {
         if (r && r.platform) pfByPlatform[r.platform] = r;
@@ -1369,17 +1395,29 @@
       let rows = "";
       for (const p of required) {
         const r = pfByPlatform[p] || {};
-        const state = esc(r.state || "NOT_CHECKED");
+        const rawState = r.state || states[p] || "NOT_CHECKED";
+        const stateText = LOGIN_STATE_LABELS[rawState] || rawState;
+        const tone = rawState === "LOGGED_IN" ? "done" : (rawState === "NOT_LOGGED_IN" ? "fail" : "wait");
         const code = esc(r.failure_code || "");
+        const note = esc(r.message || "");
         const url = esc(urls[p] || "");
+        const pageMissing = phase === "waiting_human" && pagesOpened[p] === false;
         const checks = items.map((label, i) =>
           `<label style="display:block;font-size:12px"><input type="checkbox" ` +
           `class="lg-check" data-platform="${esc(p)}" data-index="${i}" /> ${esc(label)}</label>`
         ).join("");
         rows +=
           `<div style="margin:8px 0;padding:6px;border:1px dashed var(--st-wait);border-radius:4px">` +
-          `<strong>${esc(p)}</strong> <span class="hint">预检:${state}${code ? " / " + code : ""}</span>` +
-          (url ? `<div class="hint"><a href="${url}" target="_blank" rel="noopener">打开登录确认页</a></div>` : "") +
+          `<strong style="font-size:14px">${esc(LOGIN_PLATFORM_LABELS[p] || p)}</strong> ` +
+          `<span class="hint">(${esc(p)})</span> ` +
+          `<strong style="color:var(--st-${tone})">${esc(stateText)}</strong>` +
+          (code ? `<div class="hint">代码:${esc(loginCodeText(code))}</div>` : "") +
+          (note ? `<div class="hint">说明:${note}</div>` : "") +
+          // 登录必须在"任务专用浏览器窗口"里完成(它才持有检索用的登录态);
+          // 本页是普通浏览器,这里不给可点的链接,避免登错地方。
+          (pageMissing
+            ? `<div class="hint" style="color:var(--st-wait)">登录页未能自动打开:请在任务专用浏览器窗口的地址栏输入 ${url} 完成登录</div>`
+            : (url ? `<div class="hint">登录页:${url}(已在任务专用浏览器窗口打开,请在那里登录)</div>` : "")) +
           checks +
           `</div>`;
       }
@@ -1399,7 +1437,7 @@
         `<div class="hint" style="margin-top:4px">${esc(g.action_hint || "")}</div>` +
         `<div class="hint" style="margin-top:4px">` +
         (schema >= 2
-          ? "人工勾选已取消;点击确认后,服务端将在同一浏览器会话中复核所有平台登录状态。"
+          ? "工作流已在此节点暂停:请在上面的浏览器窗口完成登录,全部平台显示「已登录」后点击「确认恢复」;服务端会在同一浏览器会话中复核,复核通过才会继续下一个节点。"
           : "旧任务(schema v1):仍需逐项勾选后提交。") +
         `</div>` +
         metaRow +

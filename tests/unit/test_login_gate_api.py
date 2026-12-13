@@ -221,3 +221,32 @@ def test_gate_view_action_hint_follows_phase():
     item["payload"]["phase"] = "session_unavailable"
     view = build_gate_view(item, {})
     assert "重启登录会话" in view["action_hint"]
+
+
+# ---- 2026-12-13:确认窗口展示失败原因 / 登录页是否已打开 / 平台侧说明 ----
+def test_gate_view_exposes_failure_detail_pages_and_message():
+    from web.human_gate_payload import build_gate_view
+
+    item = _gate_item()
+    item["payload"]["checklist_schema_version"] = 2
+    item["payload"]["failure_detail"] = "SUPERVISOR_UNREACHABLE: RuntimeError: supervisor 启动后 ping 超时"
+    item["payload"]["pages_opened"] = {"xhs": True, "dy": False, "evil_platform": True}
+    item["payload"]["preflight"]["results"] = [
+        {"platform": "dy", "state": "NOT_LOGGED_IN", "message": "interactive disabled"}
+    ]
+    view = build_gate_view(item, {})
+    assert view["failure_detail"] == (
+        "SUPERVISOR_UNREACHABLE: RuntimeError: supervisor 启动后 ping 超时"
+    )
+    assert view["pages_opened"] == {"xhs": True, "dy": False}
+    assert view["preflight"]["results"][0]["message"] == "interactive disabled"
+    assert "SECRET_COOKIE" not in str(view)  # 新增字段不放宽白名单
+
+
+def test_gate_view_defaults_when_new_fields_missing():
+    """存量 checkpoint 没有这两个字段 → 空值,前端按"未知"处理,不报错。"""
+    from web.human_gate_payload import build_gate_view
+
+    view = build_gate_view(_gate_item(), {})
+    assert view["failure_detail"] == ""
+    assert view["pages_opened"] == {}
