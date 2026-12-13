@@ -401,6 +401,14 @@ function Write-SubProcessOutput {
 #   POSTGRES_URI。
 # ---------------------------------------------------------------
 $envBackup = @{}
+
+# ---------------------------------------------------------------
+# 第15期修复(R-05):主 try 从这里开始,覆盖 envBackup 快照、环境注入、
+# 配置预检与全部 Phase —— 此后任何 throw/exit 都会经过脚本末尾的 finally
+# 还原调用方环境变量。旧结构 try 起点在 banner 之后,注入段若出错则不恢复。
+# ---------------------------------------------------------------
+try {
+
 foreach ($name in @(
     'POSTGRES_URI',
     'AGENT_GATE_POSTGRES_URI',   # agent_gate 测试隔离变量,优先级高于 POSTGRES_URI;生产启动前备份并清除,防遗留值覆盖生产 DSN
@@ -437,6 +445,41 @@ foreach ($name in @(
 )) {
     $envBackup[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
+
+# ---------------------------------------------------------------
+# 第15期修复(R-01/R-02):STORYLINE_WEB_TOPIC_ENGINE 唯一解析点。
+#   2026-12-13 事故根因:调用方进程环境存在空串,config.py 导入期白名单
+#   校验 fail-closed(ValueError),monitor 尚未完成 ASGI 加载即退出。
+#   旧代码用 truthy 判断(`if ($env:...)`)做回显回退,空串被当 false,
+#   形成日志正常、子进程配置错误的假象。
+#   解析规则(与 config.py 默认值一致,不削弱白名单):
+#     未设置            → mediacrawler(source=default-unset)
+#     空串 / 纯空白     → mediacrawler(source=default-empty-normalized,告警)
+#     合法非空值        → trim 后保留(source=process-environment)
+#     非空非法值        → 不静默回退,交给下方 Python config 导入预检 fail-closed
+#   必须在 $envBackup 快照之后、任何子进程创建之前执行。
+# ---------------------------------------------------------------
+$rawStorylineWebTopicEngine = [Environment]::GetEnvironmentVariable(
+    'STORYLINE_WEB_TOPIC_ENGINE',
+    [EnvironmentVariableTarget]::Process
+)
+
+if ($null -eq $rawStorylineWebTopicEngine) {
+    $ResolvedStorylineWebTopicEngine = 'mediacrawler'
+    $StorylineWebTopicEngineSource = 'default-unset'
+} elseif ([string]::IsNullOrWhiteSpace($rawStorylineWebTopicEngine)) {
+    $ResolvedStorylineWebTopicEngine = 'mediacrawler'
+    $StorylineWebTopicEngineSource = 'default-empty-normalized'
+    Write-PhaseWarn 'STORYLINE_WEB_TOPIC_ENGINE 原值为空/纯空白;启动子进程时规范化为项目默认值 mediacrawler。调用方环境将在脚本退出时恢复。'
+} else {
+    $ResolvedStorylineWebTopicEngine = $rawStorylineWebTopicEngine.Trim()
+    $StorylineWebTopicEngineSource = 'process-environment'
+}
+
+# 显式注入有效值:之后创建的 cmd.exe / Python / Uvicorn / Worker 继承同一个
+# 非空配置值;调用方原值(含空串)由 finally 精确恢复,不做永久删除。
+$env:STORYLINE_WEB_TOPIC_ENGINE = $ResolvedStorylineWebTopicEngine
+Write-Phase ("STORYLINE_WEB_TOPIC_ENGINE: {0} (source={1})" -f $ResolvedStorylineWebTopicEngine, $StorylineWebTopicEngineSource)
 
 # 统一注入(早于所有子进程创建):监控服务 → run_workflow 整条进程链
 # 都从这里继承本次启动的 DSN。
@@ -517,6 +560,69 @@ $mcodeLockState = if ($env:CONSOLE_AGENT_GATE_MCODE_CONFIG) {
     "set(file_exists=$(Test-Path -LiteralPath $env:CONSOLE_AGENT_GATE_MCODE_CONFIG -PathType Leaf))"
 } else { "unset" }
 Write-Phase ("Console Gate MCode lock: {0}; require_lock={1}" -f $mcodeLockState, $env:CONSOLE_AGENT_GATE_REQUIRE_MCODE_LOCK)
+
+# ---------------------------------------------------------------
+# 第15期修复(R-03):Python config 导入预检(强制,失败 exit 31)
+#   2026-12-13 事故里,导入期配置错误要等到 Phase 0.6 Uvicorn 子进程才暴露,
+#   前面已白跑 Docker/PostgreSQL 检查。这里在创建任何子进程之前用主 .venv
+#   独立进程 import config,并把 Python 实际解析出的 engine 与 PowerShell
+#   解析值比对;不一致或导入失败 → 立即中止,尚未创建 monitor 子进程。
+#   只做 import,不连数据库、不调模型、不起浏览器。
+#   MediaCrawler 安装诊断(下方)仍保持"软依赖只告警"语义,不再兜底总配置。
+# ---------------------------------------------------------------
+if (-not (Test-Path -LiteralPath $VenvPy -PathType Leaf)) {
+    Write-PhaseErr "找不到主虚拟环境 Python: $VenvPy;请先完成项目依赖安装。"
+    exit 18
+}
+
+$configCheckPy = @'
+import json
+import config
+print(json.dumps({"web_topic_engine": config.STORYLINE_WEB_TOPIC_ENGINE}))
+'@
+$configCheckOutput = @()
+$configCheckExit = 1
+$configCheckResult = $null
+
+Push-Location $RepoRoot
+try {
+    try {
+        $configCheckOutput = @(& $VenvPy -c $configCheckPy 2>&1)
+        $configCheckExit = $LASTEXITCODE
+    } catch {
+        $configCheckOutput += $_.Exception.Message
+        $configCheckExit = 1
+    }
+} finally {
+    Pop-Location
+}
+
+if ($configCheckExit -eq 0) {
+    $jsonLine = $configCheckOutput |
+        Where-Object { "$($_)".Trim().StartsWith('{') } |
+        Select-Object -Last 1
+    if ($null -ne $jsonLine) {
+        try {
+            $configCheckResult = "$jsonLine" | ConvertFrom-Json -ErrorAction Stop
+        } catch {
+            $configCheckResult = $null
+        }
+    }
+}
+
+if ($configCheckExit -ne 0 -or
+    $null -eq $configCheckResult -or
+    $configCheckResult.web_topic_engine -cne $ResolvedStorylineWebTopicEngine) {
+    Write-PhaseErr "Python config 导入预检失败或解析值不一致;停止启动,尚未创建 monitor 子进程。"
+    Write-Phase ("PowerShell resolved engine: {0}" -f $ResolvedStorylineWebTopicEngine) 'Yellow'
+    Write-SubProcessOutput -Lines $configCheckOutput -Prefix '    '
+    exit 31
+}
+
+Write-PhaseOk (
+    "Python config 导入预检通过: engine={0}" -f `
+    $configCheckResult.web_topic_engine
+)
 
 # ---------------------------------------------------------------
 # MediaCrawler 安装诊断(第13期 P1-02/P1-03,2026-12-07)
@@ -601,9 +707,12 @@ Path(sys.argv[1]).write_text(json.dumps(payload, ensure_ascii=False), encoding="
 #   config.py 已在导入期拒绝 gate=false;这里再做一次启动期显式校验,双保险,
 #   并打印脱敏后的 engine/gate/platform_chain/headless 供重启后核对。
 # ---------------------------------------------------------------
-$wtEngine = if ($env:STORYLINE_WEB_TOPIC_ENGINE) { $env:STORYLINE_WEB_TOPIC_ENGINE } else { 'mediacrawler' }
+# 第15期修复(R-02):日志值与实际注入值绑定同一变量($ResolvedStorylineWebTopicEngine),
+#   禁止再用 truthy 判断(`if ($env:...)`)做默认值解析 —— 空串会被当 false 产生假回显。
+$wtEngine = $ResolvedStorylineWebTopicEngine
 $mcGateRaw = if ($null -ne $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE) { $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE } else { 'true' }
 $mcGateOff = @('0', 'false', 'off', 'no') -contains $mcGateRaw.Trim().ToLowerInvariant()
+Write-PhaseOk ("网页话题检索引擎: engine={0}, source={1}" -f $ResolvedStorylineWebTopicEngine, $StorylineWebTopicEngineSource)
 if ($wtEngine -eq 'mediacrawler' -and $mcGateOff) {
     throw "STORYLINE_WEB_TOPIC_MC_LOGIN_GATE=$mcGateRaw 在 mediacrawler 引擎下不允许关闭(第13期 G-10;回退请显式切 STORYLINE_WEB_TOPIC_ENGINE=bing_html)"
 }
@@ -626,7 +735,8 @@ Write-Phase ("Postgres URI  : {0}" -f $maskedUri) 'Magenta'
 Write-Phase ("日志路径      : {0}" -f $LogFile) 'Magenta'
 Write-Phase ('=' * 60) 'Magenta'
 
-try {
+# (第15期修复 R-05:主 try 已前移至 envBackup 快照之前,此处不再新开 try,
+#   全部 Phase 都处于脚本末尾唯一 finally 的恢复作用域内。)
     # ===============================================================
     # 前置:管理员权限自检
     # ===============================================================
@@ -869,6 +979,25 @@ try {
     $webPortOpen = Test-PortOpen $MonitorPort
     # C-T2:本次启动期望的配置指纹(启动/复用/重启时都写进 PID 文件,供下次比对)
     $gateConfigFingerprint = "{0}|{1}|{2}|{3}|{4}|{5}|{6}|{7}|{8}|{9}" -f $env:CONSOLE_AGENT_GATE_AGENT, $env:CONSOLE_AGENT_GATE_MODEL, $env:CONSOLE_AGENT_GATE_GRAPH_FACTORY, $env:CONSOLE_AGENT_GATE_MCODE_CONFIG, $env:CONSOLE_AGENT_GATE_REQUIRE_MCODE_LOCK, $env:CONSOLE_AGENT_GATE_PERMISSION, $env:CONSOLE_AGENT_GATE_BATCH, $env:CONSOLE_AGENT_GATE_MAX_SESSIONS, $env:CONSOLE_AGENT_GATE_MAX_WALL_S, $env:CONSOLE_AGENT_GATE_SESSION_TIMEOUT_S
+    # 第15期修复(R-04):把网页话题引擎与登录关卡运行时配置纳入指纹 ——
+    #   否则引擎变更后,旧 monitor 进程仍会被误判"配置一致"而复用,继续带着旧
+    #   engine 环境服务。默认值与 config.py 保持一致:
+    #     mc_login_gate 未设 = true;mc_platform 未设 = xhs;
+    #     mc_fallback_platforms 仅在**未设置**时默认 dy,ks,bili(显式空串 =
+    #     关闭平台回退,是合法配置,必须与未设置区分,不得合并);
+    #     login_human_gate 未设/空白 = required;login_gate_platforms 未设/空白 = xhs,dy。
+    #   注意:STORYLINE_LOGIN_HUMAN_GATE / STORYLINE_LOGIN_GATE_PLATFORMS /
+    #   STORYLINE_WEB_TOPIC_MC_PLATFORM 不在 envBackup 名单内(本脚本不注入),
+    #   这里只读不写,不影响 finally 恢复。
+    $webTopicRuntimeFingerprint = @(
+        "engine=$ResolvedStorylineWebTopicEngine",
+        "mc_login_gate=$(if ($null -eq $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE) { 'true' } else { $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE.Trim() })",
+        "mc_platform=$(if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_MC_PLATFORM)) { 'xhs' } else { $env:STORYLINE_WEB_TOPIC_MC_PLATFORM.Trim() })",
+        "mc_fallback_platforms=$(if ($null -eq $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS) { 'dy,ks,bili' } else { $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS.Trim() })",
+        "login_human_gate=$(if ([string]::IsNullOrWhiteSpace($env:STORYLINE_LOGIN_HUMAN_GATE)) { 'required' } else { $env:STORYLINE_LOGIN_HUMAN_GATE.Trim() })",
+        "login_gate_platforms=$(if ([string]::IsNullOrWhiteSpace($env:STORYLINE_LOGIN_GATE_PLATFORMS)) { 'xhs,dy' } else { $env:STORYLINE_LOGIN_GATE_PLATFORMS.Trim() })"
+    ) -join ';'
+    $gateConfigFingerprint = "$gateConfigFingerprint|web_topic=$webTopicRuntimeFingerprint"
     $expectedFp = Get-WebConfigFingerprint -Uri $PostgresUri -LlmBackend $env:CONSOLE_LLM_BACKEND -BindHost $MonitorHost -GateConfig $gateConfigFingerprint
 
     if ($webPortOpen) {
