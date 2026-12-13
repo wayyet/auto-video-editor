@@ -1105,6 +1105,10 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
         }
     manifest: dict = dict(mres["manifest"])
     created = bool(mres.get("created"))
+    # 事故 console-8da7d33a505e:清单可能是管家按 thread+gate 采纳的历史 attempt 清单
+    # (每次人工恢复 Web 层都会换 attempt_id)。后续 CAS 写入(update / rotate /
+    # terminal)必须用清单自己的 workflow_attempt_id,否则全部 GATE_MANIFEST_NOT_FOUND。
+    workflow_attempt_id = str(manifest.get("workflow_attempt_id") or workflow_attempt_id)
 
     # P0-09:checklist schema 版本按**任务 manifest** 决定并即时落盘 ——
     # 新建任务用当前版本(v2,无勾选),存量任务保持原版本(v1,仍要五项全 true),

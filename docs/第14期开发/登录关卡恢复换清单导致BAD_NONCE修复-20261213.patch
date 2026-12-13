@@ -1,0 +1,297 @@
+diff --git a/login_gate/session_supervisor.py b/login_gate/session_supervisor.py
+--- a/login_gate/session_supervisor.py
++++ b/login_gate/session_supervisor.py
+@@ -374,6 +374,32 @@
+     def _manifest_key(thread_id: str, gate_id: str, workflow_attempt_id: str) -> str:
+         return f"{thread_id}::{gate_id}::{workflow_attempt_id}"
+ 
++    def _latest_pending_manifest(
++        self, thread_id: str, gate_id: str
++    ) -> Optional[dict[str, Any]]:
++        """同 thread+gate 最新一份未终态清单;没有返回 None。
++
++        ``updated_at`` / ``created_at`` 都是 ``_utc_now()`` 的同格式 ISO 串,按字典序
++        取最大即时间最新。历史事故可能留下多份未终态清单,只有最新一份的 nonce 才是
++        当前挂起关卡携带的 nonce。
++        """
++        pending = [
++            rec for rec in self._manifests.values()
++            if isinstance(rec, dict)
++            and rec.get("thread_id") == thread_id
++            and rec.get("gate_id") == gate_id
++            and str(rec.get("phase") or "") not in GATE_PHASE_TERMINAL
++        ]
++        if not pending:
++            return None
++        return max(
++            pending,
++            key=lambda rec: (
++                str(rec.get("updated_at") or ""),
++                str(rec.get("created_at") or ""),
++            ),
++        )
++
+     def get_or_create_gate_manifest(
+         self, *, thread_id: str, gate_id: str, workflow_attempt_id: str,
+         platform_chain: list[str], mode: str, max_attempts: int, reentry_max: int,
+@@ -382,11 +408,20 @@
+ 
+         首次执行由调用方传入 preflight 通过 ``update_gate_manifest`` 落盘;
+         重放时直接复用同一份 nonce/preflight/session_ref,禁止重跑预检。
++
++        事故 console-8da7d33a505e(2026-12-13):Web 层每次人工恢复都会生成新的
++        ``attempt_id``(``AUTO_VIDEO_RESUME_ATTEMPT_ID``)。同一挂起关卡若据此新建清单,
++        nonce 就与用户确认时看到的不一致,confirm / retry_* 一律 ``BAD_NONCE``。清单身份
++        以挂起的 thread+gate 为准:该键无清单、但同 thread+gate 已有未终态清单时,采纳
++        最新一份(``adopted=True``),不新建。
+         """
+         key = self._manifest_key(thread_id, gate_id, workflow_attempt_id)
+         rec = self._manifests.get(key)
+         if isinstance(rec, dict):
+             return {"ok": True, "created": False, "manifest": dict(rec)}
++        adopted = self._latest_pending_manifest(thread_id, gate_id)
++        if adopted is not None:
++            return {"ok": True, "created": False, "manifest": dict(adopted), "adopted": True}
+         now = _utc_now()
+         rec = {
+             "schema_version": GATE_MANIFEST_SCHEMA_VERSION,
+diff --git a/nodes/storyline/node_login_gate.py b/nodes/storyline/node_login_gate.py
+--- a/nodes/storyline/node_login_gate.py
++++ b/nodes/storyline/node_login_gate.py
+@@ -1105,6 +1105,10 @@
+         }
+     manifest: dict = dict(mres["manifest"])
+     created = bool(mres.get("created"))
++    # 事故 console-8da7d33a505e:清单可能是管家按 thread+gate 采纳的历史 attempt 清单
++    # (每次人工恢复 Web 层都会换 attempt_id)。后续 CAS 写入(update / rotate /
++    # terminal)必须用清单自己的 workflow_attempt_id,否则全部 GATE_MANIFEST_NOT_FOUND。
++    workflow_attempt_id = str(manifest.get("workflow_attempt_id") or workflow_attempt_id)
+ 
+     # P0-09:checklist schema 版本按**任务 manifest** 决定并即时落盘 ——
+     # 新建任务用当前版本(v2,无勾选),存量任务保持原版本(v1,仍要五项全 true),
+diff --git a/tests/integration/test_login_gate_resume_attempt_id.py b/tests/integration/test_login_gate_resume_attempt_id.py
+new file mode 100644
+--- /dev/null
++++ b/tests/integration/test_login_gate_resume_attempt_id.py
+@@ -0,0 +1,221 @@
++"""回归(事故 console-8da7d33a505e,2026-12-13):恢复时 attempt_id 变化不得让关卡确认失效。
++
++生产链路:Web 层每次恢复都生成新的 ``attempt_id`` 并经 ``AUTO_VIDEO_RESUME_ATTEMPT_ID``
++注入 worker;节点用它当 manifest 键的 ``workflow_attempt_id``。现有用例里该值在首次
++进入与恢复重放之间恒为默认值 ``initial``,所以从未覆盖"恢复时键变化"。
++
++本文件用**真实** ``SessionSupervisor``(内存 FakeBackend)驱动节点,按生产方式在
++首次进入与恢复之间更换环境变量,断言用户按挂起关卡 nonce 提交的 confirm 被执行。
++"""
++from __future__ import annotations
++
++import json
++import sys
++from pathlib import Path
++
++import pytest
++
++ROOT = Path(__file__).resolve().parents[2]
++if str(ROOT) not in sys.path:
++    sys.path.insert(0, str(ROOT))
++
++import config  # noqa: E402
++import nodes.storyline.node_login_gate as ng  # noqa: E402
++from login_gate import session_supervisor as ss  # noqa: E402
++
++PASS_PF = {
++    "verdict": "pass",
++    "failure_categories": [],
++    "failure_scope": "",
++    "results": [
++        {"platform": "xhs", "state": "LOGGED_IN", "failure_category": "", "failure_code": ""},
++        {"platform": "dy", "state": "LOGGED_IN", "failure_category": "", "failure_code": ""},
++    ],
++    "checked_at": "2026-12-13T00:00:00Z",
++}
++
++
++class _GraphInterrupt(Exception):
++    """模拟 langgraph.types.interrupt() 首次调用抛出的挂起。"""
++
++
++class InProcessSupervisor:
++    """把真实 SessionSupervisor 包装成节点使用的 ``.call(command, payload)`` 客户端。"""
++
++    def __init__(self, state_dir: Path) -> None:
++        self.sup = ss.SessionSupervisor(state_dir=state_dir, backend=ss.FakeBackend())
++        self.calls: list[tuple[str, dict]] = []
++
++    def call(self, command: str, payload: dict) -> dict:
++        self.calls.append((command, dict(payload)))
++        method = ss._DISPATCH.get(command)
++        if method is None:
++            return {"ok": False, "error": ss.ERR_UNKNOWN_COMMAND}
++        return getattr(self.sup, method)(**payload)
++
++    def manifest(self, workflow_attempt_id: str) -> dict:
++        return self.sup._manifests[
++            ss.SessionSupervisor._manifest_key("thread-1", ng.GATE_ID, workflow_attempt_id)
++        ]
++
++
++@pytest.fixture(autouse=True)
++def _gate_config(monkeypatch):
++    monkeypatch.setattr(config, "STORYLINE_LOGIN_HUMAN_GATE", "required")
++    monkeypatch.setattr(config, "STORYLINE_LOGIN_GATE_MAX_ATTEMPTS", 3)
++    monkeypatch.setattr(config, "STORYLINE_LOGIN_GATE_REENTRY_MAX", 2)
++    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_MC_PLATFORM", "xhs")
++    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS", ("dy", "ks", "bili"))
++
++
++def _state(outputs_root: Path) -> dict:
++    return {
++        "session_id": "thread-1", "status_log": [], "error_log": [],
++        "storyline_outputs_root": str(outputs_root),
++    }
++
++
++def _confirm(nonce: str) -> dict:
++    return {
++        "checkpoint": ng.CHECKPOINT, "gate_id": ng.GATE_ID, "gate_nonce": nonce,
++        "action": "confirm", "operator_label": "op", "operator_note": "",
++    }
++
++
++def _wire(monkeypatch, client: InProcessSupervisor, interrupt, preflight_calls: dict):
++    def pf(chain, **kw):
++        preflight_calls["n"] += 1
++        return {"preflight": dict(PASS_PF), "verdict": "pass"}
++
++    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: client)
++    monkeypatch.setattr(ng, "_run_session_preflight", pf)
++    monkeypatch.setattr(ng, "interrupt", interrupt)
++
++
++def _enter_then_resume(monkeypatch, tmp_path, *, resume_action: str = "confirm") -> dict:
++    """首次进入挂起;换 attempt_id 后按**挂起时**的 nonce 恢复。返回节点输出。"""
++    client = InProcessSupervisor(tmp_path / "state")
++    captured: list[dict] = []
++    preflight_calls = {"n": 0}
++
++    def interrupt(payload):
++        captured.append(payload)
++        if len(captured) == 1:
++            raise _GraphInterrupt()
++        return _confirm(captured[0]["gate_nonce"]) | {"action": resume_action}
++
++    _wire(monkeypatch, client, interrupt, preflight_calls)
++    monkeypatch.setenv("AUTO_VIDEO_RESUME_ATTEMPT_ID", "run-attempt-1")
++    with pytest.raises(_GraphInterrupt):
++        ng.storyline_login_gate_node(_state(tmp_path))
++
++    # Web 层(agent_gate/web_controller.resume_run)每次恢复 uuid4 新生成 attempt_id
++    monkeypatch.setenv("AUTO_VIDEO_RESUME_ATTEMPT_ID", "run-attempt-2")
++    out = ng.storyline_login_gate_node(_state(tmp_path))
++    out["_client"] = client
++    out["_captured"] = captured
++    out["_preflight_calls"] = preflight_calls["n"]
++    return out
++
++
++def test_confirm_survives_new_resume_attempt_id(monkeypatch, tmp_path):
++    out = _enter_then_resume(monkeypatch, tmp_path)
++
++    assert out["login_gate"].get("reason") != "BAD_NONCE", (
++        "恢复重放不得因 attempt_id 变化而换清单/换 nonce"
++    )
++    assert out["login_gate"]["verdict"] == "pass"
++    assert out["login_gate"]["phase"] == "passed"
++    # 同一挂起关卡只有一份清单;重放不得重跑预检
++    client = out["_client"]
++    assert len(client.sup._manifests) == 1
++    assert client.manifest("run-attempt-1")["phase"] == "passed"
++    assert out["_preflight_calls"] == 1
++    # interrupt() 共被调用 2 次:首次挂起 + 恢复时递交付款值;不得有第 3 次(再次挂起)
++    assert len(out["_captured"]) == 2
++
++
++def test_retry_session_survives_new_resume_attempt_id(monkeypatch, tmp_path):
++    out = _enter_then_resume(monkeypatch, tmp_path, resume_action="retry_session")
++
++    assert out["login_gate"].get("reason") != "BAD_NONCE"
++    assert out["login_gate"]["phase"] == "waiting_human"
++    client = out["_client"]
++    # retry_session 分支真正执行过:先 close 再重建会话
++    commands = [c for c, _ in client.calls]
++    assert "close" in commands
++    rebuilds = [p for c, p in client.calls if c == "create_or_get" and p.get("allow_rebuild")]
++    assert rebuilds, "「重启登录会话」必须真的重建会话"
++    assert len(client.sup._manifests) == 1
++
++
++def test_latest_pending_manifest_is_adopted_when_orphans_exist(monkeypatch, tmp_path):
++    """历史事故留下的多份未终态清单:必须采纳最新一份(其 nonce 才是挂起关卡的)。"""
++    client = InProcessSupervisor(tmp_path / "state")
++    base = dict(
++        thread_id="thread-1", gate_id=ng.GATE_ID, platform_chain=["xhs", "dy", "ks", "bili"],
++        mode="required", max_attempts=3, reentry_max=2,
++    )
++    # 旧代码(无采纳逻辑)会为每次恢复新建一份清单。先在"旧行为"下造出两份未终态
++    # 清单,模拟事故现场:older 在前、latest 在后(只有 latest 的 nonce 是挂起关卡的)。
++    with monkeypatch.context() as legacy:
++        legacy.setattr(ss.SessionSupervisor, "_latest_pending_manifest",
++                       lambda self, *a, **k: None, raising=False)
++        older = client.sup.get_or_create_gate_manifest(workflow_attempt_id="older", **base)["manifest"]
++        client.sup.update_gate_manifest(
++            thread_id="thread-1", gate_id=ng.GATE_ID, workflow_attempt_id="older",
++            expected_nonce=older["gate_nonce"],
++            patch={"phase": "waiting_human", "preflight": dict(PASS_PF), "session_ref": "sess-old",
++                   "checklist_schema_version": 2, "checklist_items": []},
++        )
++        latest = client.sup.get_or_create_gate_manifest(workflow_attempt_id="latest", **base)["manifest"]
++        client.sup.update_gate_manifest(
++            thread_id="thread-1", gate_id=ng.GATE_ID, workflow_attempt_id="latest",
++            expected_nonce=latest["gate_nonce"],
++            patch={"phase": "waiting_human", "preflight": dict(PASS_PF), "session_ref": "sess-new",
++                   "checklist_schema_version": 2, "checklist_items": []},
++        )
++    assert len(client.sup._manifests) == 2, "测试前提:事故现场有两份未终态清单"
++    pending_nonce = latest["gate_nonce"]
++
++    captured: list[dict] = []
++    preflight_calls = {"n": 0}
++    _wire(monkeypatch, client, lambda p: captured.append(p) or _confirm(pending_nonce), preflight_calls)
++    monkeypatch.setenv("AUTO_VIDEO_RESUME_ATTEMPT_ID", "fresh-attempt")
++
++    out = ng.storyline_login_gate_node(_state(tmp_path))
++
++    assert out["login_gate"]["verdict"] == "pass", json.dumps(out["login_gate"], ensure_ascii=False)
++    assert out["login_gate"]["phase"] == "passed"
++    # CAS 写入必须落在被采纳的那份清单上,而不是新的 attempt 键上
++    assert client.manifest("latest")["phase"] == "passed"
++    assert client.manifest("older")["phase"] == "waiting_human"
++    assert len(client.sup._manifests) == 2, "恢复不得再新增清单"
++    assert preflight_calls["n"] == 0, "采纳已有清单后走重放分支,不得重跑预检"
++
++
++def test_terminal_manifest_is_not_adopted(monkeypatch, tmp_path):
++    client = InProcessSupervisor(tmp_path / "state")
++    captured: list[dict] = []
++    _wire(monkeypatch, client, lambda p: captured.append(p) or {
++        "checkpoint": ng.CHECKPOINT, "gate_id": ng.GATE_ID,
++        "gate_nonce": p["gate_nonce"], "action": "cancel",
++    }, {"n": 0})
++    monkeypatch.setenv("AUTO_VIDEO_RESUME_ATTEMPT_ID", "attempt-1")
++    out = ng.storyline_login_gate_node(_state(tmp_path))
++    assert out["login_gate"]["verdict"] == "cancelled"
++    assert client.manifest("attempt-1")["phase"] == "cancelled"
++
++    # 终态清单不得被采纳:再次进入应按新的 attempt 键新建清单
++    monkeypatch.setenv("AUTO_VIDEO_RESUME_ATTEMPT_ID", "attempt-2")
++    suspended: list[dict] = []
++
++    def interrupt_again(payload):
++        suspended.append(payload)
++        raise _GraphInterrupt()
++
++    monkeypatch.setattr(ng, "interrupt", interrupt_again)
++    with pytest.raises(_GraphInterrupt):
++        ng.storyline_login_gate_node(_state(tmp_path))
++    assert suspended[0]["gate_nonce"] == client.manifest("attempt-2")["gate_nonce"]
++    assert client.manifest("attempt-1")["phase"] == "cancelled"

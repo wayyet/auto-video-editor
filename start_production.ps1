@@ -5,18 +5,30 @@
 # (Phase 0.6/0.7 的 agent_fastapi:app)退役,7860 端口改为承载**只读监控服务**
 # monitor_fastapi.py;human 模式参数(STORYLINE_MODE)随 human 模式链删除。
 #
-# 该脚本封装的 Phase:
-#   Phase 0    准备视频输入 + 生成 initial-state.json
-#   Phase 0.5  Docker Desktop daemon 就绪
-#   Phase 0.58 scripts\preflight.ps1(6 步自检,**只跑一次**)
+# 2026-12-13 第15期:新增 -WarmupProfile(none/smoke/full,默认 none)。
+#   none 只跳过"启动时自动执行的预热工作流",不关闭 7860 监控/创建台、
+#   PostgreSQL、历史目录、Agent Gate 或正常任务执行能力。
+#
+# 该脚本封装的 Phase(WarmupProfile 决定 Phase 0/2/3 是否执行):
+#   Phase -1  参数校验 / profile 解析 / WhatIf 计划(零副作用)
+#   Phase -0  备份+注入生产环境变量(早于所有 Start-Process)
+#   Phase 0   仅 smoke/full:准备视频输入 + 生成 initial-state.json(none 跳过)
+#   Phase 0.5  Docker Desktop daemon 就绪(所有档位必跑)
+#   Phase 0.58 scripts\preflight.ps1(6 步自检,**只跑一次**,所有档位必跑)
 #              —— 排在监控服务启动之前:preflight Step 4-6 负责拉起 Postgres
 #              容器 + 连通性 + checkpoint schema(2026-11-01 故障教训:数据库
 #              必须先于 7860 服务在线)。
-#   Phase 0.6/0.7  只读监控服务(monitor_fastapi:app,主 .venv)生命周期 + 健康检查
-#   Phase 2    scripts\run_workflow.py --production --skip-preflight
+#   Phase 0.59 scripts\apply_app_migrations.py 应用层 DB 迁移(所有档位必跑,
+#              —— 第15期新增:原来隐含依赖 Phase 2,none 跳过 Phase 2 后必须独立执行)
+#   Phase 0.6/0.7 监控服务(monitor_fastapi:app,主 .venv)生命周期 + 就绪检查
+#              —— 0.7 含 /console、/api/console/config、历史 schema、Agent 配置
+#              (mandatory,-SkipPhase3 不得关闭)
+#   Phase 2   仅 smoke/full:run_workflow.py --production --skip-preflight
 #              (预热链临时覆盖 engine=bing_html + STORYLINE_LOGIN_HUMAN_GATE=off
 #               —— 有头检索、人工登录关卡两处浏览器入口全部关闭,启动零弹窗)
-#   Phase 3    验收(checkpoints / heartbeat / drafts / outputs)
+#              none 完全不调用 run_workflow.py,不执行任何 LangGraph 节点
+#   Phase 3   仅 smoke/full:预热产物验收(checkpoints / heartbeat / drafts / outputs)
+#              none 标记不适用,不拿旧 video-001 产物冒充本轮结果
 #
 # 关键设计:
 #   - 本脚本是**唯一**完整入口(scripts\start_local.ps1 已删除,勿再引用)
@@ -25,6 +37,7 @@
 #     证明归属且配置指纹一致才复用;本项目所有但指纹不一致 → 受控重启;
 #     归属不明 → fail-closed exit 23(监控只读,绝不杀未知进程)
 #   - 默认 thread-id = video-001;默认源视频来自 jianying-editor skill 演示素材
+#     仅 full 档使用;smoke 生成隔离 thread;none 不读写任何预热 thread 产物
 #   - 全程 UTF-8,避免中文/符号乱码
 #   - 每一步写日志到 logs\start_<时间戳>.log;失败保留现场不退
 #   - 工作流关卡行为(2026-11-20 条件挂起后):预热链 QC pass → 关卡① 自动
@@ -39,15 +52,21 @@
 #   - -WhatIf 严格零副作用:不建目录、不建日志文件、不起进程
 #
 # 用法(管理员 Windows PowerShell):
-#   .\start_production.ps1                                # 默认参数一键启动
-#   .\start_production.ps1 -ThreadId video-002            # 自定义 thread-id
+#   .\start_production.ps1                                # 默认 none:只起服务,不跑预热
+#   .\start_production.ps1 -WarmupProfile smoke            # 隔离 smoke 预热(显式 opt-in)
+#   .\start_production.ps1 -WarmupProfile full             # 真实全链预热(显式 opt-in)
+#   .\start_production.ps1 -ThreadId video-002             # full 档自定义 thread-id
 #   .\start_production.ps1 -PostgresUri postgresql://u:p@host:5432/db
-#   .\start_production.ps1 -SkipPhase3                     # 不跑验收
+#   .\start_production.ps1 -SkipPhase3                     # 不跑预热产物验收(不影响服务 readiness)
 #   .\start_production.ps1 -WhatIf                         # 仅打印计划(零副作用)
 # ============================================================
 
 [CmdletBinding()]
 param(
+    # 启动预热档位(第15期)。none=默认,只起生产服务不跑任何 LangGraph 预热节点;
+    # smoke=隔离 thread + Stub 受控连通性验证;full=保留当前真实全链预热。
+    [ValidateSet('none', 'smoke', 'full')]
+    [string]$WarmupProfile  = 'none',
     [string]$ThreadId       = 'video-001',
     # 默认素材/输入目录改为仓库内 inputs\(2026-11-04 单流水线收敛后不再指向 FireRed-OpenStoryline)
     [string]$SourceVideo    = (Join-Path $PSScriptRoot 'inputs\30s.mp4'),
@@ -81,8 +100,21 @@ $LogFile    = Join-Path $LogsDir ("start_${Timestamp}.log")
 $Preflight  = Join-Path $RepoRoot 'scripts\preflight.ps1'
 $VenvPy     = Join-Path $RepoRoot '.venv\Scripts\python.exe'
 $RunScript  = Join-Path $RepoRoot 'scripts\run_workflow.py'
-$StateJson  = Join-Path $RepoRoot ("runtime\initial_state_${ThreadId}.json")
+$AppMigrationScript = Join-Path $RepoRoot 'scripts\apply_app_migrations.py'
+$ReadinessScript    = Join-Path $RepoRoot 'scripts\check_console_readiness.py'
 $VenvActivate = Join-Path $RepoRoot '.venv\Scripts\Activate.ps1'
+
+# 有效预热 thread(第15期 §5.4):
+#   none  —— 不使用(不读写任何预热 thread 的 state/checkpoint/产物),仅日志记 ThreadId 供诊断
+#   full  —— 用现有 ThreadId 参数(默认 video-001)
+#   smoke —— 生成隔离 id smoke-<时间戳>-<随机短标识>,避免覆盖正式产物
+# 纯计算,无副作用 —— 必须在 WhatIf 之前完成(WhatIf 只展示,不建目录)。
+$EffectiveThreadId = $ThreadId
+if ($WarmupProfile -eq 'smoke') {
+    $suffix = [guid]::NewGuid().ToString('N').Substring(0, 8)
+    $EffectiveThreadId = "smoke-$Timestamp-$suffix"
+}
+$StateJson  = Join-Path $RepoRoot ("runtime\initial_state_{0}.json" -f $EffectiveThreadId)
 
 # 只读监控服务(Phase 0.6 / 0.7 用;2026-11-04 阶段5 起接管 7860)
 # 依赖主 .venv(fastapi/uvicorn 已声明于 requirements.txt + pyproject.toml);
@@ -280,21 +312,44 @@ function Find-OwningWebRecord {
 if ($WhatIf) {
     Write-Host '[WhatIf] 不会执行任何修改,以下为计划:' -ForegroundColor Yellow
     Write-Host ''
-    Write-Host "  ThreadId      : $ThreadId" -ForegroundColor Cyan
+    Write-Host "  WarmupProfile : $WarmupProfile$(if ($WarmupProfile -eq 'none') { ' (default)' })" -ForegroundColor Cyan
+    Write-Host "  WarmupThread  : $(if ($WarmupProfile -eq 'none') { '<none> —— 不读写任何预热 thread 产物' } else { $EffectiveThreadId })" -ForegroundColor Cyan
+    Write-Host "  ThreadId      : $ThreadId" -ForegroundColor DarkCyan
     Write-Host "  Postgres URI  : $maskedUri" -ForegroundColor Cyan
     Write-Host "  URI 分类      : $(if ($target.Kind -eq 'local-managed') { '本地托管(起 edb-postgres16 容器 + 对齐角色/库)' } else { "外部(host=$($target.Host):$($target.Port),不碰本地容器)" })" -ForegroundColor Cyan
     Write-Host ''
-    Write-Host '  Phase 0   : 复制视频 + 生成 initial_state JSON' -ForegroundColor Cyan
-    Write-Host '  Phase 0.5 : 确保 Docker Desktop daemon 在线(只服务 Postgres)' -ForegroundColor Cyan
-    Write-Host "  Phase 0.58: $Preflight(完整预检,先拉起 Postgres 再起监控服务;**本次运行只执行一次**)" -ForegroundColor Cyan
-    Write-Host "  Phase 0.6/0.7: 只读监控服务 monitor_fastapi(:$MonitorPort,主 .venv)—— 端口在听且健康 → 按 PID 归属+配置指纹判定:一致→复用;本项目所有但不一致→受控重启;归属不明→报冲突退出(23);端口空闲 → 起一个 uvicorn;占用但 HTTP≠200 → 报冲突退出(23)" -ForegroundColor Cyan
-    Write-Host "              写 PID 文件:$MonitorPidFile" -ForegroundColor Cyan
-    Write-Host "  Phase 2   : $VenvPy $RunScript --production --skip-preflight --thread-id $ThreadId --initial-state-json $StateJson" -ForegroundColor Cyan
-    Write-Host '              (预热链 web_topic 引擎临时覆盖 bing_html —— 不触MC/不弹浏览器;真实任务仍 mediacrawler)' -ForegroundColor DarkCyan
-    if (-not $SkipPhase3) {
-        Write-Host '  Phase 3   : checkpoints SQL(带 THREAD_ID)+ heartbeat + outputs/drafts 列目录' -ForegroundColor Cyan
+    if ($WarmupProfile -eq 'none') {
+        Write-Host '  Phase 0   : SKIP —— none 不准备演示素材、不生成 initial state' -ForegroundColor Yellow
+    } elseif ($WarmupProfile -eq 'smoke') {
+        Write-Host "  Phase 0   : RUN  —— 准备演示素材 + 生成隔离 initial state($EffectiveThreadId);启动前检查 outputs/$EffectiveThreadId 不存在(存在即停止,不覆盖)" -ForegroundColor Cyan
     } else {
-        Write-Host '  Phase 3   : [跳过 -SkipPhase3]' -ForegroundColor Cyan
+        Write-Host "  Phase 0   : RUN  —— 复制视频 + 生成 initial_state JSON($EffectiveThreadId);outputs/$EffectiveThreadId 可能已有正式产物,注意覆盖风险" -ForegroundColor Cyan
+    }
+    Write-Host '  Phase 0.5 : RUN  —— 确保 Docker Desktop daemon 在线(只服务 Postgres)' -ForegroundColor Cyan
+    Write-Host "  Phase 0.58: RUN  —— $Preflight(完整预检,先拉起 Postgres 再起监控服务;**本次运行只执行一次**)" -ForegroundColor Cyan
+    Write-Host "  Phase 0.59: RUN  —— $AppMigrationScript(应用层 DB 迁移,所有档位必跑;失败 exit 28,不启动 monitor)" -ForegroundColor Cyan
+    Write-Host "  Phase 0.6/0.7: RUN  —— 监控服务 monitor_fastapi(:$MonitorPort,主 .venv)生命周期 + 服务 readiness(/、/console、/api/console/config、history schema、Agent 配置;失败 exit 29)" -ForegroundColor Cyan
+    Write-Host "              写 PID 文件:$MonitorPidFile" -ForegroundColor Cyan
+    if ($WarmupProfile -eq 'none') {
+        Write-Host '  Phase 2   : SKIP —— none 不调用 run_workflow.py,不执行任何 LangGraph 预热节点,不触发 LLM' -ForegroundColor Yellow
+        Write-Host '              预热专用变量(engine=bing_html / login_gate=off / CONSOLE_ALLOW_STUB)完全不设置' -ForegroundColor DarkCyan
+        Write-Host '  Phase 3   : N/A  —— none 没有预热 run,不查询旧 checkpoint/heartbeat/drafts 冒充本轮结果' -ForegroundColor Yellow
+    } elseif ($WarmupProfile -eq 'smoke') {
+        Write-Host "  Phase 2   : RUN  —— $VenvPy $RunScript --production --skip-preflight --thread-id $EffectiveThreadId --initial-state-json $StateJson --llm-backend stub" -ForegroundColor Cyan
+        Write-Host '              仅子进程设置 CONSOLE_ALLOW_STUB=1 / STORYLINE_ENABLE_WEB_TOPIC_EN=0 / ASSEMBLY_QC_GATE_ENABLED=0 / engine=bing_html / login_gate=off;结束后恢复' -ForegroundColor DarkCyan
+        if ($SkipPhase3) {
+            Write-Host '  Phase 3   : SKIP —— -SkipPhase3(仅跳过隔离 smoke 产物审计,不影响服务 readiness)' -ForegroundColor Cyan
+        } else {
+            Write-Host "  Phase 3   : RUN  —— 审计隔离 smoke thread $EffectiveThreadId 的 checkpoint/heartbeat/outputs/drafts" -ForegroundColor Cyan
+        }
+    } else {
+        Write-Host "  Phase 2   : RUN  —— $VenvPy $RunScript --production --skip-preflight --thread-id $EffectiveThreadId --initial-state-json $StateJson --llm-backend <mcode-cli>" -ForegroundColor Cyan
+        Write-Host '              预热链 web_topic 引擎临时覆盖 bing_html + login_gate=off —— 不触MC/不弹浏览器;真实任务仍 mediacrawler' -ForegroundColor DarkCyan
+        if ($SkipPhase3) {
+            Write-Host '  Phase 3   : SKIP —— -SkipPhase3(仅跳过预热产物审计,不影响服务 readiness)' -ForegroundColor Cyan
+        } else {
+            Write-Host "  Phase 3   : RUN  —— checkpoints SQL(带 $EffectiveThreadId)+ heartbeat + outputs/drafts 列目录" -ForegroundColor Cyan
+        }
     }
     exit 0
 }
@@ -376,7 +431,9 @@ foreach ($name in @(
     'AUTO_VIDEO_EDITOR_PREFLIGHT_SKIP_POSTGRES_START',
     'STORYLINE_WEB_TOPIC_ENGINE',# 预热期临时切 bing_html(仅预热子进程,Phase 2 设/删);备份+还原防污染调用方会话
     'STORYLINE_LOGIN_HUMAN_GATE',# 第14期人工登录关卡模式(required/auto_on_fail/off);预热期临时 off(仅预热子进程),防启动即弹浏览器;备份+还原
-    'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS' # 20261121 扩链:ks/bili 准入已过,显式启用(console-1d98fe3a7bec 定案;config 默认仍仅 dy)
+    'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS', # 20261121 扩链:ks/bili 准入已过,显式启用(console-1d98fe3a7bec 定案;config 默认仍仅 dy)
+    'STORYLINE_ENABLE_WEB_TOPIC_EN', # smoke 档临时关闭英文检索(仅 smoke run_workflow 子进程;备份+还原防污染)
+    'ASSEMBLY_QC_GATE_ENABLED'       # smoke 档临时关闭 Assembly QC(仅 smoke run_workflow 子进程;备份+还原防污染)
 )) {
     $envBackup[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
@@ -562,6 +619,8 @@ if ($wtEngine -eq 'mediacrawler') {
 # ---------------------------------------------------------------
 Write-Phase ('=' * 60) 'Magenta'
 Write-Phase "auto-video-editor 一键启动(生产全栈;auto-only 单流水线)" 'Magenta'
+Write-Phase ("WarmupProfile : {0}" -f $WarmupProfile) 'Magenta'
+Write-Phase ("WarmupThreadId: {0}" -f $(if ($WarmupProfile -eq 'none') { 'N/A' } else { $EffectiveThreadId })) 'Magenta'
 Write-Phase ("ThreadId      : {0}" -f $ThreadId) 'Magenta'
 Write-Phase ("Postgres URI  : {0}" -f $maskedUri) 'Magenta'
 Write-Phase ("日志路径      : {0}" -f $LogFile) 'Magenta'
@@ -600,10 +659,15 @@ try {
     }
 
     # ===============================================================
-    # Phase 0 — 准备视频输入 + 生成 initial-state.json
+    # Phase 0 — 仅 smoke/full:准备视频输入 + 生成 initial-state.json
+    #   none 跳过:不检查演示视频、不复制素材、不建 inputs/runtime 目录、
+    #             不写 runtime/initial_state_<ThreadId>.json(第15期 F-02)。
     # ===============================================================
     Write-Phase ''
-    Write-Phase "Phase 0:准备视频输入" 'Cyan'
+    if ($WarmupProfile -eq 'none') {
+        Write-Phase "Phase 0: SKIP —— WarmupProfile=none,不准备演示素材/初始 state(不依赖 inputs/30s.mp4)" 'Yellow'
+    } else {
+    Write-Phase "Phase 0:准备视频输入(profile=$WarmupProfile,thread=$EffectiveThreadId)" 'Cyan'
 
     if (-not (Test-Path $SourceVideo)) {
         Write-PhaseErr "源视频不存在: $SourceVideo"
@@ -623,6 +687,14 @@ try {
     $dstInfo = Get-Item $InputsFull
     Write-Phase ("  视频大小: {0:N1} MB" -f ($dstInfo.Length / 1MB))
 
+    # smoke 隔离检查(第15期 §5.4):输出目录已存在则停止,绝不删除/覆盖。
+    $smokeOutDir = Join-Path $RepoRoot ("outputs\{0}" -f $EffectiveThreadId)
+    if (($WarmupProfile -eq 'smoke') -and (Test-Path $smokeOutDir)) {
+        Write-PhaseErr "smoke 隔离目录已存在,为防止覆盖正式/既有产物而停止: $smokeOutDir"
+        Write-Phase "    正常不会发生(smoke thread 含时间戳+随机后缀);请重跑以生成新 thread,不要删除该目录后复用。" 'Yellow'
+        exit 30
+    }
+
     # 2) 生成 initial-state.json
     # 2026-11-20 关卡①条件挂起后,预热线程(QC pass → ① 自动通过;node_05
     # 自动铺 BGM → ② 无需人工)会首次**无人干预跑完全链**直到交付 QA。配音
@@ -631,7 +703,7 @@ try {
     # 预热的职责是链路健康检查(与整图测试同口径):required_features 全
     # False,QA 照常检查并留痕,但不在预热里当交付闸门。
     $state = [ordered]@{
-        session_id       = $ThreadId
+        session_id       = $EffectiveThreadId
         video_input_path = $InputsFull
         required_features = [ordered]@{
             subtitles_zh   = $false
@@ -654,6 +726,7 @@ try {
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($StateJson, $stateJsonText, $utf8NoBom)
     Write-PhaseOk "生成 initial-state.json -> $StateJson"
+    } # end Phase 0 smoke/full
 
     # ===============================================================
     # Phase 0.5 — 启动 Docker Desktop(如 daemon 不可达)
@@ -736,6 +809,31 @@ try {
         exit $preflightExit
     }
     Write-PhaseOk "preflight.ps1 全部通过(Postgres 已在线,checkpoint schema 已就绪)"
+
+    # ===============================================================
+    # Phase 0.59 — 应用层数据库迁移(第15期 F-01,所有档位必跑)
+    #   应用层 schema(workflow_runs / workflow_run_events / workflow_history_*)
+    #   原来隐含依赖 Phase 2 的 run_workflow.py 执行。none 跳过 Phase 2 后,
+    #   必须独立、幂等地迁移,否则 /console 能打开但创建任务登记返回 503。
+    #   位置:preflight(Postgres 在线)成功之后、monitor 启动之前;失败 exit 28。
+    # ===============================================================
+    Write-Phase ''
+    Write-Phase "Phase 0.59:应用层数据库迁移(所有档位必跑)" 'Cyan'
+    if (-not (Test-Path -LiteralPath $AppMigrationScript -PathType Leaf)) {
+        Write-PhaseErr "找不到应用层数据库迁移入口: $AppMigrationScript"
+        exit 28
+    }
+    & $VenvPy $AppMigrationScript 2>&1 | ForEach-Object {
+        $t = "$_"
+        Write-Host "  $t" -ForegroundColor DarkGray
+        Add-Content -Path $LogFile -Value "  $t" -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+    $appMigrationExit = $LASTEXITCODE
+    if ($appMigrationExit -ne 0) {
+        Write-PhaseErr "应用层数据库迁移失败(exit=$appMigrationExit),停止启动,不能启动半可用服务"
+        exit 28
+    }
+    Write-PhaseOk "应用层数据库迁移已就绪(所有 profile 共用,不依赖预热)"
 
     # ===============================================================
     # Phase 0.6 / 0.7 — 只读监控服务生命周期(monitor_fastapi,主 .venv)
@@ -978,6 +1076,74 @@ set PYTHONUNBUFFERED=1
     }
     Write-PhaseOk "监控服务健康(:$MonitorPort 就绪;只读,不触发工作流)"
 
+    # -----------------------------------------------------------
+    # Phase 0.7b:创建台 readiness(mandatory 闸门,-SkipPhase3 不得关闭)
+    #   第15期 F-03/D:根路径 HTTP 200 证明不了创建台可用。这里分层检查
+    #   /console、/api/console/config、history schema 与 Agent 配置,任一
+    #   失败即 exit 29,不允许宣告启动成功。只输出允许展示的字段(不泄路径/凭据)。
+    # -----------------------------------------------------------
+    Write-Phase ''
+    Write-Phase "Phase 0.7:创建台 readiness 检查(/console + config API + history schema + Agent 配置)" 'Cyan'
+
+    $consoleUrl = "http://127.0.0.1:$MonitorPort/console"
+    $configUrl  = "http://127.0.0.1:$MonitorPort/api/console/config"
+    if (-not (Test-WebHealthy -Url $consoleUrl -TimeoutSec 5)) {
+        Write-PhaseErr "创建台页面 GET /console 未返回 200 —— 不能宣告启动成功(readiness 失败)"
+        exit 29
+    }
+    Write-PhaseOk "创建台页面 /console 200"
+
+    $configPayload = $null
+    try {
+        $configResp = Invoke-WebRequest -Uri $configUrl -TimeoutSec 5 -UseBasicParsing -ErrorAction Stop
+        if ($configResp.StatusCode -ne 200) { throw "HTTP $($configResp.StatusCode)" }
+        $configPayload = $configResp.Content | ConvertFrom-Json
+    } catch {
+        Write-PhaseErr "创建台配置 API GET /api/console/config 不可用:$($_.Exception.Message)(readiness 失败)"
+        exit 29
+    }
+    if ($null -eq $configPayload -or $configPayload.ok -ne $true) {
+        Write-PhaseErr "创建台配置 API 返回 ok != true(readiness 失败)"
+        exit 29
+    }
+
+    # 历史目录 schema:仅当本环境启用 HISTORY_CATALOG_ENABLED 时才要求 ready。
+    # 生产默认启用(config.py=True);显式关闭时不检查,符合"历史目录启用时必须 true"契约。
+    $historyEnabled = $true
+    if ($null -ne $env:HISTORY_CATALOG_ENABLED) {
+        $historyEnabled = @('1', 'true', 'yes', 'on') -contains $env:HISTORY_CATALOG_ENABLED.Trim().ToLowerInvariant()
+    }
+    if ($historyEnabled -and $configPayload.history_catalog_ready -ne $true) {
+        Write-PhaseErr "历史目录 schema 未就绪(history_catalog_ready=$($configPayload.history_catalog_ready));请检查 Phase 0.59 迁移是否完成、DB 是否可用。不要关闭 HISTORY_CATALOG_ENABLED 绕过(readiness 失败)"
+        exit 29
+    }
+
+    $gateCfg = $configPayload.gate
+    $gateErr = if ($null -ne $gateCfg) { $gateCfg.config_error } else { $null }
+    $gateAgent = if ($null -ne $gateCfg) { $gateCfg.default_agent } else { $null }
+    if ($gateErr -or [string]::IsNullOrWhiteSpace([string]$gateAgent)) {
+        Write-PhaseErr "创建台 Agent 配置不可用(default_agent=$gateAgent, config_error=$gateErr)(readiness 失败)"
+        exit 29
+    }
+    Write-PhaseOk ("创建台配置就绪(default_agent={0}, history_catalog_ready={1})" -f $gateAgent, $configPayload.history_catalog_ready)
+
+    # Agent launcher/MCode lock/CLI 可执行文件无模型预检(§5.8 推荐项,失败阻断)。
+    if (-not (Test-Path -LiteralPath $ReadinessScript -PathType Leaf)) {
+        Write-PhaseErr "找不到创建台就绪预检入口: $ReadinessScript(readiness 失败)"
+        exit 29
+    }
+    & $VenvPy $ReadinessScript 2>&1 | ForEach-Object {
+        $t = "$_"
+        Write-Host "  $t" -ForegroundColor DarkGray
+        Add-Content -Path $LogFile -Value "  $t" -Encoding UTF8 -ErrorAction SilentlyContinue
+    }
+    $readinessExit = $LASTEXITCODE
+    if ($readinessExit -ne 0) {
+        Write-PhaseErr "Agent/launcher 就绪预检失败(exit=$readinessExit);创建台可能能打开但无法真正创建任务(readiness 失败)"
+        exit 29
+    }
+    Write-PhaseOk "Agent CLI/MCode lock 配置预检通过(无模型调用;不代表账号额度/真实推理已验证)"
+
     # 局域网访问提示(绑 0.0.0.0 后,同网段设备可直接打开)
     $lanIps = Get-LanIPv4Addresses
     if ($lanIps.Count -gt 0) {
@@ -990,11 +1156,15 @@ set PYTHONUNBUFFERED=1
     }
 
     # ===============================================================
-    # Phase 2 — run_workflow.py --production --skip-preflight
+    # Phase 2 — 按 WarmupProfile 分流(第15期)
     #   --skip-preflight:预检已在 Phase 0.58 做过,这里不能再跑第二遍。
+    #   none:完全不调用 run_workflow.py、不构造命令、不设预热专用变量。
     # ===============================================================
     Write-Phase ''
-    Write-Phase "Phase 2:端到端 invoke(run_workflow.py --production --skip-preflight)" 'Cyan'
+    if ($WarmupProfile -eq 'none') {
+        Write-Phase "Phase 2: SKIP —— WarmupProfile=none,不启动 run_workflow.py,不执行任何 LangGraph 预热节点,不触发 LLM" 'Yellow'
+    } else {
+    Write-Phase "Phase 2:端到端 invoke(run_workflow.py --production --skip-preflight,profile=$WarmupProfile)" 'Cyan'
 
     if (-not (Test-Path $VenvPy)) {
         Write-PhaseErr "找不到 .venv\Scripts\python.exe,请确认虚拟环境已就绪"
@@ -1012,36 +1182,45 @@ set PYTHONUNBUFFERED=1
     #
     # 2026-11-17 核验报告 P0:工作流 LLM 后端必须显式传递。run_workflow.py
     # 不读 CONSOLE_LLM_BACKEND(那是创建台 web 层的配置),不传 --llm-backend
-    # 会静默使用 stub 假答案(且 --production 下已被 run_workflow fail-closed
-    # 拒绝)。这里优先取显式参数,为空时回落 CONSOLE_LLM_BACKEND(上方已钉
-    # mcode-cli 兜底)。
+    # 会静默使用 stub 假答案。full 走真实后端(mcode-cli);smoke 显式 stub,
+    # 由子进程 CONSOLE_ALLOW_STUB=1 授权(run_workflow production 门禁 F-07)。
     $WorkflowLlmBackend = $env:CONSOLE_LLM_BACKEND
     if ([string]::IsNullOrWhiteSpace($WorkflowLlmBackend)) { $WorkflowLlmBackend = 'mcode-cli' }
+    if ($WarmupProfile -eq 'smoke') { $WorkflowLlmBackend = 'stub' }
     Write-Phase ("    工作流 LLM 后端: {0}" -f $WorkflowLlmBackend) 'Cyan'
 
     # 预热专用引擎/关卡覆盖(2026-11-21 首修 + 2026-12-11 二次根因处置):
-    #   预热 = 每次启动自动跑 video-001 全链。链上**两处**会启动浏览器:
+    #   预热 = 每次启动自动跑一条链。链上**两处**会启动浏览器:
     #     ① storyline_search_web_topic:mediacrawler 引擎 → MC 子进程带 --headless 0;
     #     ② storyline_login_gate(第14期新增,GC→login_gate→search_web_topic 强制入边):
     #        create_or_get 直接拉起 supervisor + 有头浏览器,再 open_platform_tabs
     #        打开 xhs/dy/ks/bili 首页 → 用户看到"启动就弹浏览器并打开抖音小红书"。
-    #   之前的 bing_html 覆盖只作用于 ①(搜索引擎),对 ② 无效 —— 这是二次弹窗的真正根因。
-    #
-    #   处置:预热子进程同时设 engine=bing_html + STORYLINE_LOGIN_HUMAN_GATE=off。
-    #   gate=off 时 storylines_login_gate 节点在 create_or_get 之前就 no-op,
-    #   不建 supervisor 会话、不建 Edge、不开平台标签页、不挂 interrupt。
+    #   处置:预热子进程同时设 engine=bing_html + STORYLINE_LOGIN_HUMAN_GATE=off,
+    #   在 create_or_get 之前 no-op,不建 supervisor/Edge/标签页、不挂 interrupt。
     #   真实任务由 monitor 服务(Phase 0.6/0.7 早于此处启动)派生的 worker 发起,
-    #   继承不到这两个临时值 → 仍按 required + mediacrawler 走人工登录关卡。
+    #   继承不到这些临时值 → 仍按 required + mediacrawler 走人工登录关卡。
     #   执行完立即删除(见下),exit 27 分支之前必已删除;finally(envBackup)再兜底一层。
     $env:STORYLINE_WEB_TOPIC_ENGINE = 'bing_html'
     $env:STORYLINE_LOGIN_HUMAN_GATE = 'off'
     Write-Phase "    预热覆盖: STORYLINE_WEB_TOPIC_ENGINE=bing_html, STORYLINE_LOGIN_HUMAN_GATE=off(仅预热子进程,零浏览器)" 'Cyan'
 
+    # smoke 附加隔离变量(第15期 §4.4):只作用于本次 run_workflow 子进程。
+    #   CONSOLE_ALLOW_STUB=1  显式授权 production 入口使用 Stub(受控 smoke)
+    #   STORYLINE_ENABLE_WEB_TOPIC_EN=0  关闭英文检索(省时且少外部依赖)
+    #   ASSEMBLY_QC_GATE_ENABLED=0       关闭 Assembly QC
+    # 这些变量均已纳入 $envBackup,调用结束后恢复调用方原值。
+    if ($WarmupProfile -eq 'smoke') {
+        $env:CONSOLE_ALLOW_STUB = '1'
+        $env:STORYLINE_ENABLE_WEB_TOPIC_EN = '0'
+        $env:ASSEMBLY_QC_GATE_ENABLED = '0'
+        Write-Phase "    smoke 隔离覆盖: CONSOLE_ALLOW_STUB=1, STORYLINE_ENABLE_WEB_TOPIC_EN=0, ASSEMBLY_QC_GATE_ENABLED=0(仅本次 smoke 子进程)" 'Cyan'
+    }
+
     $pyOutput = @()
     & $VenvPy $RunScript `
         --production `
         --skip-preflight `
-        --thread-id $ThreadId `
+        --thread-id $EffectiveThreadId `
         --initial-state-json $StateJson `
         --llm-backend $WorkflowLlmBackend `
         2>&1 | ForEach-Object {
@@ -1054,9 +1233,12 @@ set PYTHONUNBUFFERED=1
 
     # 无论成功/失败立即清除预热专用覆盖(必须在 exit 27 之前),防残留污染
     # 调用方会话里后续手动启动的任何 python 进程;异常中断由 finally(envBackup
-    # 名单含本变量)兜底还原
+    # 名单含本变量)兜底还原。
     Remove-Item Env:STORYLINE_WEB_TOPIC_ENGINE -ErrorAction SilentlyContinue
     Remove-Item Env:STORYLINE_LOGIN_HUMAN_GATE -ErrorAction SilentlyContinue
+    Remove-Item Env:CONSOLE_ALLOW_STUB -ErrorAction SilentlyContinue
+    Remove-Item Env:STORYLINE_ENABLE_WEB_TOPIC_EN -ErrorAction SilentlyContinue
+    Remove-Item Env:ASSEMBLY_QC_GATE_ENABLED -ErrorAction SilentlyContinue
 
     if ($pyExit -eq 0) {
         Write-PhaseOk "run_workflow.py 退出码 0(跑完,或停在人工关卡等待放行 —— 用 agent_gate status 查看挂起关卡)"
@@ -1065,22 +1247,31 @@ set PYTHONUNBUFFERED=1
         Write-Phase ($pyOutput | Select-Object -Last 20) 'Yellow'
         exit 27
     }
+    } # end Phase 2 smoke/full
 
     # ===============================================================
-    # Phase 3 — 验收(可选)
+    # Phase 3 — 预热产物验收(仅 smoke/full,可 -SkipPhase3 跳过)
+    #   none:无预热 run,不查旧 checkpoint/heartbeat/drafts 冒充本轮结果。
     # ===============================================================
-    if ($SkipPhase3) {
+    if ($WarmupProfile -eq 'none') {
         Write-Phase ''
-        Write-Phase "Phase 3 已跳过(-SkipPhase3)" 'Yellow'
+        Write-Phase "Phase 3: N/A —— none 模式没有预热 run,不执行预热产物查询" 'Yellow'
+    } elseif ($SkipPhase3) {
+        Write-Phase ''
+        Write-Phase "Phase 3 已跳过(-SkipPhase3;仅跳过预热产物验收,服务 readiness 不受影响)" 'Yellow'
         Write-Phase "启动完成。日志: $LogFile"
         exit 0
     }
 
     Write-Phase ''
-    Write-Phase "Phase 3:验收记录" 'Cyan'
+    Write-Phase "Phase 3:验收记录(本次预热 thread=$EffectiveThreadId)" 'Cyan'
+
+    # 验收只查本次有效预热 thread(smoke 为隔离 id,full 为 ThreadId)。
+    # Python 片段读 THREAD_ID 环境变量,这里临时对齐到有效 thread(原值由 finally 还原)。
+    $env:THREAD_ID = $EffectiveThreadId
 
     # 1) Postgres checkpoints 按 thread_id 计数
-    Write-Phase "  [3.1] checkpoints 表 $ThreadId 记录数:"
+    Write-Phase "  [3.1] checkpoints 表 $EffectiveThreadId 记录数:"
     # 原生命令非零退出码不要当场抛异常 —— 关掉 PSNativeCommandUseErrorActionPreference,
     # 让下面的 $countExit 分支给出友好提示(否则此处直接 NativeCommandExitException)。
     $prevNativePref = $PSNativeCommandUseErrorActionPreference
@@ -1143,13 +1334,13 @@ except Exception as e:
         Write-Phase "  [3.2] heartbeat.txt 不存在(可能 invoke 未跑到 node_05)" 'Red'
     }
 
-    # 3) outputs\{thread_id}\
-    $outDir = Join-Path $RepoRoot ("outputs\{0}" -f $ThreadId)
+    # 3) outputs\{effective_thread_id}\
+    $outDir = Join-Path $RepoRoot ("outputs\{0}" -f $EffectiveThreadId)
     if (Test-Path $outDir) {
-        Write-Phase ("  [3.3] outputs\{0}\ 内容:" -f $ThreadId)
+        Write-Phase ("  [3.3] outputs\{0}\ 内容:" -f $EffectiveThreadId)
         Get-ChildItem $outDir -Force | Select-Object Name, Length | Format-Table | Out-String -Width 200 | ForEach-Object { Write-Phase ("    $_") }
     } else {
-        Write-Phase "  [3.3] outputs\$ThreadId\ 未创建" 'Yellow'
+        Write-Phase ("  [3.3] outputs\{0}\ 未创建" -f $EffectiveThreadId) 'Yellow'
     }
 
     # 4) drafts\default\ 与 drafts\snapshots\snapshot2\

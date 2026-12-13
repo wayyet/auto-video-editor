@@ -30,6 +30,7 @@ import hashlib
 import itertools
 import json
 import os
+import re
 import secrets
 import sys
 import threading
@@ -62,6 +63,9 @@ ERR_UNKNOWN_COMMAND = "UNKNOWN_COMMAND"
 # Rev.2 gate manifest CAS 错误码
 ERR_GATE_MANIFEST_NOT_FOUND = "GATE_MANIFEST_NOT_FOUND"
 ERR_GATE_NONCE_STALE = "GATE_NONCE_STALE"
+# 事故 console-8da7d33a505e 修订设计 §6.2:发现无法识别的非终态清单时 fail-closed,
+# 不得静默新建或采纳不确定的一条(计划 D2/D4/D7)。
+ERR_GATE_MANIFEST_STATE_INVALID = "GATE_MANIFEST_STATE_INVALID"
 ERR_SUPERVISOR_UNREACHABLE = "SUPERVISOR_UNREACHABLE"
 
 #: 请求文件存活上限(秒)。超过即视为调用方早已超时放弃的历史请求:只归档不执行。
@@ -87,6 +91,12 @@ GATE_MANIFEST_SCHEMA_VERSION = 2
 
 #: gate 终态 phase —— 到达后节点重放直接复用,不再 interrupt
 GATE_PHASE_TERMINAL = frozenset({"passed", "cancelled", "configuration_error"})
+
+#: 修订设计 §6.2:可被恢复采纳的 pending phase 白名单 —— 必须与
+#: nodes/storyline/node_login_gate.py 的 phase 枚举保持同步;新增状态需同步更新此处与测试。
+GATE_PHASE_ADOPTABLE = frozenset({
+    "new", "waiting_human", "rechecking", "blocked_retryable", "session_unavailable",
+})
 
 
 def _utc_now() -> str:
@@ -136,55 +146,112 @@ def _instance_lock_path(state_dir: Path) -> Path:
     return Path(state_dir) / "supervisor.instance.lock"
 
 
-def _acquire_instance_lock(state_dir: Path) -> Optional[tuple[Path, str]]:
-    """单实例独占锁:拿到返回 (锁路径, token);已有存活管家返回 None。
+#: 实例锁句柄:(锁路径, 本进程写入的 token, 持有内核锁的文件描述符)。
+InstanceLock = tuple[Path, str, int]
 
-    - O_CREAT|O_EXCL 原子创建,内容记 PID + token;
-    - 锁已存在时读 PID:存活 → 认定已有管家,放弃本次启动;
-      确认死亡 → 删旧锁重试一次(F4 孤儿管家残留自愈)。
-    - 无法判断(PID None/权限问题)保守放弃,绝不并发 serve。
-    """
+
+def _open_instance_lock_file(state_dir: Path, *, create: bool) -> Optional[int]:
+    """打开(可选创建)锁文件并返回 fd;打不开返回 None。句柄不可被子进程继承。"""
     path = _instance_lock_path(state_dir)
-    with contextlib.suppress(OSError):
-        path.parent.mkdir(parents=True, exist_ok=True)
+    if create:
+        with contextlib.suppress(OSError):
+            path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_RDWR | (os.O_CREAT if create else 0)
+    flags |= getattr(os, "O_BINARY", 0) | getattr(os, "O_NOINHERIT", 0)
+    try:
+        return os.open(path, flags)
+    except OSError:
+        return None
+
+
+def _lock_instance_byte(fd: int) -> None:
+    """对锁文件第 0 字节加非阻塞独占锁;已被别的进程持有抛 OSError。"""
+    os.lseek(fd, 0, os.SEEK_SET)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+    else:  # pragma: no cover - POSIX 分支
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _unlock_instance_byte(fd: int) -> None:
+    os.lseek(fd, 0, os.SEEK_SET)
+    if os.name == "nt":
+        import msvcrt
+
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:  # pragma: no cover - POSIX 分支
+        import fcntl
+
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def _acquire_instance_lock(state_dir: Path) -> Optional[InstanceLock]:
+    """单实例独占锁:拿到返回 (锁路径, token, fd);已有存活管家返回 None。
+
+    - 只打开/创建锁文件并对第 0 字节加**内核**独占锁,全程不删除任何文件。
+      存活判定交给内核:持有进程无论怎样退出(taskkill /F、崩溃、SystemExit)
+      锁都自动释放(异步,毫秒级),因此不存在孤儿锁,不需要 PID 探活,也没有
+      PID 复用误判。
+    - 事故 console-40050ecef844(2026-12-13):旧实现靠"删掉已死持有者的锁文件"
+      自愈,这次 unlink 被外部删除守卫以 SystemExit(1) 拒绝,管家在进入服务循环
+      前即死亡,调用方只看到 "supervisor 启动后 ping 超时"。
+    - 无法判断(锁文件打不开)保守放弃,绝不并发 serve。
+    """
+    fd = _open_instance_lock_file(state_dir, create=True)
+    if fd is None:
+        return None
+    try:
+        _lock_instance_byte(fd)
+    except OSError:
+        os.close(fd)
+        return None  # 已有存活管家:不启动第二个 serve
     token = f"pid={os.getpid()} token={uuid.uuid4().hex}"
-    for _ in (1, 2):
-        try:
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-            with os.fdopen(fd, "w", encoding="utf-8") as fh:
-                fh.write(token + "\n")
-            return path, token
-        except FileExistsError:
-            # 锁内容为纯文本 pid=... token=...,单独解析
-            try:
-                raw = path.read_text(encoding="utf-8")
-            except OSError:
-                return None
-            import re as _re
-            match = _re.search(r"\bpid=(\d+)", raw)
-            holder_pid = int(match.group(1)) if match else None
-            if holder_pid is not None:
-                from runtime.process_identity import pid_alive
-                # 同 PID 或确认存活/无法判断都视为管家仍在,不抢占;
-                # 只有确认死亡(或锁内容无有效 PID)才回收。
-                if holder_pid == os.getpid() or pid_alive(holder_pid) is not False:
-                    return None
-            with contextlib.suppress(OSError):
-                path.unlink()
-            continue
-        except OSError:
-            return None
-    return None
+    try:
+        # token 仅供排查时对照 PID,不参与互斥;写不进去不影响持锁
+        os.ftruncate(fd, 0)
+        os.write(fd, (token + "\n").encode("utf-8"))
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        pass
+    return (_instance_lock_path(state_dir), token, fd)
 
 
-def _release_instance_lock(lock: Optional[tuple[Path, str]]) -> None:
-    """仅当锁内容仍是自己写入的 token 时才释放,避免误删他人锁。"""
+def _instance_lock_held(state_dir: Path) -> Optional[bool]:
+    """探测是否已有存活管家持锁:True=有人持有 / False=空闲 / None=无法判断。
+
+    没有锁文件即无人持锁(这里不创建文件);锁文件存在但内核锁空闲,说明上一个
+    管家已经退出(含旧版 PID 文件锁留下的文件),可以直接拉起新管家。
+    """
+    if not _instance_lock_path(state_dir).exists():
+        return False
+    fd = _open_instance_lock_file(state_dir, create=False)
+    if fd is None:
+        return None
+    try:
+        _lock_instance_byte(fd)
+    except OSError:
+        os.close(fd)
+        return True
+    _unlock_instance_byte(fd)
+    os.close(fd)
+    return False
+
+
+def _release_instance_lock(lock: Optional[InstanceLock]) -> None:
+    """释放内核锁并关闭句柄;不删除锁文件(文件常驻无害,"存在"≠"有人持有")。"""
     if lock is None:
         return
-    path, token = lock
+    _path, _token, fd = lock
+    try:
+        _unlock_instance_byte(fd)
+    except OSError:
+        pass
     with contextlib.suppress(OSError):
-        if token in path.read_text(encoding="utf-8"):
-            path.unlink()
+        os.close(fd)
 
 
 def _archive_request(req_path: Path, processed_dir: Path) -> None:
@@ -316,6 +383,64 @@ class SessionSupervisor:
     def _manifest_key(thread_id: str, gate_id: str, workflow_attempt_id: str) -> str:
         return f"{thread_id}::{gate_id}::{workflow_attempt_id}"
 
+    def _latest_pending_manifest(
+        self, thread_id: str, gate_id: str
+    ) -> tuple[Optional[dict[str, Any]], Optional[str]]:
+        """同 thread+gate 最新一份合法未终态清单;返回 ``(manifest, error)``。
+
+        修订设计 §6.2(计划 D2/D3/D4/D7)约束:
+          - phase 必须属于 ``GATE_PHASE_ADOPTABLE`` 白名单;未知 phase 记为数据异常,
+            存在即 fail-closed(返回 ``GATE_MANIFEST_STATE_INVALID``),不得静默采纳或新建。
+          - ``workflow_attempt_id`` / ``gate_nonce`` / ``created_at`` / ``updated_at``
+            必须非空,缺失视为数据异常,同样 fail-closed。
+          - ``updated_at`` / ``created_at`` 均为 ``_utc_now()`` 同格式 ISO 串,按字典序
+            取最大即时间最新;排序以 workflow_attempt_id 作确定性 tie-break,不依赖
+            dict 迭代顺序。
+          - 终态清单(passed/cancelled/configuration_error)直接跳过,不参与采纳。
+        """
+        pending: list[dict[str, Any]] = []
+        invalid_pending_found = False
+        for rec in self._manifests.values():
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("thread_id") != thread_id:
+                continue
+            if rec.get("gate_id") != gate_id:
+                continue
+            phase = str(rec.get("phase") or "")
+            if phase in GATE_PHASE_TERMINAL:
+                continue
+            if phase not in GATE_PHASE_ADOPTABLE:
+                invalid_pending_found = True
+                continue
+            if not str(rec.get("workflow_attempt_id") or "").strip():
+                invalid_pending_found = True
+                continue
+            if not str(rec.get("gate_nonce") or "").strip():
+                invalid_pending_found = True
+                continue
+            if not str(rec.get("updated_at") or "") or not str(rec.get("created_at") or ""):
+                invalid_pending_found = True
+                continue
+            pending.append(rec)
+        # 同一 gate 下存在无法识别的非终态记录时不得静默新建清单;返回结构化错误,
+        # 避免异常向上冒泡终止 Supervisor 常驻进程。
+        if invalid_pending_found:
+            return None, ERR_GATE_MANIFEST_STATE_INVALID
+        if not pending:
+            return None, None
+        return (
+            max(
+                pending,
+                key=lambda rec: (
+                    str(rec.get("updated_at") or ""),
+                    str(rec.get("created_at") or ""),
+                    str(rec.get("workflow_attempt_id") or ""),
+                ),
+            ),
+            None,
+        )
+
     def get_or_create_gate_manifest(
         self, *, thread_id: str, gate_id: str, workflow_attempt_id: str,
         platform_chain: list[str], mode: str, max_attempts: int, reentry_max: int,
@@ -324,11 +449,24 @@ class SessionSupervisor:
 
         首次执行由调用方传入 preflight 通过 ``update_gate_manifest`` 落盘;
         重放时直接复用同一份 nonce/preflight/session_ref,禁止重跑预检。
+
+        事故 console-8da7d33a505e(2026-12-13):Web 层每次人工恢复都会生成新的
+        ``attempt_id``(``AUTO_VIDEO_RESUME_ATTEMPT_ID``)。同一挂起关卡若据此新建清单,
+        nonce 就与用户确认时看到的不一致,confirm / retry_* 一律 ``BAD_NONCE``。清单身份
+        以挂起的 thread+gate 为准:该键无清单、但同 thread+gate 已有未终态清单时,采纳
+        最新一份(``adopted=True``),不新建。
         """
         key = self._manifest_key(thread_id, gate_id, workflow_attempt_id)
         rec = self._manifests.get(key)
         if isinstance(rec, dict):
             return {"ok": True, "created": False, "manifest": dict(rec)}
+        adopted, adoption_error = self._latest_pending_manifest(thread_id, gate_id)
+        if adoption_error:
+            return {"ok": False, "error": adoption_error}
+        if adopted is not None:
+            # 修订设计 §6.2 约束 5/6:采纳不轮换 nonce、不改写原清单;节点侧会把后续
+            # 写入归一到 manifest 自己的 workflow_attempt_id(见 node_login_gate.py)。
+            return {"ok": True, "created": False, "manifest": dict(adopted), "adopted": True}
         now = _utc_now()
         rec = {
             "schema_version": GATE_MANIFEST_SCHEMA_VERSION,
@@ -957,6 +1095,30 @@ def serve_forever(*, mailbox_dir: Path, state_dir: Path, backend: SessionBackend
         _release_instance_lock(instance_lock)
 
 
+def _supervisor_log_markers(log_path: Path, offset: int = 0,
+                            tail_lines: int = 40) -> str:
+    """管家启动失败时,从其日志(本次拉起后新增的部分)尾部提取可读标记。
+
+    只取方括号标记(如 ``SAFE_DELETE_BULK_CONFIRM_REQUIRED``)拼进异常消息,不透传
+    日志原文:管家日志可能含本机绝对路径,不得进入 state / 前端载荷。
+    """
+    try:
+        with open(log_path, "rb") as fh:
+            fh.seek(max(0, int(offset)))
+            lines = [
+                line for line in fh.read().decode("utf-8", errors="replace").splitlines()
+                if line.strip()
+            ]
+    except OSError:
+        return ""
+    tags: list[str] = []
+    for line in lines[-tail_lines:]:
+        for tag in re.findall(r"\[([A-Za-z0-9_.:+-]+)\]", line):
+            if tag not in tags and tag != "supervisor":
+                tags.append(tag)
+    return f" | 管家日志标记: {','.join(tags)}" if tags else ""
+
+
 def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
                       timeout_s: float = 15.0) -> SupervisorClient:
     """按需启动 supervisor 独立进程并返回 client（幂等：已存活则直接复用）。
@@ -980,30 +1142,29 @@ def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
     mailbox_dir.mkdir(parents=True, exist_ok=True)
     state_dir.mkdir(parents=True, exist_ok=True)
 
+    # 探测用短超时 client:单次 ping 最多等 1 秒,调用方才能及时察觉锁已释放 /
+    # 管家进程已退出,而不是每次都干等 5 秒。
+    probe = SupervisorClient(
+        mailbox_dir, timeout_s=1.0, command_timeouts=PRODUCTION_COMMAND_TIMEOUTS
+    )
+
     # F4:ping 5 秒无应答 ≠ 管家已死。管家可能正卡在最长 420 秒的会话启动里,
-    # 单线程无暇回 ping。此时若实例锁的持有者仍存活,绝不 Popen 第二个管家,
+    # 单线程无暇回 ping。此时若实例锁仍被持有,绝不 Popen 第二个管家,
     # 而是继续等待;否则第二个管家会重放请求并覆盖状态(F3/F4 事故链)。
-    lock_path = _instance_lock_path(state_dir)
-    if lock_path.exists():
-        import re as _re
-        from runtime.process_identity import pid_alive
-        try:
-            raw = lock_path.read_text(encoding="utf-8")
-        except OSError:
-            raw = ""
-        match = _re.search(r"\bpid=(\d+)", raw)
-        holder = int(match.group(1)) if match else None
-        if holder is not None and holder != os.getpid():
-            alive = pid_alive(holder)
-            if alive is not False:  # 存活或无法判断:保守认定管家仍在,不重复启动
-                busy_deadline = time.monotonic() + max(timeout_s, 30.0)
-                while time.monotonic() < busy_deadline:
-                    pong = client.call("ping", {})
-                    if pong.get("ok") and pong.get("pong"):
-                        return client
-                    time.sleep(0.2)
+    # 2026-12-13 起实例锁由内核持有(见 _acquire_instance_lock):持有进程终止即
+    # 自动释放,"锁文件在、持有者已死"的孤儿态不再出现,这里不再解析 PID、不删文件。
+    if _instance_lock_held(state_dir) is not False:  # 已被持有 / 无法判断:保守认定管家仍在
+        busy_deadline = time.monotonic() + max(timeout_s, 30.0)
+        while True:
+            pong = probe.call("ping", {})
+            if pong.get("ok") and pong.get("pong"):
+                return client
+            if _instance_lock_held(state_dir) is False:
+                break  # 持有者刚退出(内核锁已释放):可以拉起新管家
+            if time.monotonic() >= busy_deadline:
                 # 管家仍忙:返回 client,让上层请求按 IPC 超时归一化,由关卡挂起等人
                 return client
+            time.sleep(0.2)
 
     cmd = [
         sys.executable, "-m", "login_gate.session_supervisor", "serve",
@@ -1013,9 +1174,12 @@ def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
     # 管家输出落盘:此前 stdout/stderr 直接丢弃,两起事故里管家的死因都无从查证。
     # 打不开日志时退回丢弃,不因日志问题影响启动。
     log_fh = None
+    log_path = state_dir.parent / "logs" / "supervisor.log"
+    log_offset = 0  # 只读"本次拉起之后"新写入的日志,不把旧失败误算到本次头上
     with contextlib.suppress(OSError):
-        log_path = state_dir.parent / "logs" / "supervisor.log"
         log_path.parent.mkdir(parents=True, exist_ok=True)
+        if log_path.exists():
+            log_offset = log_path.stat().st_size
         log_fh = log_path.open("ab")
     kwargs: dict[str, Any] = {
         "cwd": str(Path(__file__).resolve().parents[1]),
@@ -1031,18 +1195,29 @@ def ensure_supervisor(*, mailbox_dir: Path, state_dir: Path,
     else:  # pragma: no cover - POSIX 分支
         kwargs["start_new_session"] = True
     try:
-        subprocess.Popen(cmd, **kwargs)
+        proc = subprocess.Popen(cmd, **kwargs)
     finally:
         if log_fh is not None:
             log_fh.close()
 
+    # 启动等待:短超时探测,间隙里检查管家进程是否已退出 —— 启动即死(如被外部
+    # 删除守卫 SystemExit(1))时立刻带原因失败,不白等满 timeout_s。
     deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        pong = client.call("ping", {})
+    while True:
+        pong = probe.call("ping", {})
         if pong.get("ok") and pong.get("pong"):
             return client
+        if proc.poll() is not None:
+            raise RuntimeError(
+                f"supervisor 启动后即退出(exit={proc.returncode})"
+                f"{_supervisor_log_markers(log_path, log_offset)}"
+            )
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.1)
-    raise RuntimeError("supervisor 启动后 ping 超时")
+    raise RuntimeError(
+        "supervisor 启动后 ping 超时" + _supervisor_log_markers(log_path, log_offset)
+    )
 
 
 def _main(argv: Optional[list[str]] = None) -> int:

@@ -249,26 +249,123 @@ def test_close_then_allow_rebuild_succeeds(tmp_path):
     assert rebuilt["session_id"] != first["session_id"]
 
 
-def test_instance_lock_single_and_reclaim_dead_holder(tmp_path, monkeypatch):
-    """单实例锁:已有存活管家拿不到;持有者确认死亡后可回收。"""
+def _read_via_lock_fd(fd: int) -> bytes:
+    """Windows 强制字节锁:持锁期间其他句柄读锁文件会 PermissionError,须经持锁 fd 读。"""
+    import os as _os
+
+    _os.lseek(fd, 0, _os.SEEK_SET)
+    return _os.read(fd, 200)
+
+
+def test_instance_lock_single_and_auto_release(tmp_path):
+    """单实例锁由内核持有:存活时拒绝第二个;释放后可重取;全程不删锁文件。"""
     import os as _os
     from login_gate.session_supervisor import (
-        _acquire_instance_lock, _release_instance_lock,
+        _acquire_instance_lock, _instance_lock_held, _release_instance_lock,
     )
 
-    # 模拟另一个存活管家持有的锁(不同 PID),pid_alive 一律报存活
     lock_path = tmp_path / "supervisor.instance.lock"
-    lock_path.write_text(f"pid={_os.getpid() + 1} token=alive\n", encoding="utf-8")
-    monkeypatch.setattr("runtime.process_identity.pid_alive", lambda pid: True)
-    assert _acquire_instance_lock(tmp_path) is None  # 已有存活管家,拒绝启动第二个
-    assert lock_path.read_text(encoding="utf-8").endswith("alive\n")  # 未被篡改
+    assert _instance_lock_held(tmp_path) is False  # 没有锁文件 → 无人持锁
+    assert not lock_path.exists()  # 探测不创建文件
 
-    # 持有者已死:伪造孤儿锁后应可回收
-    lock_path.write_text("pid=4294967294 token=dead\n", encoding="utf-8")
-    monkeypatch.setattr("runtime.process_identity.pid_alive", lambda pid: False)
+    first = _acquire_instance_lock(tmp_path)
+    assert first is not None
+    assert _acquire_instance_lock(tmp_path) is None  # 已有存活管家,拒绝启动第二个
+    assert _instance_lock_held(tmp_path) is True
+    assert f"pid={_os.getpid()}".encode("utf-8") in _read_via_lock_fd(first[2])
+
+    _release_instance_lock(first)
+    assert _instance_lock_held(tmp_path) is False  # 释放后立即可重取
     second = _acquire_instance_lock(tmp_path)
     assert second is not None
     _release_instance_lock(second)
+    assert lock_path.exists()  # 锁文件常驻:"存在"≠"有人持有"
+    assert f"pid={_os.getpid()}" in lock_path.read_text(encoding="utf-8")
+
+
+def test_instance_lock_adopt_stale_pid_file_without_unlink(tmp_path, monkeypatch):
+    """事故 console-40050ecef844 回归:旧版 PID 文件锁留下的孤儿锁文件,
+    新实现直接接管(不 unlink),即便 unlink 会被外部守卫以 SystemExit 拒绝。"""
+    import os as _os
+    import pathlib
+    from login_gate.session_supervisor import _acquire_instance_lock, _release_instance_lock
+
+    lock_path = tmp_path / "supervisor.instance.lock"
+    lock_path.write_text("pid=4294967294 token=dead\n", encoding="utf-8")  # 持有者早已死亡
+
+    def _forbidden_unlink(self, *args, **kwargs):
+        raise SystemExit(1)  # 与 WorkBuddy safe-delete 守卫同形:BaseException,非 OSError
+
+    monkeypatch.setattr(pathlib.Path, "unlink", _forbidden_unlink)
+    lock = _acquire_instance_lock(tmp_path)
+    assert lock is not None
+    assert f"pid={_os.getpid()}".encode("utf-8") in _read_via_lock_fd(lock[2])  # 内容已被接管
+    _release_instance_lock(lock)
+
+
+def test_instance_lock_released_when_holder_is_killed(tmp_path):
+    """持有者被硬杀(不执行 finally)后内核锁自动释放,不留孤儿锁。"""
+    import subprocess
+    import sys
+    import textwrap
+    import time
+    from pathlib import Path
+
+    from login_gate.session_supervisor import (
+        _acquire_instance_lock, _instance_lock_held, _release_instance_lock,
+    )
+
+    holder = subprocess.Popen(
+        [sys.executable, "-c", textwrap.dedent("""
+            import sys, time
+            from pathlib import Path
+            from login_gate.session_supervisor import _acquire_instance_lock
+            lock = _acquire_instance_lock(Path(sys.argv[1]))
+            assert lock is not None
+            print("locked", flush=True)
+            time.sleep(60)
+        """), str(tmp_path)],
+        cwd=str(Path(__file__).resolve().parents[2]),
+        stdout=subprocess.PIPE, text=True,
+    )
+    try:
+        assert holder.stdout.readline().strip() == "locked"
+        assert _instance_lock_held(tmp_path) is True
+        holder.kill()
+        holder.wait(timeout=10)
+        # 内核回收是异步的(实测约 50ms):轮询等待,超过 5 秒仍被持有才算失败
+        deadline = time.monotonic() + 5.0
+        while _instance_lock_held(tmp_path) is not False and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert _instance_lock_held(tmp_path) is False
+        tail = _acquire_instance_lock(tmp_path)
+        assert tail is not None
+        _release_instance_lock(tail)
+    finally:
+        if holder.poll() is None:
+            holder.kill()
+        holder.stdout.close()
+
+
+def test_supervisor_log_markers_only_from_new_lines(tmp_path):
+    """启动失败诊断只取"本次拉起之后"的日志标记,且不透传路径。"""
+    from login_gate.session_supervisor import _supervisor_log_markers
+
+    old_line = ('[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED] '
+                '{"targets":["C:/old/supervisor.instance.lock"]}')
+    new_line = ('[safe-delete][SAFE_DELETE_BULK_CONFIRM_REQUIRED] '
+                '{"count":50,"threshold":50,"targets":["C:/Users/x/supervisor.instance.lock"]}')
+    log = tmp_path / "supervisor.log"
+    log.write_text("[supervisor] serve starting pid=1\n" + old_line + "\n", encoding="utf-8")
+    offset = log.stat().st_size  # 上一次失败留下的旧标记,不应计入本次
+    with log.open("ab") as fh:
+        fh.write((new_line + "\n").encode("utf-8"))
+
+    text = _supervisor_log_markers(log, offset)
+    assert text.count("SAFE_DELETE_BULK_CONFIRM_REQUIRED") == 1
+    assert "C:" not in text and "Users" not in text
+    assert "supervisor.instance.lock" not in text  # 不透传本机路径
+    assert _supervisor_log_markers(tmp_path / "missing.log") == ""
 
 
 def test_serve_does_not_replay_processed_requests(tmp_path):

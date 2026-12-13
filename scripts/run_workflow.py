@@ -61,6 +61,12 @@ from runtime.preflight import (  # noqa: E402  — sys.path 调整后才能 impo
 )
 from scripts._entry_a_llm import llm_backend_notice  # noqa: E402  — sys.path 调整后才能 import
 
+#: production 模式下显式放行 stub 的真值集合(第15期 F-07)。
+#: 只有 smoke/test 在受控子进程里显式设置 CONSOLE_ALLOW_STUB 才允许;
+#: 生产公共环境绝不默认设置。大小写/首尾空白不敏感。
+_TRUE_VALUES = {"1", "true", "yes", "on"}
+CONSOLE_ALLOW_STUB_ENV = "CONSOLE_ALLOW_STUB"
+
 
 def _parse_args() -> argparse.Namespace:
     """解析命令行参数。"""
@@ -337,6 +343,21 @@ async def _main_async(args: argparse.Namespace) -> int:
             file=sys.stderr,
         )
         return 2
+
+    # 第15期 F-07 / §7:production + stub 必须显式授权。
+    # 历史代码只在 llm_backend_notice() 里对"未传 backend"提示,显式传
+    # --llm-backend stub 时会绕过 CONSOLE_ALLOW_STUB 直接进入 install_llm_backend('stub')。
+    # 这里补上明确门禁:只有 smoke/test 受控子进程显式设 CONSOLE_ALLOW_STUB=1 才放行,
+    # 且必须在任何环境准备(注入/preflight/建 state/写事件)之前拒绝。
+    if getattr(args, "production", False) and getattr(args, "llm_backend", None) == "stub":
+        allow_stub = os.environ.get(CONSOLE_ALLOW_STUB_ENV, "").strip().lower()
+        if allow_stub not in _TRUE_VALUES:
+            print(
+                "[llm] production 模式禁止 Stub;仅显式设置 "
+                "CONSOLE_ALLOW_STUB=1 的受控 smoke/test 才允许。",
+                file=sys.stderr,
+            )
+            return 2
 
     rc = _maybe_preflight(args)
     if rc != 0:

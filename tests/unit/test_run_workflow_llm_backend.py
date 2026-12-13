@@ -186,8 +186,30 @@ class TestProductionBackendGate:
         assert asyncio.run(rw._main_async(args)) == 2
         assert calls == []  # 预检/注入/执行均不发生
 
-    def test_production_with_explicit_stub_allowed(self, monkeypatch):
-        """显式 --llm-backend stub 在生产下仍允许(开发/冒烟,创建台层 CONSOLE_ALLOW_STUB 门控)。"""
+    def test_production_with_explicit_stub_denied_without_authorization(self, monkeypatch):
+        """第15期 F-07:production + stub 未设 CONSOLE_ALLOW_STUB → 退出码 2,不注入/不跑图。"""
+        monkeypatch.delenv(rw.CONSOLE_ALLOW_STUB_ENV, raising=False)
+        calls: list = []
+        monkeypatch.setattr(
+            rw, "_maybe_preflight", lambda args: calls.append("preflight") or 0
+        )
+        monkeypatch.setattr(
+            rw, "_apply_llm_backend", lambda b: calls.append(("llm", b))
+        )
+
+        async def fake_invoke(args):
+            calls.append("invoke")
+            return 0
+
+        monkeypatch.setattr(rw, "_invoke_async", fake_invoke)
+        args = argparse.Namespace(production=True, llm_backend="stub")
+        assert asyncio.run(rw._main_async(args)) == 2
+        assert calls == []  # 门禁在 preflight/注入/执行之前
+
+    @pytest.mark.parametrize("truthy", ["1", "true", "TRUE", "yes", "On", " 1 "])
+    def test_production_with_explicit_stub_allowed_when_authorized(self, monkeypatch, truthy):
+        """CONSOLE_ALLOW_STUB 为真值(大小写/空白不敏感)时,full 图路径不被门禁拦。"""
+        monkeypatch.setenv(rw.CONSOLE_ALLOW_STUB_ENV, truthy)
         calls: list = []
         monkeypatch.setattr(rw, "_maybe_preflight", lambda args: 0)
         monkeypatch.setattr(
@@ -202,3 +224,49 @@ class TestProductionBackendGate:
         args = argparse.Namespace(production=True, llm_backend="stub")
         assert asyncio.run(rw._main_async(args)) == 0
         assert calls == [("llm", "stub"), "invoke"]
+
+    @pytest.mark.parametrize("falsey", ["0", "false", "no", "off", ""])
+    def test_production_stub_falsey_values_denied(self, monkeypatch, falsey):
+        """假值/空串一律拒绝。"""
+        monkeypatch.setenv(rw.CONSOLE_ALLOW_STUB_ENV, falsey)
+        monkeypatch.setattr(rw, "_maybe_preflight", lambda args: 0)
+        monkeypatch.setattr(rw, "_apply_llm_backend", lambda b: None)
+
+        async def fake_invoke(args):
+            return 0
+
+        monkeypatch.setattr(rw, "_invoke_async", fake_invoke)
+        args = argparse.Namespace(production=True, llm_backend="stub")
+        assert asyncio.run(rw._main_async(args)) == 2
+
+    def test_non_production_stub_not_gated(self, monkeypatch):
+        """非 production 的 stub 行为按原有兼容要求,不受 CONSOLE_ALLOW_STUB 影响。"""
+        monkeypatch.delenv(rw.CONSOLE_ALLOW_STUB_ENV, raising=False)
+        calls: list = []
+        monkeypatch.setattr(rw, "_maybe_preflight", lambda args: 0)
+        monkeypatch.setattr(rw, "_apply_llm_backend", lambda b: calls.append(("llm", b)))
+
+        async def fake_invoke(args):
+            calls.append("invoke")
+            return 0
+
+        monkeypatch.setattr(rw, "_invoke_async", fake_invoke)
+        args = argparse.Namespace(production=False, llm_backend="stub")
+        assert asyncio.run(rw._main_async(args)) == 0
+        assert calls == [("llm", "stub"), "invoke"]
+
+    def test_production_real_backend_not_gated(self, monkeypatch):
+        """production + 真实后端不受 stub 门禁影响。"""
+        monkeypatch.delenv(rw.CONSOLE_ALLOW_STUB_ENV, raising=False)
+        calls: list = []
+        monkeypatch.setattr(rw, "_maybe_preflight", lambda args: 0)
+        monkeypatch.setattr(rw, "_apply_llm_backend", lambda b: calls.append(("llm", b)))
+
+        async def fake_invoke(args):
+            calls.append("invoke")
+            return 0
+
+        monkeypatch.setattr(rw, "_invoke_async", fake_invoke)
+        args = argparse.Namespace(production=True, llm_backend="mcode-cli")
+        assert asyncio.run(rw._main_async(args)) == 0
+        assert calls == [("llm", "mcode-cli"), "invoke"]
