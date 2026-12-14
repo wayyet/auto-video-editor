@@ -575,50 +575,195 @@ if (-not (Test-Path -LiteralPath $VenvPy -PathType Leaf)) {
     exit 18
 }
 
+# 预检输出协议(第15期第二轮修复,2026-12-14):
+#   旧实现有两个缺陷(2026-12-14 00:27 批次 exit 31 但无异常原文的直接原因):
+#     F-01 Python stderr/traceback 被 $ErrorActionPreference='Stop' +
+#          $PSNativeCommandUseErrorActionPreference=$true 转成
+#          NativeCommandExitException,catch 里只剩 "程序 python.exe 以非零退出代码结束";
+#     F-03 用「以 { 开头的最后一行」宽松匹配 JSON,stdout 出现其他 JSON 时会解析错对象。
+#   现在:① 预检调用局部关闭两个偏好,完整保留 stdout/stderr 后再恢复;
+#         ② Python 只输出唯一 marker 行 CONFIG_PRECHECK_RESULT:<json>;
+#         ③ 失败时 JSON 给 category/exception_type/message,stderr 给脱敏 traceback;
+#         ④ PowerShell 按 marker 前缀严格解析,并分成四类错误(P0 F-07)。
+#   退出码仍保持 31,不改变既有外部调用契约。
+$configCheckMarker = 'CONFIG_PRECHECK_RESULT:'
 $configCheckPy = @'
 import json
-import config
-print(json.dumps({"web_topic_engine": config.STORYLINE_WEB_TOPIC_ENGINE}))
+import os
+import sys
+import traceback
+
+_MARKER = "CONFIG_PRECHECK_RESULT:"
+_SECRET_TOKENS = (
+    "PASSWORD", "SECRET", "TOKEN", "API_KEY", "APIKEY",
+    "POSTGRES_URI", "DATABASE_URL", "DSN", "AUTH",
+)
+
+
+def _redact(text):
+    out = str(text)
+    for name, value in os.environ.items():
+        if not value or len(value) < 6:
+            continue
+        if any(token in name.upper() for token in _SECRET_TOKENS):
+            out = out.replace(value, "<REDACTED>")
+    return out
+
+
+def _emit(payload):
+    print(_MARKER + json.dumps(payload, ensure_ascii=False, separators=(",", ":")), flush=True)
+
+
+try:
+    import config
+except BaseException as exc:
+    formatted = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    # 先写 stderr 再写 marker:2>&1 按到达顺序合并,traceback 才能连续成块。
+    print(_redact(formatted), file=sys.stderr, end="", flush=True)
+    _emit({
+        "schema": 1,
+        "ok": False,
+        "category": "config_import_failed",
+        "exception_type": type(exc).__name__,
+        "message": _redact(str(exc)),
+    })
+    raise SystemExit(31)
+
+_emit({
+    "schema": 1,
+    "ok": True,
+    "category": "ok",
+    "python": sys.executable,
+    "cwd": os.getcwd(),
+    "config_file": str(getattr(config, "__file__", "")),
+    "web_topic_engine": getattr(config, "STORYLINE_WEB_TOPIC_ENGINE", ""),
+})
 '@
-$configCheckOutput = @()
-$configCheckExit = 1
-$configCheckResult = $null
+
+$previousErrorActionPreference = $ErrorActionPreference
+$previousNativeCommandPreference = $PSNativeCommandUseErrorActionPreference
+$configCheckOutput      = @()
+$configCheckExit        = -1
+$configCheckLaunchError = $null
+$configCheckResult      = $null
+$configCheckCategory    = $null
+
+Write-Phase ("[PRECHECK] python_path={0}" -f $VenvPy)
+Write-Phase ("[PRECHECK] cwd={0}" -f $RepoRoot)
+Write-Phase ("[PRECHECK] expected_engine={0} (source={1})" -f $ResolvedStorylineWebTopicEngine, $StorylineWebTopicEngineSource)
 
 Push-Location $RepoRoot
 try {
+    # 预检是**有意**检查子进程退出码:必须临时把两个偏好调成不提前终止,
+    # 否则 native 非零退出会让 Python 的 stderr / traceback 只留一句退出码。
+    $ErrorActionPreference = 'Continue'
+    $PSNativeCommandUseErrorActionPreference = $false
     try {
-        $configCheckOutput = @(& $VenvPy -c $configCheckPy 2>&1)
+        # 2>&1 合并 stdout/stderr;调用后**立即**读取 $LASTEXITCODE(中间不得插入其他原生命令)。
+        $configCheckOutput = @(& $VenvPy -X utf8 -c $configCheckPy 2>&1)
         $configCheckExit = $LASTEXITCODE
     } catch {
-        $configCheckOutput += $_.Exception.Message
-        $configCheckExit = 1
+        $configCheckLaunchError = $_.Exception.Message
+        $configCheckOutput += $configCheckLaunchError
+        $configCheckExit = -1
     }
 } finally {
+    # 先还原原生命令偏好,再还原错误偏好,最后还原工作目录(失败路径同样必须执行)。
+    $PSNativeCommandUseErrorActionPreference = $previousNativeCommandPreference
+    $ErrorActionPreference = $previousErrorActionPreference
     Pop-Location
 }
 
-if ($configCheckExit -eq 0) {
-    $jsonLine = $configCheckOutput |
-        Where-Object { "$($_)".Trim().StartsWith('{') } |
-        Select-Object -Last 1
-    if ($null -ne $jsonLine) {
-        try {
-            $configCheckResult = "$jsonLine" | ConvertFrom-Json -ErrorAction Stop
-        } catch {
-            $configCheckResult = $null
-        }
+$markerLine = $configCheckOutput |
+    ForEach-Object { [string]$_ } |
+    Where-Object { $_.StartsWith($configCheckMarker, [StringComparison]::Ordinal) } |
+    Select-Object -Last 1
+
+$markerParseError = $null
+if ($null -ne $markerLine) {
+    try {
+        $configCheckResult = $markerLine.Substring($configCheckMarker.Length) |
+            ConvertFrom-Json -ErrorAction Stop
+    } catch {
+        $markerParseError = $_.Exception.Message
+        $configCheckResult = $null
     }
 }
 
-if ($configCheckExit -ne 0 -or
-    $null -eq $configCheckResult -or
-    $configCheckResult.web_topic_engine -cne $ResolvedStorylineWebTopicEngine) {
-    Write-PhaseErr "Python config 导入预检失败或解析值不一致;停止启动,尚未创建 monitor 子进程。"
-    Write-Phase ("PowerShell resolved engine: {0}" -f $ResolvedStorylineWebTopicEngine) 'Yellow'
+# 四类错误分类(P0 F-07):config_import_failed / process_launch_failed /
+# protocol_invalid / engine_mismatch。只有全绿才算 ok。
+if ($configCheckExit -lt 0) {
+    $configCheckCategory = 'process_launch_failed'
+} elseif ($null -eq $configCheckResult) {
+    $configCheckCategory = 'protocol_invalid'
+} elseif (-not ($configCheckResult.PSObject.Properties.Name -contains 'schema') -or
+    $configCheckResult.schema -ne 1) {
+    $configCheckCategory = 'protocol_invalid'
+} elseif (-not $configCheckResult.ok) {
+    $configCheckCategory = 'config_import_failed'
+} elseif ($configCheckExit -ne 0) {
+    # ok=true 却非零退出:结果自相矛盾,按协议错误处理,不放行。
+    $configCheckCategory = 'protocol_invalid'
+} elseif ($configCheckResult.web_topic_engine -cne $ResolvedStorylineWebTopicEngine) {
+    $configCheckCategory = 'engine_mismatch'
+} else {
+    $configCheckCategory = 'ok'
+}
+
+if ($configCheckCategory -ne 'ok') {
+    $categoryHint = switch ($configCheckCategory) {
+        'config_import_failed' {
+            'Python import config 抛异常:按上方 exception_type / message / traceback 定位具体环境变量。'
+        }
+        'process_launch_failed' {
+            'Python 解释器未能启动:检查上方 python_path 是否存在、位数与权限是否正确。'
+        }
+        'protocol_invalid' {
+            '预检输出协议异常(缺少/损坏 CONFIG_PRECHECK_RESULT: marker 或 schema 不符):完整输出见下方。'
+        }
+        'engine_mismatch' { 'PowerShell 解析值与 Python 实际解析值不一致,阻断启动。' }
+        default { '' }
+    }
+
+    if ($configCheckCategory -eq 'engine_mismatch') {
+        Write-PhaseErr "Python config 导入预检失败或解析值不一致;停止启动,尚未创建 monitor 子进程。"
+    } else {
+        Write-PhaseErr "Python config 导入预检失败;停止启动,尚未创建 monitor 子进程。"
+    }
+    Write-Phase ("[PRECHECK] category={0}" -f $configCheckCategory) 'Red'
+    Write-Phase ("[PRECHECK] exit_code={0}" -f $configCheckExit) 'Red'
+    if ($null -ne $configCheckResult) {
+        if ($configCheckResult.PSObject.Properties.Name -contains 'exception_type' -and $configCheckResult.exception_type) {
+            Write-Phase ("[PRECHECK] exception_type={0}" -f $configCheckResult.exception_type) 'Red'
+        }
+        if ($configCheckResult.PSObject.Properties.Name -contains 'message' -and $configCheckResult.message) {
+            Write-Phase ("[PRECHECK] message={0}" -f $configCheckResult.message) 'Red'
+        }
+        if ($configCheckResult.PSObject.Properties.Name -contains 'web_topic_engine') {
+            Write-Phase ("[PRECHECK] engine_expected={0} engine_actual={1}" -f $ResolvedStorylineWebTopicEngine, $configCheckResult.web_topic_engine) 'Red'
+        }
+    }
+    if ($markerParseError) {
+        Write-Phase ("[PRECHECK] marker_parse_error={0}" -f $markerParseError) 'Red'
+    }
+    if ($null -eq $markerLine) {
+        Write-Phase '[PRECHECK] marker=missing' 'Red'
+    }
+    Write-Phase ("[PRECHECK] {0}" -f $categoryHint) 'Yellow'
+    Write-Phase '[PRECHECK] traceback_begin'
     Write-SubProcessOutput -Lines $configCheckOutput -Prefix '    '
+    Write-Phase '[PRECHECK] traceback_end'
+    Write-Phase ("[PRECHECK] PowerShell resolved engine: {0}" -f $ResolvedStorylineWebTopicEngine) 'Yellow'
+    Write-Phase '[PRECHECK] result=blocked'
+    Write-Phase '请根据上方 exception_type/message 定位环境变量;不要清空全部 STORYLINE_* 配置。' 'Yellow'
     exit 31
 }
 
+Write-Phase '[PRECHECK] category=ok'
+Write-Phase ("[PRECHECK] python={0}" -f $configCheckResult.python)
+Write-Phase ("[PRECHECK] config_file={0}" -f $configCheckResult.config_file)
+Write-Phase ("[PRECHECK] engine={0}" -f $configCheckResult.web_topic_engine)
+Write-Phase '[PRECHECK] result=passed'
 Write-PhaseOk (
     "Python config 导入预检通过: engine={0}" -f `
     $configCheckResult.web_topic_engine

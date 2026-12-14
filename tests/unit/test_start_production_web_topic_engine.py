@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import os
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -25,6 +26,61 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 PS1 = REPO / "start_production.ps1"
 VENV_PY = REPO / ".venv" / "Scripts" / "python.exe"
+
+# config.py 在 import 期读取的配置变量前缀 / 精确名(§7.6)。
+# 子进程测试必须清掉这些继承值,否则结果依赖开发机环境。
+CONFIG_ENV_PREFIXES = (
+    "STORYLINE_",
+    "NODE13_",
+    "ASSEMBLY_",
+    "CONSOLE_",
+    "AUTO_VIDEO_EDITOR_",
+    "AGENT_GATE_",
+    "TTS_",
+    "JY_",
+)
+
+CONFIG_ENV_EXACT_NAMES = {
+    "APP_ENV",
+    "HISTORY_CATALOG_ENABLED",
+    "FINAL_EXPORT_ENABLED",
+    "OPENING_HOOK_ENABLED",
+}
+
+# 系统必需变量:清洁化时一律保留(否则解释器/子进程无法启动)
+KEEP_ENV_NAMES = {
+    "PATH",
+    "SYSTEMROOT",
+    "SYSTEMDRIVE",
+    "WINDIR",
+    "TEMP",
+    "TMP",
+    "USERPROFILE",
+    "LOCALAPPDATA",
+    "APPDATA",
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "PATHEXT",
+    "COMSPEC",
+    "PROGRAMDATA",
+    "NUMBER_OF_PROCESSORS",
+    "PROCESSOR_ARCHITECTURE",
+}
+
+
+def _clean_config_env(overrides: dict[str, str] | None = None) -> dict[str, str]:
+    """构造清洁的 config 测试环境:去掉宿主继承的 config 变量,再注入场景值。"""
+    env = {
+        name: value
+        for name, value in os.environ.items()
+        if name in KEEP_ENV_NAMES
+        or (name not in CONFIG_ENV_EXACT_NAMES and not name.startswith(CONFIG_ENV_PREFIXES))
+    }
+    # 历史目录默认关闭,避免测试触碰生产库(与 tests/conftest.py 口径一致)
+    env.setdefault("HISTORY_CATALOG_ENABLED", "0")
+    if overrides:
+        env.update(overrides)
+    return env
 
 
 def _text() -> str:
@@ -123,7 +179,8 @@ class TestConfigImportPreflight:
     def test_preflight_uses_main_venv_and_repo_root(self):
         text = _text()
         assert "Push-Location $RepoRoot" in text
-        assert "& $VenvPy -c $configCheckPy 2>&1" in text
+        # -X utf8:预检输出编码固定,避免中文异常消息在管道里被 GBK 解码破坏
+        assert "& $VenvPy -X utf8 -c $configCheckPy 2>&1" in text
 
     def test_preflight_missing_venv_exit_18(self):
         text = _text()
@@ -235,49 +292,199 @@ class TestNoneBehavior:
         assert override_idx > phase2_idx
 
 
+class TestPreflightDiagnosticsContract:
+    """第15期第二轮:预检输出捕获 / marker 协议 / 错误分类静态合同(P0 F-01/F-03/F-07)。"""
+
+    def test_captures_and_restores_both_preferences(self):
+        # 必须在预检调用前保存两个偏好,期间关闭,finally 恢复
+        text = _text()
+        assert "$previousErrorActionPreference = $ErrorActionPreference" in text
+        assert "$previousNativeCommandPreference = $PSNativeCommandUseErrorActionPreference" in text
+        assert "$ErrorActionPreference = 'Continue'" in text
+        assert "$PSNativeCommandUseErrorActionPreference = $false" in text
+        assert "$PSNativeCommandUseErrorActionPreference = $previousNativeCommandPreference" in text
+        assert "$ErrorActionPreference = $previousErrorActionPreference" in text
+
+    def test_preferences_restored_before_pop_location(self):
+        # 恢复顺序:原生偏好 → 错误偏好 → 工作目录,失败路径也必须执行
+        text = _text()
+        start = text.index("$previousNativeCommandPreference = $PSNativeCommandUseErrorActionPreference")
+        end = text.index("# MediaCrawler 安装诊断", start)
+        block = text[start:end]
+        restore_native = block.index("$PSNativeCommandUseErrorActionPreference = $previousNativeCommandPreference")
+        restore_ea = block.index("$ErrorActionPreference = $previousErrorActionPreference")
+        pop_loc = block.index("Pop-Location", restore_native)
+        assert restore_native < restore_ea < pop_loc
+
+    def test_last_exitcode_captured_immediately(self):
+        # 原生命令调用后必须立刻保存 $LASTEXITCODE,中间不得插入其他原生命令
+        text = _text()
+        lines = text.splitlines()
+        call_idx = next(
+            i for i, l in enumerate(lines) if l.strip() == "$configCheckOutput = @(& $VenvPy -X utf8 -c $configCheckPy 2>&1)"
+        )
+        assert lines[call_idx + 1].strip() == "$configCheckExit = $LASTEXITCODE"
+
+    def test_marker_prefix_protocol(self):
+        # 固定 marker,禁止再用「以 { 开头」的宽松匹配(Bug F-03)
+        text = _text()
+        assert "$configCheckMarker = 'CONFIG_PRECHECK_RESULT:'" in text
+        assert "$_.StartsWith($configCheckMarker, [StringComparison]::Ordinal)" in text
+        assert "StartsWith('{')" not in text
+
+    def test_malformed_marker_is_protocol_invalid(self):
+        text = _text()
+        assert "$markerParseError = $_.Exception.Message" in text
+        assert "$configCheckCategory = 'protocol_invalid'" in text
+
+    def test_four_failure_categories_logged(self):
+        # 四类错误分类各有日志标签,不能只用一条总括提示
+        text = _text()
+        for category in (
+            "config_import_failed",
+            "process_launch_failed",
+            "protocol_invalid",
+            "engine_mismatch",
+        ):
+            assert category in text
+        assert '"[PRECHECK] category={0}"' in text
+
+    def test_traceback_dumped_and_guidance_printed(self):
+        text = _text()
+        assert "'[PRECHECK] traceback_begin'" in text
+        assert "'[PRECHECK] traceback_end'" in text
+        assert "Write-SubProcessOutput -Lines $configCheckOutput" in text
+        assert "请根据上方 exception_type/message 定位环境变量;不要清空全部 STORYLINE_* 配置。" in text
+
+    def test_exception_metadata_logged(self):
+        text = _text()
+        assert '"[PRECHECK] exception_type={0}"' in text
+        assert '"[PRECHECK] message={0}"' in text
+        assert '"[PRECHECK] engine_expected={0} engine_actual={1}"' in text
+
+    def test_python_precheck_emits_marker_and_redacts(self):
+        # Python 片段:marker 唯一、失败写脱敏 traceback 到 stderr、exit 31
+        text = _text()
+        start = text.index("$configCheckPy = @'")
+        end = text.index("'@", start)
+        snippet = text[start:end]
+        assert "_MARKER = \"CONFIG_PRECHECK_RESULT:\"" in snippet
+        assert "traceback.format_exception" in snippet
+        assert "file=sys.stderr" in snippet
+        assert "raise SystemExit(31)" in snippet
+        assert "_redact" in snippet
+        assert "<REDACTED>" in snippet
+        # 不得输出环境全量:只按敏感变量名替换值
+        assert "os.environ.items()" in snippet
+        assert "json.dumps(os.environ" not in snippet
+        assert "print(os.environ" not in snippet
+
+    def test_precheck_never_rewrites_config_env_before_monitor(self):
+        # 预检环境 == monitor 环境:预检结束到 monitor Start-Process 之前,
+        # 不得再改写任何影响 config.py 的配置变量(只允许 PYTHONUNBUFFERED 等无关项)。
+        text = _text()
+        start = text.index("# MediaCrawler 安装诊断")
+        end = text.index("$webProc = Start-Process `", start)
+        segment = text[start:end]
+        forbidden = re.compile(
+            r"\$env:(?:STORYLINE|NODE13|ASSEMBLY|CONSOLE|AUTO_VIDEO_EDITOR|AGENT_GATE|TTS|JY)_[A-Z0-9_]*\s*="
+        )
+        offenders = [m.group(0) for m in forbidden.finditer(segment)]
+        assert offenders == [], f"预检后仍改写 config 变量: {offenders}"
+
+
 class TestConfigPyFailClosed:
-    """§7.3:config.py 白名单 fail-closed 未被削弱(子进程验证)。"""
+    """§7.7:config.py fail-closed 未被削弱(清洁环境下子进程验证)。"""
 
     @staticmethod
-    def _run_import(env_value: str | None) -> tuple[int, str]:
+    def _run_import(env_value: str | None = None, extra: dict | None = None) -> tuple[int, str]:
         python_exe = str(VENV_PY) if VENV_PY.exists() else sys.executable
         py = "import config; print(config.STORYLINE_WEB_TOPIC_ENGINE)"
-        env = {k: v for k, v in os.environ.items() if k != "STORYLINE_WEB_TOPIC_ENGINE"}
-        env.setdefault("HISTORY_CATALOG_ENABLED", "0")
+        overrides: dict[str, str] = {}
         if env_value == "__empty__":
-            env["STORYLINE_WEB_TOPIC_ENGINE"] = ""
+            overrides["STORYLINE_WEB_TOPIC_ENGINE"] = ""
         elif env_value == "__invalid__":
-            env["STORYLINE_WEB_TOPIC_ENGINE"] = "invalid_engine"
+            overrides["STORYLINE_WEB_TOPIC_ENGINE"] = "invalid_engine"
         elif env_value is not None:
-            env["STORYLINE_WEB_TOPIC_ENGINE"] = env_value
+            overrides["STORYLINE_WEB_TOPIC_ENGINE"] = env_value
+        if extra:
+            overrides.update(extra)
+        env = _clean_config_env(overrides)
         proc = subprocess.run(
-            [python_exe, "-c", py],
+            [python_exe, "-X", "utf8", "-c", py],
             cwd=REPO,
             env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=120,
+            timeout=180,
         )
         return proc.returncode, (proc.stdout or "") + (proc.stderr or "")
 
-    def test_unset_uses_default_mediacrawler(self):
+    # --- 基础矩阵 PY-01~PY-05 ---
+    def test_py01_unset_uses_default_mediacrawler(self):
         rc, out = self._run_import(None)
         assert rc == 0
         assert "mediacrawler" in out
 
-    def test_empty_string_import_fails_closed(self):
+    def test_py02_empty_string_import_fails_closed(self):
         rc, out = self._run_import("__empty__")
         assert rc != 0
         assert "ValueError" in out
 
-    def test_invalid_value_import_fails_closed(self):
+    def test_py03_whitespace_import_fails_closed(self):
+        rc, out = self._run_import("   ")
+        assert rc != 0
+        assert "ValueError" in out
+
+    def test_py04_valid_bing_html_kept(self):
+        rc, out = self._run_import("bing_html")
+        assert rc == 0
+        assert "bing_html" in out
+
+    def test_py05_invalid_value_import_fails_closed(self):
         rc, out = self._run_import("__invalid__")
         assert rc != 0
         assert "ValueError" in out
 
-    def test_valid_bing_html_kept(self):
-        rc, out = self._run_import("bing_html")
+    # --- engine 合法、其他配置非法的回归矩阵 CFG-03~CFG-06(00:27 故障形态)---
+    def test_cfg03_login_gate_disabled_in_mediacrawler_fails(self):
+        rc, out = self._run_import(
+            "mediacrawler", {"STORYLINE_WEB_TOPIC_MC_LOGIN_GATE": "0"}
+        )
+        assert rc != 0
+        assert "ValueError" in out
+        assert "STORYLINE_WEB_TOPIC_MC_LOGIN_GATE" in out
+
+    def test_cfg04_mc_timeout_not_a_number_fails_with_variable_name(self):
+        rc, out = self._run_import(
+            "mediacrawler", {"STORYLINE_WEB_TOPIC_MC_TIMEOUT": "not-a-number"}
+        )
+        assert rc != 0
+        assert "ValueError" in out
+        assert "invalid literal for int()" in out
+        # 变量名必须可从 traceback 源码行定位
+        assert "STORYLINE_WEB_TOPIC_MC_TIMEOUT" in out
+
+    def test_cfg05_login_human_gate_invalid_fails(self):
+        rc, out = self._run_import(
+            "mediacrawler", {"STORYLINE_LOGIN_HUMAN_GATE": "invalid"}
+        )
+        assert rc != 0
+        assert "STORYLINE_LOGIN_HUMAN_GATE" in out
+
+    def test_cfg06_reach_endpoint_invalid_fails(self):
+        rc, out = self._run_import(
+            "mediacrawler", {"STORYLINE_WEB_TOPIC_REACH_ENDPOINT": "invalid-url"}
+        )
+        assert rc != 0
+        assert "STORYLINE_WEB_TOPIC_REACH_ENDPOINT" in out
+
+    # --- 显式空字符串的业务语义不得被测试清洁化破坏(PY-09 / CFG-07)---
+    def test_py09_explicit_empty_fallback_chain_still_valid(self):
+        rc, out = self._run_import(
+            "mediacrawler", {"STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS": ""}
+        )
         assert rc == 0
-        assert "bing_html" in out
+        assert "mediacrawler" in out
