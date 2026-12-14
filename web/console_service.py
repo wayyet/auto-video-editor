@@ -1382,8 +1382,10 @@ _AI_CONTENT_MAX_TEXT = 2000
 
 #: web_topic 产物状态取值域(能力层三态 + 节点层 cache_hit 复用改写)。
 #: 第14期 Rev.2:登录关卡等待/阻断占位状态必须被识别,不能误显示为"等待生成"。
+#: 第15期:business_failed 仅用于 API 视图模型 —— 区分「节点正常返回但检索
+#: 业务失败」(软降级)与「节点执行失败」。
 _WEB_TOPIC_STATUSES = (
-    "ok", "cache_hit", "no_results", "failed",
+    "ok", "cache_hit", "no_results", "failed", "business_failed",
     "waiting_login", "blocked_by_login_gate", "cancelled",
 )
 #: 登录关卡状态 → 01 卡展示说明(§6.3)
@@ -1404,6 +1406,7 @@ _TEMPLATE_STATUSES = ("ok", "no_match", "unavailable")
 #: 网页检索/字幕节点写进 status_log 的固定标签(证据链;标签名与节点源码一致)
 _WEB_TOPIC_SKIPPED_TAG = "storyline_search_web_topic_skipped"
 _WEB_TOPIC_FAILED_TAG = "storyline_search_web_topic_failed"
+_WEB_TOPIC_LOGIN_GATE_FAILED_TAG = "storyline_search_web_topic_login_gate_failed"
 _GENERATE_SCRIPT_DONE_TAG = "storyline_generate_script_done"
 _ZH_SUBTITLE_NODE_TAGS = ("node_08_add_subtitles_done", "node_08_add_subtitles_skipped")
 _EN_TRANSLATE_DONE_TAG = "node_16a_translate_done"
@@ -1559,6 +1562,19 @@ def _web_topic_engine_label(doc: Any) -> str:
     return _WEB_TOPIC_UNKNOWN_ENGINE_LABEL
 
 
+def _is_business_failed(doc: Any, status: Any) -> bool:
+    """检索「业务失败但节点正常返回」判定(第15期):与节点执行失败 failed 区分。
+
+    - 新产物带 ``execution_status=completed`` + ``business_status=failed``;
+    - 历史 LOGIN_GATE_FAILED 产物没有这两个字段,按 ``error_code`` 向后兼容归一。
+    """
+    if not isinstance(doc, dict):
+        return False
+    if doc.get("execution_status") == "completed" and doc.get("business_status") == "failed":
+        return True
+    return str(status) == "failed" and str(doc.get("error_code") or "") == "LOGIN_GATE_FAILED"
+
+
 def _web_topic_section(
     task_dir: Path, task_state: str, status_log: list[str], error_log: list[str]
 ) -> dict[str, Any]:
@@ -1594,11 +1610,17 @@ def _web_topic_section(
                 "status": "invalid",
                 "reason": f"检索产物状态无法识别: {status!r}",
             }
+        # 第15期:节点正常返回但检索业务失败 → 归一为 business_failed(不覆盖
+        # 真正的节点执行失败);历史 LOGIN_GATE_FAILED 产物按 error_code 兼容。
+        if _is_business_failed(doc, status):
+            status = "business_failed"
         reason = None
         if status in _WEB_TOPIC_GATE_REASON:
             reason = _WEB_TOPIC_GATE_REASON[status]
             if isinstance(doc.get("reason_code"), str):
                 reason += f"({doc['reason_code'][:40]})"
+        elif status == "business_failed":
+            reason = _clamp_str(doc.get("message"), 300) or "检索业务失败(工作流已降级继续)"
         elif status == "failed":
             reason = _clamp_str(doc.get("message"), 300) or "检索执行失败"
         elif status == "no_results":
@@ -1640,6 +1662,13 @@ def _web_topic_section(
         }
     if _WEB_TOPIC_SKIPPED_TAG in status_log:
         return {**base, "status": "skipped", "reason": "本次任务跳过网页检索(检索开关关闭或检索词为空)"}
+    if _WEB_TOPIC_LOGIN_GATE_FAILED_TAG in status_log:
+        # 第15期:仅 login_gate_failed 标签(无产物落盘)也应识别为业务失败,不能显示 missing
+        return {
+            **base,
+            "status": "business_failed",
+            "reason": "登录预检未通过,本轮检索未执行(工作流已降级继续)",
+        }
     if _WEB_TOPIC_FAILED_TAG in status_log:
         detail = next(
             (line for line in error_log if "storyline:search_web_topic" in line), None

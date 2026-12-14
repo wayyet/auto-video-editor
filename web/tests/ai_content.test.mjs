@@ -76,6 +76,7 @@ test("statusLabel:全枚举中文文案,未知状态透传", () => {
   assert.equal(statusLabel("pending"), "等待生成");
   assert.equal(statusLabel("missing"), "产物缺失");
   assert.equal(statusLabel("failed"), "执行失败");
+  assert.equal(statusLabel("business_failed"), "业务失败(工作流已降级继续)");
   assert.equal(statusLabel("unavailable"), "暂时无法读取");
   assert.equal(statusLabel("invalid"), "产物格式异常");
   assert.equal(statusLabel("mystery_status"), "mystery_status");
@@ -102,6 +103,7 @@ test("statusClass:状态 → 徽章配色类", () => {
   assert.equal(statusClass("no_results"), "waiting");
   assert.equal(statusClass("no_match"), "waiting");
   assert.equal(statusClass("failed"), "failed");
+  assert.equal(statusClass("business_failed"), "failed");
   assert.equal(statusClass("unavailable"), "failed");
   assert.equal(statusClass("invalid"), "failed");
   assert.equal(statusClass("missing"), "muted");

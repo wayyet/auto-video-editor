@@ -235,7 +235,8 @@ class TestFingerprint:
         assert "'xhs'" in segment       # mc_platform
         assert "'dy,ks,bili'" in segment
         assert "'required'" in segment  # login_human_gate
-        assert "'xhs,dy'" in segment    # login_gate_platforms
+        # 第15期:login_gate_platforms 未设置默认空串(完整检索平台链),与 config.py 一致
+        assert "login_gate_platforms=$(if ($null -eq $env:STORYLINE_LOGIN_GATE_PLATFORMS) { '' }" in segment
 
     def test_pid_json_still_only_stores_short_hash(self):
         # PID JSON 只保存指纹哈希,不新增明文 engine 字段

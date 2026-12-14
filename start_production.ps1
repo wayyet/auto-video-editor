@@ -1130,7 +1130,7 @@ Write-Phase ('=' * 60) 'Magenta'
     #     mc_login_gate 未设 = true;mc_platform 未设 = xhs;
     #     mc_fallback_platforms 仅在**未设置**时默认 dy,ks,bili(显式空串 =
     #     关闭平台回退,是合法配置,必须与未设置区分,不得合并);
-    #     login_human_gate 未设/空白 = required;login_gate_platforms 未设/空白 = xhs,dy。
+    #     login_human_gate 未设/空白 = required;login_gate_platforms 未设/空白 = 完整检索平台链(与 config.py 空值语义一致)。
     #   注意:STORYLINE_LOGIN_HUMAN_GATE / STORYLINE_LOGIN_GATE_PLATFORMS /
     #   STORYLINE_WEB_TOPIC_MC_PLATFORM 不在 envBackup 名单内(本脚本不注入),
     #   这里只读不写,不影响 finally 恢复。
@@ -1140,7 +1140,7 @@ Write-Phase ('=' * 60) 'Magenta'
         "mc_platform=$(if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_MC_PLATFORM)) { 'xhs' } else { $env:STORYLINE_WEB_TOPIC_MC_PLATFORM.Trim() })",
         "mc_fallback_platforms=$(if ($null -eq $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS) { 'dy,ks,bili' } else { $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS.Trim() })",
         "login_human_gate=$(if ([string]::IsNullOrWhiteSpace($env:STORYLINE_LOGIN_HUMAN_GATE)) { 'required' } else { $env:STORYLINE_LOGIN_HUMAN_GATE.Trim() })",
-        "login_gate_platforms=$(if ([string]::IsNullOrWhiteSpace($env:STORYLINE_LOGIN_GATE_PLATFORMS)) { 'xhs,dy' } else { $env:STORYLINE_LOGIN_GATE_PLATFORMS.Trim() })"
+        "login_gate_platforms=$(if ($null -eq $env:STORYLINE_LOGIN_GATE_PLATFORMS) { '' } else { $env:STORYLINE_LOGIN_GATE_PLATFORMS.Trim() })"
     ) -join ';'
     $gateConfigFingerprint = "$gateConfigFingerprint|web_topic=$webTopicRuntimeFingerprint"
     $expectedFp = Get-WebConfigFingerprint -Uri $PostgresUri -LlmBackend $env:CONSOLE_LLM_BACKEND -BindHost $MonitorHost -GateConfig $gateConfigFingerprint

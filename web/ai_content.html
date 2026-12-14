@@ -268,6 +268,8 @@
           rows.push(el("div", { class: "hint", text: "登录关卡阻止检索,未发起检索。" }));
         } else if (sec.status === "cancelled") {
           rows.push(el("div", { class: "hint", text: "已取消(用户终止)。" }));
+        } else if (sec.status === "business_failed") {
+          rows.push(el("div", { class: "hint", text: "本轮检索未成功,已按软失败策略跳过检索;这不代表整个视频生成工作流失败。" }));
         }
         // 2026-11-20 审查阶段5:MC 回退 Bing 时明示回退与原因(不能只显示
         // 「Bing(MediaCrawler 回退)」而隐藏失败细节;数据来自后端已脱敏限长)

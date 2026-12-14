@@ -511,6 +511,7 @@ def test_supervisor_startup_failure_still_interrupts(monkeypatch):
     def raise_boot_failure():
         raise RuntimeError("supervisor 启动后 ping 超时")
 
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_GATE_PLATFORMS", ("xhs", "dy"))
     monkeypatch.setattr(ng, "_get_supervisor_client", raise_boot_failure)
     monkeypatch.setattr(ng, "interrupt", lambda p: captured.append(p) or _cancel_value(p))
     out = ng.storyline_login_gate_node(_state())  # 不得抛异常
@@ -525,7 +526,8 @@ def test_supervisor_startup_failure_still_interrupts(monkeypatch):
 
 
 def test_gate_covers_xhs_and_dy_only_but_hashes_full_chain(monkeypatch):
-    """关卡只展示/复核小红书+抖音;平台链 hash 仍按整条检索链(搜索节点同链校验)。"""
+    """显式子集关卡只展示/复核小红书+抖音;平台链 hash 仍按整条检索链(搜索节点同链校验)。"""
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_GATE_PLATFORMS", ("xhs", "dy"))
     sup = FakeSupervisor(login_states={"dy": "NOT_LOGGED_IN"})
     captured: list[dict] = []
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
@@ -549,6 +551,25 @@ def test_gate_covers_xhs_and_dy_only_but_hashes_full_chain(monkeypatch):
     manifest = _manifest(sup)
     assert manifest["platform_chain_hash"] == ng.platform_chain_hash(CHAIN)
     assert _manifest(sup)["session_ref"] == "sess-1"
+
+
+def test_gate_covers_full_chain_by_default(monkeypatch):
+    """第15期默认:未配置子集时,关卡展示/复核覆盖完整四平台检索链。"""
+    sup = FakeSupervisor(login_states={p: "LOGGED_IN" for p in CHAIN})
+    captured: list[dict] = []
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
+    monkeypatch.setattr(ng, "interrupt", lambda p: captured.append(p) or _cancel_value(p))
+    ng.storyline_login_gate_node(_state())
+
+    payload = captured[0]
+    assert payload["required_platforms"] == list(CHAIN)
+    assert set(payload["platform_urls"]) == set(CHAIN)
+    states = {r["platform"]: r["state"] for r in payload["preflight"]["results"]}
+    assert states == {p: "LOGGED_IN" for p in CHAIN}
+    verified = [c[1]["platform"] for c in sup.calls if c[0] == "verify_login"]
+    assert verified == list(CHAIN)
+    tabs = [c[1] for c in sup.calls if c[0] == "open_platform_tabs"]
+    assert tabs and tabs[0]["platforms"] == list(CHAIN)
 
 
 def test_pass_and_cancel_release_gate_session(monkeypatch):
@@ -582,6 +603,7 @@ def test_pass_and_cancel_release_gate_session(monkeypatch):
 
 def test_failed_confirm_shows_latest_platform_states(monkeypatch):
     """确认复核未通过 → 再次暂停时窗口展示的是**复核当时**的状态,不是进关卡时的旧状态。"""
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_GATE_PLATFORMS", ("xhs", "dy"))
     sup = FakeSupervisor(login_states={"xhs": "NOT_LOGGED_IN", "dy": "LOGGED_IN"})
     monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
     # 进关卡时两项都"已登录",点确认后 xhs 复核未通过
@@ -603,6 +625,7 @@ def test_node_drives_real_supervisor_state_machine(monkeypatch, tmp_path):
     """
     from login_gate.session_supervisor import _DISPATCH, FakeBackend, SessionSupervisor
 
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_GATE_PLATFORMS", ("xhs", "dy"))
     sup = SessionSupervisor(state_dir=tmp_path / "sup_state", backend=FakeBackend())
 
     class _DirectClient:

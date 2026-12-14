@@ -311,3 +311,38 @@ def test_confirm_without_action_defaults_strict():
     v.pop("action", None)
     v["checks"]["ks"][0] = False
     assert validate_resume_value(v, manifest=m) == "CHECKS_INCOMPLETE"
+
+
+# ---- 第15期 GATE-SCOPE:gate scope 跟随实际检索链并持久化 ----
+def test_gate_platforms_default_follows_full_chain():
+    from nodes.storyline.node_login_gate import _gate_platforms
+
+    # config 默认 STORYLINE_LOGIN_GATE_PLATFORMS == () → 覆盖完整实际链
+    assert _gate_platforms(CHAIN) == tuple(CHAIN)
+
+
+def test_gate_platforms_explicit_subset(monkeypatch):
+    import config
+
+    from nodes.storyline.node_login_gate import _gate_platforms
+
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_GATE_PLATFORMS", ("xhs", "dy"))
+    assert _gate_platforms(CHAIN) == ("xhs", "dy")
+
+
+def test_verified_record_persists_scope():
+    from nodes.storyline.node_login_gate import GATE_SCOPE_VERSION, _verified_record
+
+    m = build_gate_manifest(platform_chain=CHAIN, preflight=PREFLIGHT_PASS, mode="required")
+    rec = _verified_record(m, session_id="s", profile_id="p")
+    assert rec["gate_scope_version"] == GATE_SCOPE_VERSION
+    assert rec["required_platforms"] == list(CHAIN)
+
+
+def test_state_record_persists_scope():
+    from nodes.storyline.node_login_gate import GATE_SCOPE_VERSION, _state_record_from_manifest
+
+    m = build_gate_manifest(platform_chain=CHAIN, preflight=PREFLIGHT_PASS, mode="required")
+    rec = _state_record_from_manifest(m)
+    assert rec["gate_scope_version"] == GATE_SCOPE_VERSION
+    assert rec["required_platforms"] == list(CHAIN)

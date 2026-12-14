@@ -312,11 +312,15 @@ if _raw_login_human_gate not in _LOGIN_HUMAN_GATE_MODES:
     )
 STORYLINE_LOGIN_HUMAN_GATE: str = _raw_login_human_gate
 
-# 人工登录关卡确认的平台范围(2026-12-13):默认只确认小红书 + 抖音。逗号分隔,
-# 须为已准入平台;空串 = 退回整条检索平台链。只决定人工关卡**展示与复核**的平台,
-# 不改变检索节点自身的平台链与回退顺序。非法值导入期 fail-fast。
+# 人工登录关卡确认的平台范围(2026-12-13;2026-12-14 第15期默认改空)。逗号分隔,
+# 须为已准入平台。语义:
+#   - 未设置 / 显式空串/空白 = 覆盖实际完整检索平台链(主平台 + fallback);
+#   - 显式非空列表(如 "xhs,dy")= 只覆盖实际链中所列的平台(高级子集,须在
+#     启动日志/manifest 中明确展示,不得隐式造成覆盖不完整)。
+# 只决定人工关卡**展示与复核**的平台,不改变检索节点自身的平台链与回退顺序。
+# 非法值导入期 fail-fast。
 _raw_login_gate_platforms = os.environ.get(
-    "STORYLINE_LOGIN_GATE_PLATFORMS", "xhs,dy"
+    "STORYLINE_LOGIN_GATE_PLATFORMS", ""
 ).strip().lower()
 STORYLINE_LOGIN_GATE_PLATFORMS: tuple[str, ...] = tuple(
     chunk.strip() for chunk in _raw_login_gate_platforms.split(",") if chunk.strip()

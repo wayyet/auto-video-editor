@@ -30,6 +30,8 @@ def _fresh_pass(chain=CHAIN, age_min=1.0, verdict=VERDICT_PASS, schema=SCHEMA_VE
         "schema_version": schema,
         "verdict": verdict,
         "platform_chain_hash": platform_chain_hash(tuple(chain)),
+        "gate_scope_version": 1,
+        "required_platforms": list(chain),
         "checked_at": stamp.isoformat(timespec="microseconds"),
         "session_id": "s-1",
         "profile_id": "p-1",
@@ -97,3 +99,42 @@ def test_required_bad_timestamp_blocks(monkeypatch):
 def test_unknown_mode_fails_closed(monkeypatch):
     monkeypatch.setattr(config, "STORYLINE_LOGIN_HUMAN_GATE", "bogus")
     assert verify_human_gate({"login_gate": _fresh_pass()}, platform_chain=CHAIN) == "GATE_MODE_UNAVAILABLE"
+
+
+# ---- 第15期 GATE-SCOPE:旧 pass 记录必须证明核验过当前有效 gate scope ----
+def test_required_scope_missing_blocks(monkeypatch):
+    """旧 checkpoint 缺少 gate_scope_version/required_platforms → GATE_SCOPE_MISMATCH。"""
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_HUMAN_GATE", "required")
+    rec = _fresh_pass()
+    rec.pop("gate_scope_version")
+    rec.pop("required_platforms")
+    assert verify_human_gate({"login_gate": rec}, platform_chain=CHAIN) == "GATE_SCOPE_MISMATCH"
+
+
+def test_required_scope_subset_blocks(monkeypatch):
+    """旧 pass 只核验 xhs/dy,不能放行完整四平台检索链。"""
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_HUMAN_GATE", "required")
+    rec = _fresh_pass()
+    rec["required_platforms"] = ["xhs", "dy"]
+    assert verify_human_gate({"login_gate": rec}, platform_chain=CHAIN) == "GATE_SCOPE_MISMATCH"
+
+
+def test_required_scope_wrong_order_blocks(monkeypatch):
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_HUMAN_GATE", "required")
+    rec = _fresh_pass()
+    rec["required_platforms"] = list(reversed(CHAIN))
+    assert verify_human_gate({"login_gate": rec}, platform_chain=CHAIN) == "GATE_SCOPE_MISMATCH"
+
+
+def test_required_scope_version_mismatch_blocks(monkeypatch):
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_HUMAN_GATE", "required")
+    rec = _fresh_pass()
+    rec["gate_scope_version"] = 2
+    assert verify_human_gate({"login_gate": rec}, platform_chain=CHAIN) == "GATE_SCOPE_MISMATCH"
+
+
+def test_required_scope_duplicate_blocks(monkeypatch):
+    monkeypatch.setattr(config, "STORYLINE_LOGIN_HUMAN_GATE", "required")
+    rec = _fresh_pass()
+    rec["required_platforms"] = list(CHAIN) + ["xhs"]
+    assert verify_human_gate({"login_gate": rec}, platform_chain=CHAIN) == "GATE_SCOPE_MISMATCH"

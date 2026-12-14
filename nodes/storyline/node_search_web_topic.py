@@ -70,11 +70,13 @@ _KNOWN_STATUSES = ("ok", "no_results", "failed", "cache_hit")
 # 第14期 Rev.2:gate 细分错误码 → 是否可回 gate 重试(§4.7 路由表)。
 # GATE_CHAIN_MISMATCH / GATE_CONFIGURATION_ERROR 不可恢复,不得无限循环;
 # GATE_MODE_UNAVAILABLE 属配置异常,同样不得回 gate。
+# 第15期:GATE_SCOPE_MISMATCH(旧 pass 未覆盖完整实际链)可恢复 —— 重新进入人工关卡。
 _GATE_ERROR_RECOVERABLE = frozenset({
     "GATE_EXPIRED",
     "GATE_NOT_PASSED",
     "GATE_UNAVAILABLE",
     "GATE_RECHECK_FAILED",
+    "GATE_SCOPE_MISMATCH",
 })
 
 
@@ -242,6 +244,9 @@ def _gate_failed_doc(
         )
     return {
         "status": "failed",
+        # 第15期:区分「节点正常返回」与「检索业务失败」—— 执行完成、业务失败。
+        "execution_status": "completed",
+        "business_status": "failed",
         "schema_version": 2,
         "engine": engine,
         "provider": "mediacrawler",

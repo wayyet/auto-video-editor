@@ -49,6 +49,7 @@ from nodes.storyline._common import (
 CHECKPOINT = "login_gate"
 GATE_ID = "login_gate"
 SCHEMA_VERSION = 1  # state.login_gate 记录版本(verify_human_gate 消费)
+GATE_SCOPE_VERSION = 1  # 人工关卡 scope 版本(verify_human_gate 校验 required_platforms)
 
 # verdict 取值域(state.login_gate 与 manifest 共用)
 VERDICT_PENDING = "pending"
@@ -108,10 +109,10 @@ PLATFORM_URLS: dict[str, str] = {
     "bili": "https://www.bilibili.com/",
 }
 
-#: 关卡展示并复核的平台默认范围:小红书 + 抖音(可由
-#: ``STORYLINE_LOGIN_GATE_PLATFORMS`` 覆盖)。只影响人工关卡;检索节点的平台链
-#: (含 ks/bili 回退)不变。
-GATE_PLATFORMS_DEFAULT = ("xhs", "dy")
+#: 关卡展示并复核的平台默认范围:空 = 跟随实际完整检索平台链(可由
+#: ``STORYLINE_LOGIN_GATE_PLATFORMS`` 显式子集覆盖)。只影响人工关卡;检索节点
+#: 的平台链(含 ks/bili 回退)不变。
+GATE_PLATFORMS_DEFAULT: tuple[str, ...] = ()
 
 #: 勾选清单 schema 版本:2 = 取消人工五项勾选(服务端同会话复核为准);
 #: 1 = 存量 checkpoint(仍需五项全 true),兼容保留。
@@ -283,8 +284,9 @@ def _effective_platform_chain() -> tuple[str, ...]:
 def _gate_platforms(platform_chain: tuple[str, ...]) -> tuple[str, ...]:
     """关卡**展示与复核**的平台(保持平台链顺序)。
 
-    只取 ``STORYLINE_LOGIN_GATE_PLATFORMS`` 点名的子集(默认小红书 + 抖音);
-    检索节点的平台链不受影响 —— 关卡记录的 ``platform_chain_hash`` 仍按整条链算。
+    取 ``STORYLINE_LOGIN_GATE_PLATFORMS`` 点名的子集;未设置/空 = 覆盖完整实际
+    平台链(第15期默认)。检索节点的平台链不受影响 —— 关卡记录的
+    ``platform_chain_hash`` 仍按整条链算。
     """
     import config
 
@@ -645,7 +647,8 @@ def verify_human_gate(
     """搜索节点检索前的 fail-closed 门禁(A-06)。
 
     细分返回:``GATE_NOT_PASSED`` / ``GATE_CHAIN_MISMATCH`` / ``GATE_EXPIRED`` /
-    ``GATE_MODE_UNAVAILABLE`` / ``GATE_CONFIGURATION_ERROR``。``off`` 返回 None。
+    ``GATE_SCOPE_MISMATCH`` / ``GATE_MODE_UNAVAILABLE`` / ``GATE_CONFIGURATION_ERROR``。
+    ``off`` 返回 None。
     """
     mode = _mode()
     if mode == "off":
@@ -665,6 +668,17 @@ def verify_human_gate(
         return "GATE_NOT_PASSED"
     if str(rec.get("platform_chain_hash") or "") != platform_chain_hash(platform_chain):
         return "GATE_CHAIN_MISMATCH"
+
+    # 第15期 GATE-SCOPE:pass 记录必须证明它核验过当前有效 gate scope。
+    # 旧的部分覆盖 pass(如仅 xhs/dy)缺少 scope 字段或范围不一致,一律
+    # fail-closed 触发可恢复人工关卡,不得放行完整四平台检索链。
+    if int(rec.get("gate_scope_version") or 0) != GATE_SCOPE_VERSION:
+        return "GATE_SCOPE_MISMATCH"
+    recorded_scope = rec.get("required_platforms")
+    if not isinstance(recorded_scope, list) or recorded_scope != list(
+        _gate_platforms(platform_chain)
+    ):
+        return "GATE_SCOPE_MISMATCH"
 
     import datetime as _dt
     import config
@@ -696,6 +710,8 @@ def _verified_record(manifest: dict, *, session_id: str, profile_id: str) -> dic
         "platform_chain_hash": manifest.get(
             "platform_chain_hash", platform_chain_hash(tuple(manifest.get("platform_chain", [])))
         ),
+        "gate_scope_version": GATE_SCOPE_VERSION,
+        "required_platforms": list(manifest.get("required_platforms", [])),
         "attempt_no": int(manifest.get("attempt_no", 0)),
         "session_id": str(session_id),
         "profile_id": str(profile_id),
@@ -715,6 +731,8 @@ def _state_record_from_manifest(manifest: dict, *, session_id: str = "", profile
         "mode": manifest.get("mode", "required"),
         "platform_chain": list(manifest.get("platform_chain", [])),
         "platform_chain_hash": manifest.get("platform_chain_hash", ""),
+        "gate_scope_version": GATE_SCOPE_VERSION,
+        "required_platforms": list(manifest.get("required_platforms", [])),
         "attempt_no": int(manifest.get("attempt_no", 0)),
         "session_id": str(session_id),
         "profile_id": str(profile_id),
@@ -1730,7 +1748,8 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
 
 
 __all__ = [
-    "CHECKPOINT", "GATE_ID", "SCHEMA_VERSION", "PLATFORM_URLS", "CHECKLIST_ITEMS",
+    "CHECKPOINT", "GATE_ID", "SCHEMA_VERSION", "GATE_SCOPE_VERSION",
+    "PLATFORM_URLS", "CHECKLIST_ITEMS",
     "VALID_ACTIONS", "PHASE_TERMINAL", "VERDICT_PASS", "VERDICT_CANCELLED",
     "VERDICT_CONFIGURATION_ERROR", "platform_chain_hash", "decide_gate_action",
     "blocker_check", "categories_from_preflight", "classify_preflight",

@@ -40,9 +40,9 @@ def _resolve(env_value: str | None) -> str:
     return proc.stdout.strip().splitlines()[-1].strip()
 
 
-def test_default_is_xhs_and_dy() -> None:
-    """未设置 → 只确认小红书 + 抖音。"""
-    assert _resolve(None) == "('xhs', 'dy')"
+def test_default_is_whole_chain() -> None:
+    """未设置 → 空配置(节点回退为整条检索平台链),第15期默认。"""
+    assert _resolve(None) == "()"
 
 
 def test_explicit_env_overrides_default() -> None:

@@ -325,6 +325,58 @@ class TestHappyPath:
 
 
 # ---------------------------------------------------------------------------
+# 第15期:business_failed —— 区分「节点正常返回但检索业务失败」与「节点执行失败」
+# ---------------------------------------------------------------------------
+
+class TestWebTopicBusinessFailed:
+    def test_business_failed_with_explicit_fields(self, ai_env):
+        doc = {
+            "schema_version": 2, "status": "failed",
+            "execution_status": "completed", "business_status": "failed",
+            "error_code": "LOGIN_GATE_FAILED",
+            "message": "登录预检未通过",
+            "search_web_topic": [],
+        }
+        make_task(ai_env, TID, storyline={"search_web_topic.json": doc})
+        body = _get(TID).json()["web_topic"]
+        assert body["status"] == "business_failed"
+        assert "登录预检未通过" in body["reason"]
+
+    def test_business_failed_backward_compat_error_code(self, ai_env):
+        """历史 LOGIN_GATE_FAILED 产物没有 execution/business 字段,按 error_code 归一。"""
+        doc = {
+            "schema_version": 2, "status": "failed",
+            "error_code": "LOGIN_GATE_FAILED", "message": "bili 认证拒绝",
+            "search_web_topic": [],
+        }
+        make_task(ai_env, TID, storyline={"search_web_topic.json": doc})
+        body = _get(TID).json()["web_topic"]
+        assert body["status"] == "business_failed"
+
+    def test_plain_failed_stays_failed(self, ai_env):
+        """非 LOGIN_GATE_FAILED 的普通执行失败不得伪装成业务失败。"""
+        doc = {
+            "schema_version": 1, "status": "failed",
+            "error_code": "NETWORK_ERROR", "message": "超时",
+            "search_web_topic": [],
+        }
+        make_task(ai_env, TID, storyline={"search_web_topic.json": doc})
+        body = _get(TID).json()["web_topic"]
+        assert body["status"] == "failed"
+
+    def test_login_gate_failed_tag_without_artifact_is_business_failed(self, ai_env, monkeypatch):
+        """无产物但 checkpoint 有 login_gate_failed 标签 → business_failed,不显示 missing。"""
+        make_task(ai_env, TID)
+        monkeypatch.setattr(
+            console_service,
+            "_fetch_checkpoint_values",
+            lambda tid: {"status_log": ["storyline_search_web_topic_login_gate_failed"]},
+        )
+        body = _get(TID).json()["web_topic"]
+        assert body["status"] == "business_failed"
+
+
+# ---------------------------------------------------------------------------
 # web_topic 无产物证据链(文件缺失 ≠ 未生成)
 # ---------------------------------------------------------------------------
 

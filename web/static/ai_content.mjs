@@ -13,6 +13,7 @@ export const AI_CONTENT_STATUS_LABELS = Object.freeze({
   pending: "等待生成",
   missing: "产物缺失",
   failed: "执行失败",
+  business_failed: "业务失败(工作流已降级继续)",
   unavailable: "暂时无法读取",
   invalid: "产物格式异常",
   no_match: "检索完成,无匹配模板",
@@ -48,6 +49,7 @@ export function statusClass(status) {
     case "no_match":
       return "waiting";
     case "failed":
+    case "business_failed":
     case "unavailable":
     case "invalid":
       return "failed";
