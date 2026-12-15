@@ -222,6 +222,8 @@ class WorkflowStreamAdapter:
         conditional_edges: frozenset[tuple[str, str]] = frozenset(),
         resumed_nodes: frozenset[str] = frozenset(),
         previous_attempts: Optional[dict[str, int]] = None,
+        resumed_task_ids: frozenset[str] = frozenset(),
+        replayed_task_ids: frozenset[str] = frozenset(),
     ) -> None:
         self._emit = emit
         self._conditional_edges = conditional_edges
@@ -229,7 +231,13 @@ class WorkflowStreamAdapter:
         #: adapter 是每 run 新建的,"同一 task id 二次 start"的内存状态不可跨调用,
         #: §4.6 契约 4 改由运行前快照提供)
         self._resumed_nodes = set(resumed_nodes)
-        # task_id -> {"name", "attempt", "started_at", "interrupted"}
+        #: 第15期 P0-2:运行前 checkpoint 的 task id 证据(优先于按名字推断)。
+        #: LangGraph 1.2.9 探针实测:resume 会重放**挂起前沿全部** task 的 start,
+        #: task id 与首轮完全一致;只有带 interrupts 的 task 会有 task end,其余
+        #: 兄弟节点的结果从 checkpoint 复用,不会再发 end。
+        self._resumed_task_ids = set(resumed_task_ids)
+        self._replayed_task_ids = set(replayed_task_ids)
+        # task_id -> {"name", "attempt", "started_at", "interrupted", ...}
         self._tasks: dict[str, dict[str, Any]] = {}
         # 正在执行(已 start 未 end)的 task_id -> node 名(custom 事件归属用)
         self._active: dict[str, str] = {}
@@ -241,11 +249,48 @@ class WorkflowStreamAdapter:
         self._business_results: dict[str, dict[str, Any]] = {}
         #: 已发过 node.failed(流内 task end error);供 run 级去重参考
         self.node_failed_emitted = False
+        #: 本轮收到的 interrupt 详情;流末(暂停边界)才据此发最终 run.interrupted
+        self._pending_interrupt: Optional[dict[str, Any]] = None
+        #: checkpoint 结果复用而重放的 task(诊断证据,不产生节点生命周期事件)
+        self._checkpoint_replayed: list[dict[str, Any]] = []
 
     # -- 统计(测试 / run.completed 摘要用) ---------------------------------
     @property
     def node_attempt_counts(self) -> dict[str, int]:
         return dict(self._node_attempts)
+
+    # -- 活动节点对账(第15期 P0-2) -----------------------------------------
+    def active_nodes_snapshot(self) -> list[dict[str, Any]]:
+        """已 start 未 end 的活动节点,按 start 顺序;只含 node_id / attempt。"""
+        out: list[dict[str, Any]] = []
+        seen: set[tuple[str, int]] = set()
+        for task_id, name in self._active.items():
+            task = self._tasks.get(task_id) or {}
+            attempt = int(task.get("attempt") or self._node_attempts.get(name) or 1)
+            key = (str(name), attempt)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"node_id": str(name), "attempt": attempt})
+        return out
+
+    def drain_unfinished(self, reason: str) -> list[dict[str, Any]]:
+        """终态/暂停边界收敛活动任务:返回未结束快照并清空活动集合(不伪造成功)。"""
+        out = self.active_nodes_snapshot()
+        for task_id in list(self._active):
+            task = self._tasks.get(task_id)
+            if task is not None:
+                task["converged"] = reason
+            self._active.pop(task_id, None)
+        return out
+
+    def take_pending_interrupt(self) -> Optional[dict[str, Any]]:
+        out = self._pending_interrupt
+        self._pending_interrupt = None
+        return out
+
+    def checkpoint_replayed_snapshot(self) -> list[dict[str, Any]]:
+        return [dict(item) for item in self._checkpoint_replayed]
 
     # -- tasks 流 -----------------------------------------------------------
     def handle_task_start(self, data: Any) -> None:
@@ -258,8 +303,24 @@ class WorkflowStreamAdapter:
         self._business_results.pop(name, None)
         triggers = [str(t) for t in (data.get("triggers") or []) if t]
         prev = self._tasks.get(task_id)
-        is_resumed = name in self._resumed_nodes or (
-            prev is not None and prev.get("interrupted")
+        if task_id not in self._resumed_task_ids and task_id in self._replayed_task_ids:
+            # checkpoint 中已完成、本轮恢复时又被重放 start 的兄弟节点:结果复用,
+            # 不会有对应 task end。不发 node.started/retrying,也不递增 attempt ——
+            # 否则会留下永远没有终态的 attempt 2(事故中并行节点残留 running 的根因)。
+            attempt = int(self._node_attempts.get(name) or 1)
+            self._tasks[task_id] = {
+                "name": name,
+                "attempt": attempt,
+                "started_at": time.monotonic(),
+                "interrupted": False,
+                "replayed": True,
+            }
+            self._checkpoint_replayed.append({"node_id": str(name), "attempt": attempt})
+            return
+        is_resumed = (
+            task_id in self._resumed_task_ids
+            or name in self._resumed_nodes
+            or (prev is not None and prev.get("interrupted"))
         )
         if is_resumed:
             # §4.6 契约 4:resume 复跑同一 task id → node.resumed(不是新 attempt)
@@ -354,14 +415,11 @@ class WorkflowStreamAdapter:
                 attempt=attempt,
                 payload={"waiting_kind": WAITING_KIND_INTERRUPT, "detail": detail},
             )
-            run_detail: dict[str, Any] = {"node_id": name, **detail}
-            self._emit(
-                EVENT_RUN_INTERRUPTED,
-                payload={
-                    "reason": f"等待人工操作({name})",
-                    "detail": run_detail,
-                },
-            )
+            # 第15期 P0-2:此时**不发** run.interrupted。兄弟节点可能随后正常
+            # 结束,必须等 stream 到达暂停边界后由 runner 统一计算未完成节点,
+            # 避免把稍后成功的节点误标为 interrupted。
+            if self._pending_interrupt is None:
+                self._pending_interrupt = {"node_id": str(name), "detail": dict(detail)}
         else:
             summary = summarize_state_delta(data.get("result"))
             business = self._business_results.pop(name, None)
@@ -489,6 +547,88 @@ def _conditional_edges_of(graph: Any) -> frozenset[tuple[str, str]]:
     return frozenset(out)
 
 
+def _resume_task_evidence(snapshot: Any) -> tuple[set[str], set[str], set[str]]:
+    """第15期 P0-2:运行前 checkpoint tasks 的 resume 归因证据。
+
+    Returns:
+        ``(挂起任务名, 挂起任务 id, 结果复用任务 id)``。id 稳定是探针实测的
+        LangGraph 1.2.9 行为,优先于按节点名推断,避免同名节点误判。
+    """
+    tasks = list(getattr(snapshot, "tasks", None) or ())
+    resumed_nodes = {
+        str(t.name) for t in tasks if getattr(t, "interrupts", None)
+    }
+    resumed_task_ids = {
+        str(t.id) for t in tasks
+        if getattr(t, "interrupts", None) and getattr(t, "id", None)
+    }
+    replayed_task_ids = {
+        str(t.id) for t in tasks
+        if not getattr(t, "interrupts", None) and getattr(t, "id", None)
+    }
+    return resumed_nodes, resumed_task_ids, replayed_task_ids
+
+
+def _previous_attempts_of(store: Any, thread_id: str) -> dict[str, int]:
+    """从事件存储快照续接 attempt 历史(缺失时从 1 起,不阻塞运行)。"""
+    getter = getattr(store, "latest_snapshot", None)
+    if not callable(getter):
+        return {}
+    try:
+        return dict((getter(thread_id) or {}).get("node_attempts") or {})
+    except Exception as e:  # noqa: BLE001
+        logger.warning("resume attempt 历史读取失败(%s: %s)", type(e).__name__, e)
+        return {}
+
+
+async def _resume_evidence_async(
+    graph: Any, cfg: dict[str, Any], store: Any, thread_id: str, is_resume: bool
+) -> tuple[set[str], set[str], set[str], dict[str, int]]:
+    if not is_resume:
+        return set(), set(), set(), {}
+    try:
+        pre_snapshot = await graph.aget_state(cfg)
+        names, resumed_ids, replayed_ids = _resume_task_evidence(pre_snapshot)
+    except Exception as e:  # noqa: BLE001 — 判定降级,只影响 resume 归因
+        logger.warning("resume 前置快照获取失败(%s: %s)", type(e).__name__, e)
+        names, resumed_ids, replayed_ids = set(), set(), set()
+    return names, resumed_ids, replayed_ids, _previous_attempts_of(store, thread_id)
+
+
+def _resume_evidence_sync(
+    graph: Any, cfg: dict[str, Any], store: Any, thread_id: str, is_resume: bool
+) -> tuple[set[str], set[str], set[str], dict[str, int]]:
+    if not is_resume:
+        return set(), set(), set(), {}
+    try:
+        pre_snapshot = graph.get_state(cfg)
+        names, resumed_ids, replayed_ids = _resume_task_evidence(pre_snapshot)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("resume 前置快照获取失败(%s: %s)", type(e).__name__, e)
+        names, resumed_ids, replayed_ids = set(), set(), set()
+    return names, resumed_ids, replayed_ids, _previous_attempts_of(store, thread_id)
+
+
+def _terminal_payload_detail(
+    adapter: "WorkflowStreamAdapter",
+    detail: Optional[dict[str, Any]],
+    reason: str,
+) -> dict[str, Any]:
+    """第15期 P0-2:run 级终态事件附带活动节点收敛证据(仅 node_id / attempt)。
+
+    复用现有 ``payload.detail`` 白名单字段,不新增事件类型;旧事件无该字段时
+    前端不做任何收敛,历史任务兼容。
+    """
+    out = dict(detail or {})
+    unfinished = adapter.drain_unfinished(reason)
+    if unfinished:
+        out["unfinished_nodes"] = unfinished
+    replayed = adapter.checkpoint_replayed_snapshot()
+    if replayed:
+        out["replayed_nodes"] = replayed
+    return out
+
+
 def _default_store() -> Any:
     """默认事件存储 = 共享 PG 事件表(延迟 import:未接 store 的调用方
     不承担 db/psycopg 导入成本)。"""
@@ -577,35 +717,17 @@ async def run_with_events(
 
     is_resume = initial_state is None or isinstance(initial_state, Command)
 
-    resumed_nodes: set[str] = set()
-    previous_attempts: dict[str, int] = {}
-    if is_resume:
-        # 跨调用 resume:adapter 每 run 新建,"同一 task id 二次 start"的内存
-        # 状态不可跨调用 —— 挂起任务改从**运行前快照**取(§4.6 契约 4);
-        # attempt 历史从事件存储快照续接(缺失时从 1 起,不阻塞运行)。
-        try:
-            pre_snapshot = await graph.aget_state(cfg)
-            resumed_nodes = {
-                str(t.name)
-                for t in (getattr(pre_snapshot, "tasks", None) or ())
-                if getattr(t, "interrupts", None)
-            }
-        except Exception as e:  # noqa: BLE001 — 判定降级,只影响 resumed 归因
-            logger.warning("resume 前置快照获取失败(%s: %s)", type(e).__name__, e)
-        snapshot_getter = getattr(store, "latest_snapshot", None)
-        if callable(snapshot_getter):
-            try:
-                previous_attempts = dict(
-                    (snapshot_getter(thread_id) or {}).get("node_attempts") or {}
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("resume attempt 历史读取失败(%s: %s)", type(e).__name__, e)
+    resumed_nodes, resumed_task_ids, replayed_task_ids, previous_attempts = (
+        await _resume_evidence_async(graph, cfg, store, thread_id, is_resume)
+    )
 
     adapter = WorkflowStreamAdapter(
         emit,
         conditional_edges=_conditional_edges_of(graph),
         resumed_nodes=frozenset(resumed_nodes),
         previous_attempts=previous_attempts,
+        resumed_task_ids=frozenset(resumed_task_ids),
+        replayed_task_ids=frozenset(replayed_task_ids),
     )
     emit(
         EVENT_RUN_RESUMED if is_resume else EVENT_RUN_STARTED,
@@ -644,18 +766,22 @@ async def run_with_events(
             payload={
                 "error": sanitize_exception(exc),
                 "reason": "graph execution raised SystemExit",
+                "detail": _terminal_payload_detail(adapter, None, EVENT_RUN_FAILED),
             },
         )
         raise
     except Exception as e:
         emit(
             EVENT_RUN_FAILED,
-            payload={"error": sanitize_exception(e), "reason": "graph execution raised"},
+            payload={
+                "error": sanitize_exception(e),
+                "reason": "graph execution raised",
+                "detail": _terminal_payload_detail(adapter, None, EVENT_RUN_FAILED),
+            },
         )
         raise
 
-    # 终态判定:interrupt 挂起时 run.interrupted 已在 task end 发过;
-    # 走到终点才发 run.completed(§7.1)。
+    # 终态判定:interrupt 挂起时不发 run.completed(§7.1)。
     suspended = False
     values: dict[str, Any] = {}
     try:
@@ -666,16 +792,65 @@ async def run_with_events(
         )
     except Exception as e:  # noqa: BLE001 — 终态查询失败不影响运行结果
         logger.warning("aget_state 终态判定失败(%s: %s)", type(e).__name__, e)
-    if not suspended:
+
+    # 第15期 P0-2:stream 已结束(所有可观察 task end 处理完毕)才形成最终
+    # run.interrupted 与未完成节点列表,避免误标稍后成功的兄弟节点。
+    pending = adapter.take_pending_interrupt()
+    if pending is not None:
+        detail = {
+            "node_id": pending["node_id"],
+            **pending["detail"],
+            "unfinished_nodes": adapter.drain_unfinished(EVENT_RUN_INTERRUPTED),
+        }
+        replayed = adapter.checkpoint_replayed_snapshot()
+        if replayed:
+            detail["replayed_nodes"] = replayed
+        emit(
+            EVENT_RUN_INTERRUPTED,
+            payload={
+                "reason": f"等待人工操作({pending['node_id']})",
+                "detail": detail,
+            },
+        )
+    elif not suspended:
         gate_outcome = _gate_terminal_outcome(values)
         if gate_outcome == "cancelled":
-            emit(EVENT_RUN_CANCELLED, payload={"reason": "login gate cancelled by operator"})
+            emit(
+                EVENT_RUN_CANCELLED,
+                payload={
+                    "reason": "login gate cancelled by operator",
+                    "detail": _terminal_payload_detail(adapter, None, EVENT_RUN_CANCELLED),
+                },
+            )
         elif gate_outcome == "failed":
-            emit(EVENT_RUN_FAILED, payload={"reason": "login gate configuration error"})
+            emit(
+                EVENT_RUN_FAILED,
+                payload={
+                    "reason": "login gate configuration error",
+                    "detail": _terminal_payload_detail(adapter, None, EVENT_RUN_FAILED),
+                },
+            )
         else:
             emit(
                 EVENT_RUN_COMPLETED,
-                payload={"detail": {"node_attempts": adapter.node_attempt_counts}},
+                payload={
+                    "detail": _terminal_payload_detail(
+                        adapter,
+                        {"node_attempts": adapter.node_attempt_counts},
+                        EVENT_RUN_COMPLETED,
+                    )
+                },
+            )
+    else:
+        # 到达暂停边界但没有节点级 interrupt:同样收敛,不留下永久 running。
+        unfinished = adapter.drain_unfinished("run.suspended")
+        if unfinished:
+            emit(
+                EVENT_RUN_INTERRUPTED,
+                payload={
+                    "reason": "工作流暂停边界(活动节点未收到终态)",
+                    "detail": {"unfinished_nodes": unfinished},
+                },
             )
     return values
 
@@ -760,32 +935,17 @@ def run_with_events_sync(
 
     is_resume = initial_state is None or isinstance(initial_state, Command)
 
-    resumed_nodes: set[str] = set()
-    previous_attempts: dict[str, int] = {}
-    if is_resume:
-        try:
-            pre_snapshot = graph.get_state(cfg)
-            resumed_nodes = {
-                str(t.name)
-                for t in (getattr(pre_snapshot, "tasks", None) or ())
-                if getattr(t, "interrupts", None)
-            }
-        except Exception as e:  # noqa: BLE001 — 判定降级,只影响 resumed 归因
-            logger.warning("resume 前置快照获取失败(%s: %s)", type(e).__name__, e)
-        snapshot_getter = getattr(store, "latest_snapshot", None)
-        if callable(snapshot_getter):
-            try:
-                previous_attempts = dict(
-                    (snapshot_getter(thread_id) or {}).get("node_attempts") or {}
-                )
-            except Exception as e:  # noqa: BLE001
-                logger.warning("resume attempt 历史读取失败(%s: %s)", type(e).__name__, e)
+    resumed_nodes, resumed_task_ids, replayed_task_ids, previous_attempts = (
+        _resume_evidence_sync(graph, cfg, store, thread_id, is_resume)
+    )
 
     adapter = WorkflowStreamAdapter(
         emit,
         conditional_edges=_conditional_edges_of(graph),
         resumed_nodes=frozenset(resumed_nodes),
         previous_attempts=previous_attempts,
+        resumed_task_ids=frozenset(resumed_task_ids),
+        replayed_task_ids=frozenset(replayed_task_ids),
     )
     emit(
         EVENT_RUN_RESUMED if is_resume else EVENT_RUN_STARTED,
@@ -822,13 +982,18 @@ def run_with_events_sync(
             payload={
                 "error": sanitize_exception(exc),
                 "reason": "graph execution raised SystemExit",
+                "detail": _terminal_payload_detail(adapter, None, EVENT_RUN_FAILED),
             },
         )
         raise
     except Exception as e:
         emit(
             EVENT_RUN_FAILED,
-            payload={"error": sanitize_exception(e), "reason": "graph execution raised"},
+            payload={
+                "error": sanitize_exception(e),
+                "reason": "graph execution raised",
+                "detail": _terminal_payload_detail(adapter, None, EVENT_RUN_FAILED),
+            },
         )
         raise
 
@@ -842,14 +1007,45 @@ def run_with_events_sync(
         )
     except Exception as e:  # noqa: BLE001 — 终态查询失败不影响运行结果
         logger.warning("get_state 终态判定失败(%s: %s)", type(e).__name__, e)
-    if not suspended:
+
+    # 与异步入口同一暂停边界收敛协议(第15期 P0-2)。
+    pending = adapter.take_pending_interrupt()
+    if pending is not None:
+        detail = {
+            "node_id": pending["node_id"],
+            **pending["detail"],
+            "unfinished_nodes": adapter.drain_unfinished(EVENT_RUN_INTERRUPTED),
+        }
+        replayed = adapter.checkpoint_replayed_snapshot()
+        if replayed:
+            detail["replayed_nodes"] = replayed
+        emit(
+            EVENT_RUN_INTERRUPTED,
+            payload={
+                "reason": f"等待人工操作({pending['node_id']})",
+                "detail": detail,
+            },
+        )
+    elif not suspended:
         # Rev.2 P0-07:gate cancel/config error 优先于 completion_check,
         # 不得被当作普通 completed,也不依赖异常退出码。
         gate_outcome = _gate_terminal_outcome(values)
         if gate_outcome == "cancelled":
-            emit(EVENT_RUN_CANCELLED, payload={"reason": "login gate cancelled by operator"})
+            emit(
+                EVENT_RUN_CANCELLED,
+                payload={
+                    "reason": "login gate cancelled by operator",
+                    "detail": _terminal_payload_detail(adapter, None, EVENT_RUN_CANCELLED),
+                },
+            )
         elif gate_outcome == "failed":
-            emit(EVENT_RUN_FAILED, payload={"reason": "login gate configuration error"})
+            emit(
+                EVENT_RUN_FAILED,
+                payload={
+                    "reason": "login gate configuration error",
+                    "detail": _terminal_payload_detail(adapter, None, EVENT_RUN_FAILED),
+                },
+            )
         else:
             completion_ok = True
             if completion_check is not None:
@@ -861,14 +1057,34 @@ def run_with_events_sync(
             if completion_ok:
                 emit(
                     EVENT_RUN_COMPLETED,
-                    payload={"detail": {"node_attempts": adapter.node_attempt_counts}},
+                    payload={
+                        "detail": _terminal_payload_detail(
+                            adapter,
+                            {"node_attempts": adapter.node_attempt_counts},
+                            EVENT_RUN_COMPLETED,
+                        )
+                    },
                 )
             else:
                 emit(
                     EVENT_RUN_FAILED,
                     payload={
                         "reason": "delivery completion check failed",
-                        "detail": {"node_attempts": adapter.node_attempt_counts},
+                        "detail": _terminal_payload_detail(
+                            adapter,
+                            {"node_attempts": adapter.node_attempt_counts},
+                            EVENT_RUN_FAILED,
+                        ),
                     },
                 )
+    else:
+        unfinished = adapter.drain_unfinished("run.suspended")
+        if unfinished:
+            emit(
+                EVENT_RUN_INTERRUPTED,
+                payload={
+                    "reason": "工作流暂停边界(活动节点未收到终态)",
+                    "detail": {"unfinished_nodes": unfinished},
+                },
+            )
     return values

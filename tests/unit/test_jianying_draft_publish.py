@@ -352,6 +352,175 @@ class TestPublishDraft:
         target = official_draft_dir(jy_root, "t1")
         assert not (target / ".snapshots").exists(), "快照目录不进剪映草稿库"
 
+    # -- 第15期 P0-1:首次发布不再靠删除占位文件腾目录 ----------------------
+    def test_first_publish_creates_tmp_dir_without_removing_placeholder(
+        self, tmp_path: Path, jy_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import draft_ops.draft_publisher as dp
+
+        staging = _make_staging(tmp_path)
+        created: list[Path] = []
+        removed: list[Path] = []
+        real_remove = os.remove
+
+        def factory(parent: Path, prefix: str) -> Path:
+            assert parent == official_draft_dir(jy_root, "t1").parent
+            assert prefix.startswith(".AutoVideo_t1.tmp_")
+            d = dp._default_tmp_dir_factory(parent, prefix)
+            assert d.is_dir(), "临时目录必须由目录创建 API 直接产生"
+            created.append(d)
+            return d
+
+        def spy_remove(p) -> None:
+            removed.append(Path(p))
+            return real_remove(p)
+
+        monkeypatch.setattr(dp.os, "remove", spy_remove)
+        result = publish_draft(
+            staging,
+            thread_id="t1",
+            proc_checker=lambda: False,
+            tmp_dir_factory=factory,
+        )
+        assert result["ok"] is True and result["reused"] is False
+        assert len(created) == 1
+        assert created[0].parent == jy_root, "临时目录必须与正式目录同卷"
+        assert not created[0].exists(), "os.replace 后临时目录已变为正式目录"
+        assert not [p for p in removed if ".tmp_" in p.name], (
+            "首次发布不得调用 os.remove 删除临时占位文件"
+        )
+        assert official_draft_dir(jy_root, "t1").is_dir()
+
+    def test_copy_failure_preserves_main_exception_and_staging(
+        self, tmp_path: Path, jy_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import draft_ops.draft_publisher as dp
+
+        staging = _make_staging(tmp_path)
+        boom = OSError("copy failed")
+
+        def fail_copy(src, dst):
+            raise boom
+
+        monkeypatch.setattr(dp, "_copy_tree", fail_copy)
+        with pytest.raises(OSError) as ei:
+            publish_draft(staging, thread_id="t1", proc_checker=lambda: False)
+        assert ei.value is boom
+        assert (staging / "draft_content.json").is_file(), "staging 不可被改动"
+        assert not official_draft_dir(jy_root, "t1").exists()
+        assert not (jy_root / "root_meta_info.json").exists(), "失败不得注册正式草稿"
+        assert not list(jy_root.glob(".AutoVideo_t1.tmp_*")), "临时目录已清理"
+
+    def test_replace_failure_leaves_no_registration(
+        self, tmp_path: Path, jy_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import draft_ops.draft_publisher as dp
+
+        staging = _make_staging(tmp_path)
+        created: list[Path] = []
+        real_replace = os.replace
+
+        def factory(parent: Path, prefix: str) -> Path:
+            d = dp._default_tmp_dir_factory(parent, prefix)
+            created.append(d)
+            return d
+
+        def flaky_replace(src, dst):
+            if Path(src) == created[0]:
+                raise OSError("replace failed")
+            return real_replace(src, dst)
+
+        monkeypatch.setattr(dp.os, "replace", flaky_replace)
+        with pytest.raises(OSError, match="replace failed"):
+            publish_draft(
+                staging,
+                thread_id="t1",
+                proc_checker=lambda: False,
+                tmp_dir_factory=factory,
+            )
+        assert not official_draft_dir(jy_root, "t1").exists()
+        assert not (jy_root / "root_meta_info.json").exists()
+        assert not created[0].exists(), "失败后临时目录可清理"
+
+    @pytest.mark.parametrize("cleanup_error", [OSError("cleanup failed"), SystemExit(1)])
+    def test_cleanup_error_is_logged_and_never_masks_main_exception(
+        self,
+        tmp_path: Path,
+        jy_root: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        caplog: pytest.LogCaptureFixture,
+        cleanup_error: BaseException,
+    ) -> None:
+        import draft_ops.draft_publisher as dp
+
+        staging = _make_staging(tmp_path)
+        boom = OSError("copy failed")
+        created: list[Path] = []
+
+        def factory(parent: Path, prefix: str) -> Path:
+            d = dp._default_tmp_dir_factory(parent, prefix)
+            created.append(d)
+            return d
+
+        def fail_copy(src, dst):
+            raise boom
+
+        def fail_cleanup(path, **kwargs):
+            raise cleanup_error
+
+        monkeypatch.setattr(dp, "_copy_tree", fail_copy)
+        monkeypatch.setattr(dp.shutil, "rmtree", fail_cleanup)
+        with caplog.at_level("WARNING"):
+            with pytest.raises(OSError) as ei:
+                publish_draft(
+                    staging,
+                    thread_id="t1",
+                    proc_checker=lambda: False,
+                    tmp_dir_factory=factory,
+                )
+        assert ei.value is boom, "主异常不得被清理异常(含 SystemExit)替换"
+        assert "残留登记" in caplog.text
+        assert "main_exception=OSError" in caplog.text
+        reason = (
+            "cleanup_guard_exit"
+            if isinstance(cleanup_error, SystemExit)
+            else "cleanup_failed"
+        )
+        assert reason in caplog.text
+        assert jy_root.resolve().as_posix() not in caplog.text, "日志不得含完整用户路径"
+        # 残留目录唯一可识别,且带本项目标记文件供后续受控清理核验
+        assert created[0].is_dir()
+        marker = created[0] / ".autovideo_publish_residue.json"
+        assert marker.is_file()
+        assert json.loads(marker.read_text(encoding="utf-8"))["thread_id"] == "t1"
+
+    def test_main_flow_system_exit_is_not_swallowed(
+        self, tmp_path: Path, jy_root: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import draft_ops.draft_publisher as dp
+
+        staging = _make_staging(tmp_path)
+        created: list[Path] = []
+
+        def factory(parent: Path, prefix: str) -> Path:
+            d = dp._default_tmp_dir_factory(parent, prefix)
+            created.append(d)
+            return d
+
+        def guard_exit(src, dst):
+            raise SystemExit(1)
+
+        monkeypatch.setattr(dp, "_copy_tree", guard_exit)
+        with pytest.raises(SystemExit):
+            publish_draft(
+                staging,
+                thread_id="t1",
+                proc_checker=lambda: False,
+                tmp_dir_factory=factory,
+            )
+        assert not (jy_root / "root_meta_info.json").exists()
+        assert created[0].is_dir(), "SystemExit 主流程不走普通清理(残留待受控识别)"
+
 
 # ---------------------------------------------------------------------------
 # node_05 接线
@@ -416,6 +585,32 @@ class TestNode05PublishWiring:
         assert any(t.startswith("draft.publish_failed:") for t in out["status_log"])
         # staging 双文件仍在
         assert (staging / "draft_content.json").is_file()
+
+    def test_publish_system_exit_is_not_swallowed(
+        self,
+        tmp_path: Path,
+        jy_root: Path,
+        publish_on: None,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """第15期 P0-1:节点层不吞 BaseException,runner 的 SystemExit 观测保持有效。"""
+        import draft_ops.draft_publisher as dp
+        from draft_ops.atomic_writer import safe_write_draft
+        from draft_ops.encryption_detector import DraftStatus
+        from nodes.node_05_generate_draft import generate_initial_jianying_draft
+
+        def guard_exit(*args, **kwargs):
+            raise SystemExit(1)
+
+        monkeypatch.setattr(dp, "publish_draft", guard_exit)
+        with pytest.raises(SystemExit):
+            generate_initial_jianying_draft(
+                self._state(tmp_path),
+                tmp_path / "staging",
+                encrypt_detector=lambda d: DraftStatus.PLAINTEXT,
+                writer=lambda d, c: safe_write_draft(d, c),
+            )
+        assert not (jy_root / "root_meta_info.json").exists()
 
     def test_publish_disabled_keeps_legacy_behavior(
         self, tmp_path: Path, jy_root: Path, monkeypatch: pytest.MonkeyPatch

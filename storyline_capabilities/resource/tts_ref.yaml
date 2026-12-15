@@ -19,7 +19,7 @@ providers:
     env_var_overrides: {}
     params_schema:
       voice:
-        type: "str"
+        type: "string"
         enum:
           - "清亮男声"
           - "磁性男声"
@@ -34,7 +34,7 @@ providers:
           - "英语女王"
         description: "剪映朗读音色(热门列表节选)"
       speed:
-        type: "float"
+        type: "number"
         range: [0.5, 2.0]
         description: "语速倍率(ffmpeg atempo 链实现)"
 
@@ -47,22 +47,22 @@ providers:
       base_url: "TTS_MINIMAX_BASE_URL"
     params_schema:
       model:
-        type: "str"
+        type: "string"
         enum: ["speech-02-hd", "speech-02-turbo", "speech-01-hd"]
         description: "TTS 模型"
       voice:
-        type: "str"
+        type: "string"
         enum:
           - "Chinese (Mandarin)_Gentleman"
           - "female-shaonv-jingpin"
           - "male-qn-jingying"
         description: "音色"
       emotion:
-        type: "str"
+        type: "string"
         enum: ["angry", "happy", "sad", "neutral"]
         description: "情感"
       speed:
-        type: "float"
+        type: "number"
         range: [0.5, 2.0]
         description: "语速倍率"
 
@@ -77,14 +77,14 @@ providers:
       cluster: "TTS_BYTEDANCE_CLUSTER"
     params_schema:
       voice_type:
-        type: "str"
+        type: "string"
         enum: ["BV700_streaming", "BV001_streaming", "BV002_streaming"]
         description: "音色"
       encoding:
-        type: "str"
+        type: "string"
         enum: ["wav", "mp3", "pcm"]
       speed_ratio:
-        type: "float"
+        type: "number"
         range: [0.5, 2.0]
 
   302:
@@ -96,10 +96,10 @@ providers:
       base_url: "TTS_302_BASE_URL"
     params_schema:
       model:
-        type: "str"
+        type: "string"
         enum: ["speech-02-hd"]
       voice:
-        type: "str"
+        type: "string"
         enum: ["female-shaonv-jingpin"]
 
 

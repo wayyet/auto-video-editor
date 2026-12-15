@@ -23,13 +23,14 @@ import { LAYOUT_ALGORITHM_VERSION } from "./workflow_layout.mjs";
 // 常量
 // ---------------------------------------------------------------------------
 
-/** 节点七态(§4.1)。skipped 仅在运行终态后对"未执行"节点给出。 */
+/** 节点八态(§4.1 + 第15期 P0-2 interrupted)。skipped 仅在运行终态后对"未执行"节点给出。 */
 export const NODE_STATUS = Object.freeze({
   IDLE: "idle",
   RUNNING: "running",
   DONE: "done",
   WAITING: "waiting",
   RETRYING: "retrying",
+  INTERRUPTED: "interrupted",
   FAILED: "failed",
   SKIPPED: "skipped",
 });
@@ -40,6 +41,7 @@ const NODE_STATUS_LABELS = Object.freeze({
   done: "已完成",
   waiting: "等待人工/网页操作",
   retrying: "重试中",
+  interrupted: "本轮中断",
   failed: "失败",
   skipped: "未参与",
 });
@@ -154,9 +156,30 @@ function ensureNode(state, id) {
       waitingDetail: null,
       resumed: false,
       lastProgress: null,
+      interruptedAt: null,       // 第15期 P0-2:本轮中断的证据,恢复时清空
+      interruptedReason: null,   // run.interrupted / run.failed / ...
     };
   }
   return state.nodes[id];
+}
+
+/**
+ * 第15期 P0-2:按 runner 在暂停/终态边界算出的 ``detail.unfinished_nodes``
+ * 收敛活动节点。只改仍处于 running/retrying 的节点,不覆盖 done/failed/waiting,
+ * 不把旧 attempt 成功当作新 attempt 成功;旧事件无该字段时完全不动作(兼容历史)。
+ */
+function convergeUnfinished(state, payload, at, reason) {
+  const list = payload.detail?.unfinished_nodes;
+  if (!Array.isArray(list)) return;
+  for (const item of list) {
+    if (!item || typeof item.node_id !== "string" || !item.node_id) continue;
+    const n = ensureNode(state, item.node_id);
+    if (n.status !== NODE_STATUS.RUNNING && n.status !== NODE_STATUS.RETRYING) continue;
+    n.status = NODE_STATUS.INTERRUPTED;
+    n.attempt = Number(item.attempt) || n.attempt || 1;
+    n.interruptedAt = at;
+    n.interruptedReason = reason;
+  }
 }
 
 /**
@@ -198,6 +221,11 @@ export function applyEvent(state, event) {
       state.run.state = RUN_STATE.FAILED;
     } else if (type === "run.cancelled") {
       state.run.state = payload.summary?.accepted ? RUN_STATE.CANCELLING : RUN_STATE.CANCELLED;
+    }
+    // 第15期 P0-2:暂停/终态事件统一收敛活动节点,终态后不留永久 running。
+    if (type === "run.interrupted" || type === "run.completed"
+      || type === "run.failed" || type === "run.cancelled") {
+      convergeUnfinished(state, payload, at, type);
     }
     return { applied: true, state };
   }
@@ -248,6 +276,8 @@ export function applyEvent(state, event) {
         n.lastError = null;
         n.businessOutcome = null;
         n.businessDetail = null;
+        n.interruptedAt = null;
+        n.interruptedReason = null;
         break;
       case "node.retrying":
         n.status = "retrying";
@@ -263,6 +293,8 @@ export function applyEvent(state, event) {
         n.waitingDetail = null;
         n.businessOutcome = null;
         n.businessDetail = null;
+        n.interruptedAt = null;
+        n.interruptedReason = null;
         break;
       case "node.progress":
         n.lastProgress = payload.summary || null;
@@ -301,7 +333,8 @@ export function applyEvent(state, event) {
   return { applied: true, state };
 }
 
-/** 运行终态后,把"启用了但从未执行"的节点标记 skipped(§4.1:执行状态确定后才弱化)。 */
+/** 运行终态后,把"启用了但从未执行"的节点标记 skipped(§4.1:执行状态确定后才弱化)。
+ *  第15期 P0-2:interrupted 节点已存在,不会被改为 skipped(中断不等于未参与)。 */
 export function finalizeSkipped(state, schemaNodes) {
   const terminal = state.run.state === RUN_STATE.COMPLETED || state.run.state === RUN_STATE.FAILED;
   if (!terminal) return 0;
@@ -313,6 +346,7 @@ export function finalizeSkipped(state, schemaNodes) {
         id: n.id, status: "skipped", attempt: 0, startedAt: null, durationMs: null,
         durations: [], lastError: null, waitingKind: null, waitingDetail: null,
         resumed: false, lastProgress: null,
+        interruptedAt: null, interruptedReason: null,
       };
       marked += 1;
     }
@@ -326,7 +360,10 @@ export function finalizeSkipped(state, schemaNodes) {
 
 /** 进度概览(§4:不得用百分比;按状态计数)。 */
 export function computeCounts(state) {
-  const counts = { running: 0, done: 0, waiting: 0, retrying: 0, failed: 0, skipped: 0, idle: 0, touched: 0 };
+  const counts = {
+    running: 0, done: 0, waiting: 0, retrying: 0, interrupted: 0,
+    failed: 0, skipped: 0, idle: 0, touched: 0,
+  };
   for (const n of Object.values(state.nodes)) {
     if (counts[n.status] !== undefined) counts[n.status] += 1;
     if (n.status !== "idle" && n.status !== "skipped") counts.touched += 1;
@@ -334,10 +371,11 @@ export function computeCounts(state) {
   return counts;
 }
 
-/** 当前活动节点(可能多个 —— 并行超步,§11.2)。 */
+/** 当前活动节点(可能多个 —— 并行超步,§11.2)。
+ *  第15期 P0-2:interrupted 不是活动状态,不计入"执行中"。 */
 export function activeNodeIds(state) {
   return Object.values(state.nodes)
-    .filter((n) => n.status === "running" || n.status === "retrying")
+    .filter((n) => n.status === NODE_STATUS.RUNNING || n.status === NODE_STATUS.RETRYING)
     .map((n) => n.id);
 }
 
@@ -354,8 +392,9 @@ export function activeNodeIds(state) {
  */
 export function edgeStates(schemaEdges, state) {
   const statusOf = (id) => (state.nodes[id] ? state.nodes[id].status : "idle");
+  // 第15期 P0-2:interrupted 属于 touched(确实执行过),但不属于 active。
   const touched = (id) => statusOf(id) !== "idle" && statusOf(id) !== "skipped";
-  const isActive = (id) => statusOf(id) === "running" || statusOf(id) === "retrying";
+  const isActive = (id) => statusOf(id) === NODE_STATUS.RUNNING || statusOf(id) === NODE_STATUS.RETRYING;
   const runCompleted = !!(state.run && state.run.state === RUN_STATE.COMPLETED);
   const traversed = new Set();
   const active = new Set();

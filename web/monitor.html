@@ -93,6 +93,7 @@
     .st.business-warning{ color:var(--chip-wait-text); border-color:var(--st-wait); }
     .st.waiting{ color:var(--chip-wait-text); border-color:var(--st-wait); }
     .st.retrying{ color:var(--chip-wait-text); border-color:var(--st-retry); }
+    .st.interrupted{ color:var(--chip-wait-text); border-color:var(--st-retry); }
     .st.failed{ color:var(--chip-fail-text); border-color:var(--st-fail); }
     .hint{ color:var(--muted); font-size:11px; margin:8px 10px; }
     #nodeEmpty{ color:var(--muted); font-style:italic; font-size:11px; margin:8px 10px; }
@@ -264,7 +265,8 @@
     function renderCounts() {
       const c = computeCounts(monitor);
       counts.textContent = Object.keys(monitor.nodes).length
-        ? `完成 ${c.done} · 执行中 ${c.running} · 等待 ${c.waiting} · 失败 ${c.failed}` : "";
+        ? `完成 ${c.done} · 执行中 ${c.running} · 等待 ${c.waiting} · 失败 ${c.failed}`
+          + (c.interrupted ? ` · 本轮中断 ${c.interrupted}` : "") : "";
     }
     function renderNodes() {
       const ids = Object.keys(monitor.nodes);

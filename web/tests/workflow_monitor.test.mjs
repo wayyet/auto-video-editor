@@ -476,3 +476,86 @@ test("computeNodeOrder 异常入参:返回空 Map(面板回退字母序)", () =>
   assert.equal(computeNodeOrder({ nodes: "nope" }).size, 0);
   assert.equal(computeNodeOrder({ nodes: [], edges: [] }).size, 0);
 });
+
+// ---------------------------------------------------------------------------
+// 第15期 P0-2:并行节点中断状态对账
+// ---------------------------------------------------------------------------
+test("run.interrupted 收敛 unfinished_nodes,不动 done/waiting,不伪造成功", () => {
+  const s = createMonitorState();
+  applyEvent(s, ev("run.started", { id: 1 }));
+  applyEvent(s, ev("node.started", { id: 2, node_id: "parallel_a", attempt: 1 }));
+  applyEvent(s, ev("node.succeeded", { id: 3, node_id: "parallel_a", payload: { duration_ms: 100 } }));
+  applyEvent(s, ev("node.started", { id: 4, node_id: "parallel_b", attempt: 2 }));
+  applyEvent(s, ev("node.started", { id: 5, node_id: "login_gate", attempt: 1 }));
+  applyEvent(s, ev("node.waiting_input", { id: 6, node_id: "login_gate" }));
+  applyEvent(s, ev("run.interrupted", {
+    id: 7,
+    payload: {
+      reason: "等待人工操作(login_gate)",
+      detail: { node_id: "login_gate", interrupt_count: 1, unfinished_nodes: [{ node_id: "parallel_b", attempt: 2 }] },
+    },
+  }));
+  assert.equal(s.nodes.parallel_b.status, NODE_STATUS.INTERRUPTED);
+  assert.equal(s.nodes.parallel_b.attempt, 2);
+  assert.equal(s.nodes.parallel_b.interruptedReason, "run.interrupted");
+  assert.equal(s.nodes.parallel_a.status, NODE_STATUS.DONE, "已成功兄弟节点不得误标中断");
+  assert.equal(s.nodes.parallel_a.durations.length, 1, "旧 attempt 历史耗时保留");
+  assert.equal(s.nodes.login_gate.status, NODE_STATUS.WAITING);
+  assert.deepEqual(nodeStatusPresentation(NODE_STATUS.INTERRUPTED), { label: "本轮中断", warning: false });
+  assert.equal(s.run.state, RUN_STATE.WAITING_HUMAN);
+  assert.deepEqual(activeNodeIds(s), [], "interrupted 不计入执行中");
+  assert.equal(computeCounts(s).running, 0);
+  assert.equal(computeCounts(s).interrupted, 1);
+  assert.equal(computeCounts(s).done, 1);
+});
+
+test("旧 run.interrupted 无 unfinished_nodes 时兼容:不把节点解释为中断", () => {
+  const s = createMonitorState();
+  applyEvent(s, ev("node.started", { id: 1, node_id: "a" }));
+  applyEvent(s, ev("run.interrupted", { id: 2 }));
+  assert.equal(s.nodes.a.status, NODE_STATUS.RUNNING);
+  assert.deepEqual(activeNodeIds(s), ["a"]);
+});
+
+test("run 终态(completed/failed/cancelled)收敛活动节点,恢复可切回 running", () => {
+  for (const terminal of ["run.completed", "run.failed", "run.cancelled"]) {
+    const s = createMonitorState();
+    applyEvent(s, ev("node.started", { id: 1, node_id: "orphan", attempt: 3 }));
+    applyEvent(s, ev(terminal, {
+      id: 2,
+      payload: { detail: { unfinished_nodes: [{ node_id: "orphan", attempt: 3 }] } },
+    }));
+    assert.equal(s.nodes.orphan.status, NODE_STATUS.INTERRUPTED, `${terminal} 后不得残留 running`);
+    assert.deepEqual(activeNodeIds(s), []);
+    const skipped = finalizeSkipped(s, [{ id: "orphan", kind: "task", enabled: true }]);
+    assert.equal(skipped, 0, "interrupted 节点不被标成 skipped");
+    assert.equal(s.nodes.orphan.status, NODE_STATUS.INTERRUPTED);
+    // 真实恢复/重试:状态切回 running,中断证据清空,历史不清空
+    applyEvent(s, ev("node.resumed", { id: 3, node_id: "orphan", attempt: 3 }));
+    assert.equal(s.nodes.orphan.status, NODE_STATUS.RUNNING);
+    assert.equal(s.nodes.orphan.interruptedReason, null);
+    assert.deepEqual(activeNodeIds(s), ["orphan"]);
+  }
+});
+
+test("interrupted 的边投影:touched 但不 active;重放去重后状态一致", () => {
+  const s = createMonitorState();
+  const schemaEdges = [{ id: "a->b", from: "a", to: "b" }];
+  applyEvent(s, ev("node.started", { id: 1, node_id: "a" }));
+  applyEvent(s, ev("node.started", { id: 2, node_id: "b" }));
+  applyEvent(s, ev("run.interrupted", {
+    id: 3,
+    payload: { detail: { unfinished_nodes: [{ node_id: "b", attempt: 1 }] } },
+  }));
+  const projected = edgeStates(schemaEdges, s);
+  assert.equal(projected.traversed.has("a->b"), true, "中断节点确曾执行,边仍点亮");
+  assert.equal(projected.active.has("a->b"), false, "中断节点不再是活动边");
+  // SSE 重连补发同一 event id:不得把 interrupted 打回别的状态
+  const replay = applyEvent(s, ev("run.interrupted", {
+    id: 3,
+    payload: { detail: { unfinished_nodes: [{ node_id: "b", attempt: 1 }] } },
+  }));
+  assert.equal(replay.applied, false);
+  assert.equal(s.nodes.b.status, NODE_STATUS.INTERRUPTED);
+  assert.equal(computeCounts(s).interrupted, 1);
+});

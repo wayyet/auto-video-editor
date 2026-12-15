@@ -517,3 +517,85 @@ async def test_resume_input_emits_run_resumed_first() -> None:
 async def test_missing_thread_id_rejected() -> None:
     with pytest.raises(ValueError, match="thread_id"):
         await run_with_events(_retry_graph(), {"n": 0}, {"configurable": {}})
+
+
+# ---------------------------------------------------------------------------
+# 9. 第15期 P0-2:并行节点中断事件对账(事故拓扑复现)
+# ---------------------------------------------------------------------------
+def _parallel_interrupt_graph() -> Any:
+    """两个并行兄弟节点 + 同一调度前沿的 interrupt 节点(最小 LangGraph 探针)。
+
+    探针实测(langgraph 1.2.9):首轮 gate 的 tasks.end.interrupts 可能早于某个
+    兄弟节点的 tasks.end.result 到达;resume 时三者都会重新输出 tasks.start,
+    task id 与首轮一致,但只有 gate 有 task end。
+    """
+
+    def node_a(state: dict) -> dict:
+        return {"seen": ["parallel_a"]}
+
+    def node_b(state: dict) -> dict:
+        return {"seen": ["parallel_b"]}
+
+    def node_gate(state: dict) -> dict:
+        interrupt({"checkpoint": "probe-cp"})
+        return {"seen": ["login_gate"]}
+
+    g = StateGraph(ProbeState)
+    for name, fn in (
+        ("parallel_a", node_a),
+        ("parallel_b", node_b),
+        ("login_gate", node_gate),
+    ):
+        g.add_node(name, fn)
+        g.add_edge(START, name)
+        g.add_edge(name, END)
+    return g.compile(checkpointer=InMemorySaver())
+
+
+async def test_parallel_interrupt_reconciles_unfinished_nodes(
+    isolated_postgres_db, monkeypatch
+) -> None:
+    _isolate_event_store(monkeypatch, isolated_postgres_db())
+    g = _parallel_interrupt_graph()
+    config = {"configurable": {"thread_id": "t-parallel-int"}}
+
+    first: list[dict] = []
+    await run_with_events(g, {"go": True}, config, on_event=first.append)
+    interrupted = _by_type(first, "run.interrupted")
+    assert len(interrupted) == 1
+    assert first[-1]["event_type"] == "run.interrupted", "暂停边界才发最终中断事件"
+    detail = interrupted[0]["payload"]["detail"]
+    assert detail["node_id"] == "login_gate"
+    assert detail["unfinished_nodes"] == [], (
+        "interrupt 到达时仍活动的兄弟节点随后成功结束,不得被误标为中断"
+    )
+    assert {e["node_id"] for e in _by_type(first, "node.succeeded")} == {
+        "parallel_a", "parallel_b"
+    }
+    assert not _by_type(first, "run.completed")
+    # 协议复用 payload.detail 白名单:SSE 帧可携带该可选字段
+    assert "unfinished_nodes" in to_sse_frame(interrupted[0])
+
+    second: list[dict] = []
+    await run_with_events(g, Command(resume="ok"), config, on_event=second.append)
+    assert second[0]["event_type"] == "run.resumed"
+    # checkpoint 复用已成功的兄弟节点:不伪造 node.started / attempt 2
+    assert not _by_type(second, "node.started")
+    assert not _by_type(second, "node.retrying")
+    assert [e["node_id"] for e in _by_type(second, "node.resumed")] == ["login_gate"]
+    assert _by_type(second, "node.succeeded")[0]["node_id"] == "login_gate"
+    completed = _by_type(second, "run.completed")[0]
+    replayed = completed["payload"]["detail"].get("replayed_nodes") or []
+    assert {item["node_id"] for item in replayed} == {"parallel_a", "parallel_b"}, (
+        "checkpoint 结果复用必须有可追溯证据,不能靠旧成功事件推断"
+    )
+    assert all(isinstance(item["attempt"], int) for item in replayed)
+
+    # PG 游标跨 resume 递增;回放事件序列不产生未终结 attempt
+    from monitoring.workflow_event_store import fetch_events_after
+
+    all_events = fetch_events_after("t-parallel-int", last_id=0, limit=1000)
+    ids = [e["id"] for e in all_events]
+    assert ids == sorted(ids) and len(ids) == len(set(ids))
+    assert len(all_events) == len(first) + len(second)
+    assert all_events[len(first) - 1]["event_type"] == "run.interrupted"

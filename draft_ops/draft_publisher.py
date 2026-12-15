@@ -32,6 +32,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import shutil
 import subprocess
@@ -53,8 +54,15 @@ from draft_ops.jianying_registry import (
     register_draft,
 )
 
+logger = logging.getLogger(__name__)
+
 #: 与 safe_write_guard.check_jianying_not_running 同签名:True = 剪映在跑
 ProcChecker = Callable[[], bool]
+#: 首次发布临时目录创建点(可注入,便于单测);入参 = 同卷父目录 + 唯一前缀
+TmpDirFactory = Callable[[Path, str], Path]
+
+#: 清理失败时写入残留目录的项目标记;后续受控清理必须核对该文件
+_RESIDUE_MARKER = ".autovideo_publish_residue.json"
 
 
 class DraftPublishError(Exception):
@@ -63,6 +71,81 @@ class DraftPublishError(Exception):
     def __init__(self, reason: str) -> None:
         super().__init__(reason)
         self.reason = reason
+
+
+def _default_tmp_dir_factory(parent: Path, prefix: str) -> Path:
+    """生产默认:在正式目录同卷父目录下直接创建唯一空目录(不创建再删除占位文件)。"""
+    return Path(tempfile.mkdtemp(dir=parent, prefix=prefix))
+
+
+def _register_residue(
+    path: Path,
+    *,
+    thread_id: str,
+    stage: str,
+    main_exc: BaseException,
+    cleanup_exc: BaseException,
+) -> None:
+    """登记无法安全删除的临时目录;日志与标记文件都不含完整用户路径。"""
+    reason = (
+        "cleanup_guard_exit" if isinstance(cleanup_exc, SystemExit) else "cleanup_failed"
+    )
+    logger.warning(
+        "草稿发布临时目录残留登记: thread_id=%s tmp_basename=%s stage=%s "
+        "main_exception=%s cleanup_exception=%s reason=%s",
+        thread_id,
+        path.name,
+        stage,
+        type(main_exc).__name__,
+        type(cleanup_exc).__name__,
+        reason,
+    )
+    try:
+        if path.is_dir():
+            (path / _RESIDUE_MARKER).write_text(
+                json.dumps(
+                    {
+                        "thread_id": thread_id,
+                        "tmp_dir": path.name,
+                        "stage": stage,
+                        "main_exception": type(main_exc).__name__,
+                        "cleanup_exception": type(cleanup_exc).__name__,
+                        "reason": reason,
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                ),
+                encoding="utf-8",
+            )
+    except BaseException:  # noqa: BLE001 — 登记本身失败只能忽略,不得覆盖主异常
+        logger.warning(
+            "草稿发布残留标记写入失败: thread_id=%s tmp_basename=%s",
+            thread_id,
+            path.name,
+        )
+
+
+def _cleanup_temp_artifact(
+    path: Path, *, thread_id: str, stage: str, main_exc: BaseException
+) -> None:
+    """次级清理:best-effort;任何清理异常(含护栏 SystemExit)只登记、不覆盖主异常。
+
+    ``except BaseException`` 仅限此处窄作用域,不扩展到发布主流程 —— 主流程的
+    SystemExit / KeyboardInterrupt 仍按现有语义向上抛出。
+    """
+    try:
+        if path.is_dir():
+            shutil.rmtree(path)
+        elif path.exists():
+            os.remove(path)
+    except BaseException as cleanup_exc:  # noqa: BLE001
+        _register_residue(
+            path,
+            thread_id=thread_id,
+            stage=stage,
+            main_exc=main_exc,
+            cleanup_exc=cleanup_exc,
+        )
 
 
 def _default_proc_checker() -> bool:
@@ -119,7 +202,7 @@ def _verify_published(target: Path, staging_content_obj: dict[str, Any]) -> None
         raise DraftPublishError("发布后校验失败:正式目录双文件不一致")
 
 
-def _write_payload(target: Path, payload_obj: dict[str, Any]) -> None:
+def _write_payload(target: Path, payload_obj: dict[str, Any], *, thread_id: str) -> None:
     """把(可能已转换的)payload 原子双写进正式目录,覆盖 copytree 产物。"""
     serialized = json.dumps(payload_obj, ensure_ascii=False, separators=(",", ":"))
     for name in ("draft_content.json", "draft_info.json"):
@@ -132,17 +215,19 @@ def _write_payload(target: Path, payload_obj: dict[str, Any]) -> None:
                 f.flush()
                 os.fsync(f.fileno())
             os.replace(tmp, p)
-        except Exception:
-            if tmp.exists():
-                try:
-                    os.remove(tmp)
-                except OSError:
-                    pass
+        except Exception as exc:
+            _cleanup_temp_artifact(
+                tmp, thread_id=thread_id, stage="payload_write", main_exc=exc
+            )
             raise
 
 
 def _materialize_payload(
-    target: Path, native_obj: dict[str, Any], sidecar_obj: dict[str, Any] | None
+    target: Path,
+    native_obj: dict[str, Any],
+    sidecar_obj: dict[str, Any] | None,
+    *,
+    thread_id: str,
 ) -> None:
     """staging 为 storyline 旧格式时,把转换产物(双文件+sidecar)落进正式目录。"""
     if sidecar_obj is not None:
@@ -150,7 +235,7 @@ def _materialize_payload(
             write_sidecar(target, sidecar_obj)
         except Exception:  # noqa: BLE001 — sidecar 是元数据存档,失败不阻断发布
             pass
-    _write_payload(target, native_obj)
+    _write_payload(target, native_obj, thread_id=thread_id)
 
 
 def _generate_cover(target: Path, payload_obj: dict[str, Any]) -> bool:
@@ -191,6 +276,7 @@ def publish_draft(
     proc_checker: ProcChecker | None = None,
     fail_on_running: bool | None = None,
     root: Path | None = None,
+    tmp_dir_factory: TmpDirFactory | None = None,
 ) -> dict[str, Any]:
     """把 staging 草稿发布为剪映草稿库中的正式草稿并注册(幂等)。
 
@@ -202,6 +288,8 @@ def publish_draft(
         fail_on_running: 剪映在跑时是否拒绝;缺省读
             ``config.JY_PUBLISH_FAIL_ON_JIANYING_RUNNING``。
         root: 草稿库根目录(可注入;缺省 ``config.JIANYING_DRAFT_ROOT``)。
+        tmp_dir_factory: 首次发布的同盘临时目录创建点(可注入;缺省
+            ``tempfile.mkdtemp(dir=target.parent, prefix=...)``)。
 
     Returns:
         ``{"ok": True, "published_dir": str, "draft_content_path": str,
@@ -256,21 +344,28 @@ def publish_draft(
         # 重发布:就地覆盖(幂等;复制非原子,但 verify 兜底)
         _copy_tree(staging_dir, target)
         if native_obj is not content_obj:
-            _materialize_payload(target, native_obj, sidecar_obj)
+            _materialize_payload(target, native_obj, sidecar_obj, thread_id=thread_id)
     else:
-        # 首次发布:同盘临时目录复制 → os.replace 原子出现,剪映首页不会看到半成品
+        # 首次发布:同盘临时目录复制 → os.replace 原子出现,剪映首页不会看到半成品。
+        # mkdtemp 直接创建唯一空目录,不再 mkstemp 建文件后 os.remove 腾路径 ——
+        # 那次删除落在剪映草稿库目录,会触发外部 safe-delete 护栏(SystemExit),
+        # 而 SystemExit 不进 except Exception,发布降级路径会被绕过。
+        # prefix 含 target.name(AutoVideo_<thread_id>)+ 随机后缀,可识别且不会被
+        # 剪映注册索引当作正式草稿。
         target.parent.mkdir(parents=True, exist_ok=True)
-        fd, tmp_name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.tmp_")
-        os.close(fd)
-        tmp_dir = Path(tmp_name)
+        factory = tmp_dir_factory or _default_tmp_dir_factory
+        tmp_dir = Path(factory(target.parent, f".{target.name}.tmp_"))
         try:
-            os.remove(tmp_dir)  # mkstemp 生成的是文件;要的是同盘空目录名
             _copy_tree(staging_dir, tmp_dir)
             if native_obj is not content_obj:
-                _materialize_payload(tmp_dir, native_obj, sidecar_obj)
+                _materialize_payload(
+                    tmp_dir, native_obj, sidecar_obj, thread_id=thread_id
+                )
             os.replace(tmp_dir, target)
-        except Exception:
-            shutil.rmtree(tmp_dir, ignore_errors=True)
+        except Exception as exc:
+            _cleanup_temp_artifact(
+                tmp_dir, thread_id=thread_id, stage="first_publish", main_exc=exc
+            )
             raise
 
     # 封面 best-effort(注册前生成,registry 的 draft_cover 字段才能引用到)

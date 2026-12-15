@@ -66,25 +66,116 @@ def _get_provider(name: str) -> Optional[TTSProviderConfig]:
 
 
 # ---------------------------------------------------------------------------
-# LLM 推断 TTS 参数(vendored logic)
+# LLM 推断 TTS 参数(vendored logic + 第15期 P1-1 schema 加固)
 # ---------------------------------------------------------------------------
+def _build_param_properties(schema: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """provider YAML 规则 → 完整 Draft-07 properties(类型 / enum / range / description)。
+
+    ``params_schema`` 的 type 已由 ``tts_runner`` 在配置加载边界规范化;
+    这里不再臆造 required(供应商未声明必填)。
+    """
+    out: dict[str, dict[str, Any]] = {}
+    for key, rule in schema.items():
+        if not isinstance(rule, dict):
+            continue
+        prop: dict[str, Any] = {"type": str(rule.get("type") or "string")}
+        enum = rule.get("enum")
+        if isinstance(enum, list) and enum:
+            prop["enum"] = list(enum)
+        rng = rule.get("range")
+        if (
+            isinstance(rng, list)
+            and len(rng) == 2
+            and prop["type"] in ("number", "integer")
+        ):
+            prop["minimum"], prop["maximum"] = rng[0], rng[1]
+        description = rule.get("description")
+        if isinstance(description, str) and description:
+            prop["description"] = description
+        out[key] = prop
+    return out
+
+
+def _matches_param_type(value: Any, json_type: str) -> bool:
+    if json_type == "string":
+        return isinstance(value, str)
+    if json_type == "number":
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if json_type == "integer":
+        return isinstance(value, int) and not isinstance(value, bool)
+    if json_type == "boolean":
+        return isinstance(value, bool)
+    if json_type == "object":
+        return isinstance(value, dict)
+    if json_type == "array":
+        return isinstance(value, list)
+    if json_type == "null":
+        return value is None
+    return False
+
+
+def _validate_inferred_params(
+    raw: dict[str, Any], schema: dict[str, Any]
+) -> tuple[dict[str, Any], list[str]]:
+    """按规范化 schema 校验推断值;未知字段丢弃,违规值丢弃并给出脱敏原因键。"""
+    out: dict[str, Any] = {}
+    rejected: list[str] = []
+    for key, rule in schema.items():
+        if not isinstance(rule, dict) or key not in raw:
+            continue
+        value = raw[key]
+        json_type = str(rule.get("type") or "string")
+        if not _matches_param_type(value, json_type):
+            rejected.append(f"{key}:type")
+            continue
+        enum = rule.get("enum")
+        if isinstance(enum, list) and enum and value not in enum:
+            rejected.append(f"{key}:enum")
+            continue
+        rng = rule.get("range")
+        if (
+            isinstance(rng, list)
+            and len(rng) == 2
+            and json_type in ("number", "integer")
+            and not rng[0] <= value <= rng[1]
+        ):
+            rejected.append(f"{key}:range")
+            continue
+        out[key] = value
+    return out, rejected
+
+
 def _infer_tts_params(
     *,
     provider_name: str,
     provider_cfg: TTSProviderConfig,
     user_request: str,
     client: Optional[LLMClient],
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], Optional[str]]:
     """LLM 从 user_request + provider params_schema 推断 TTS 参数。
 
-    与 vendored ``GenerateVoiceoverNode._infer_tts_params_with_llm`` 对齐:
-    - schema 空 → 直接返回 ``{}``
-    - LLM 失败 / parse 失败 → 返回 ``{}``
-    - 不抛(plan §4.4)。
+    Returns:
+        ``(参数, 降级原因)``;成功时降级原因为 ``None``。不抛(plan §4.4),
+        但降级原因必须可观察 —— 不能把 schema_invalid 伪装成模型无结果。
     """
     schema = provider_cfg.params_schema or {}
     if not schema:
-        return {}
+        return {}, "no_schema"
+
+    properties = _build_param_properties(schema)
+    gate_schema: dict[str, Any] = {"type": "object", "properties": properties}
+    try:
+        # 进入 Gate 前的最后一道 Draft-07 校验(与 Gate 的 check_schema 同口径)。
+        from agent_gate.validate import check_schema
+
+        check_schema(gate_schema)
+    except (ImportError, ValueError) as e:  # InvalidSchema 是 ValueError 子类
+        logger.warning(
+            "TTS provider %s 参数 schema 非法,跳过 LLM 推断: %s",
+            provider_name,
+            type(e).__name__,
+        )
+        return {}, "invalid_provider_schema"
 
     sys_p = render_prompt("generate_voiceover", "system", lang="zh")
     user_p = render_prompt(
@@ -99,31 +190,26 @@ def _infer_tts_params(
         raw = chat_json(
             system_prompt=sys_p,
             user_prompt=user_p,
-            schema={
-                "type": "object",
-                "properties": {
-                    k: {"type": v.get("type", "string") if isinstance(v, dict) else "string"}
-                    for k, v in schema.items()
-                },
-            },
+            schema=gate_schema,
             client=client,
         )
     except Exception as e:  # noqa: BLE001
-        logger.warning(f"LLM infer_tts_params failed: {e!r}")
-        return {}
+        logger.warning("LLM infer_tts_params failed: %s", type(e).__name__)
+        return {}, "llm_inference_failed"
 
     if not isinstance(raw, dict):
-        return {}
+        return {}, "llm_result_not_object"
 
-    # schema 白名单 + 类型约束(简化版,严格模式在 RealTTSClient 里再做)
-    out: dict[str, Any] = {}
-    for k, rule in schema.items():
-        if not isinstance(rule, dict):
-            continue
-        if k not in raw:
-            continue
-        out[k] = raw[k]
-    return out
+    out, rejected = _validate_inferred_params(raw, schema)
+    if rejected:
+        logger.warning(
+            "TTS provider %s 推断参数不合规已丢弃(仅记键/约束): %s",
+            provider_name,
+            ",".join(rejected),
+        )
+    if not out:
+        return {}, "invalid_inferred_params" if rejected else "llm_no_valid_params"
+    return out, None
 
 
 # ---------------------------------------------------------------------------
@@ -188,6 +274,7 @@ def generate_voiceover(
                 "params": {...},                  # 推断出的 TTS 参数
                 "errors": [...],                  # 每段失败原因
                 "stub_count": int,                # 走 stub 兜底的段数
+                "params_degrade_reason": str|None, # 参数推断降级原因(第15期 P1-1)
             }
 
     失败语义:
@@ -206,6 +293,7 @@ def generate_voiceover(
             "errors": [],
             "stub_count": 0,
             "method": "no_input",
+            "params_degrade_reason": "no_input",
         }
 
     # 1. 取供应商配置 + 推断参数
@@ -222,7 +310,7 @@ def generate_voiceover(
         )
         provider_name = "stub"
 
-    tts_params = _infer_tts_params(
+    tts_params, params_degrade_reason = _infer_tts_params(
         provider_name=provider_name,
         provider_cfg=provider_cfg,
         user_request=user_request,
@@ -300,6 +388,7 @@ def generate_voiceover(
         "errors": errors,
         "stub_count": stub_count,
         "method": "llm_inferred_params" if tts_params else "default_params",
+        "params_degrade_reason": params_degrade_reason,
     }
 
 

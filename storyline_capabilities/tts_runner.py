@@ -188,12 +188,73 @@ class TTSProviderConfig:
     env_key_prefix: str
 
 
+class TTSProviderSchemaError(ValueError):
+    """provider 参数 schema 非法(类型别名 / 约束);配置加载阶段 fail-fast。"""
+
+
+#: 第15期 P1-1:JSON Schema Draft-07 原生类型与 Python 类型别名。
+#: 规范化只在配置解析边界做,避免把 str/float 传给 Agent Gate 的 schema 校验。
+_JSON_SCHEMA_TYPES = frozenset({
+    "string", "number", "integer", "boolean", "object", "array", "null",
+})
+_TYPE_ALIASES = {
+    "str": "string",
+    "float": "number",
+    "int": "integer",
+    "bool": "boolean",
+    "dict": "object",
+    "list": "array",
+}
+
+
+def _normalize_param_type(value: Any, *, provider: str, param: str) -> str:
+    """类型别名 → Draft-07 原生类型;未知类型带 provider/参数名 fail-fast。"""
+    raw = str(value or "").strip()
+    if raw in _JSON_SCHEMA_TYPES:
+        return raw
+    if raw in _TYPE_ALIASES:
+        return _TYPE_ALIASES[raw]
+    raise TTSProviderSchemaError(
+        f"TTS provider {provider!r} 参数 {param!r} 的类型 {raw!r} "
+        "不是合法 Draft-07 类型或已知别名"
+    )
+
+
+def _validate_params_schema(schema: dict[str, Any], *, provider: str) -> None:
+    """校验 enum / range 约束;错误必须指出 provider 名和参数名。"""
+    for param, rule in schema.items():
+        if not isinstance(rule, dict):
+            raise TTSProviderSchemaError(
+                f"TTS provider {provider!r} 参数 {param!r} 的规则必须是 dict"
+            )
+        enum = rule.get("enum")
+        if enum is not None and (not isinstance(enum, list) or not enum):
+            raise TTSProviderSchemaError(
+                f"TTS provider {provider!r} 参数 {param!r} 的 enum 必须是非空列表"
+            )
+        rng = rule.get("range")
+        if rng is not None:
+            numeric = isinstance(rng, list) and len(rng) == 2 and all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) for v in rng
+            )
+            if not numeric or rng[0] > rng[1]:
+                raise TTSProviderSchemaError(
+                    f"TTS provider {provider!r} 参数 {param!r} 的 range 必须是 [min, max] 数值"
+                )
+            if rule.get("type") not in ("number", "integer"):
+                raise TTSProviderSchemaError(
+                    f"TTS provider {provider!r} 参数 {param!r} 的 range 只适用于数值类型"
+                )
+
+
 def load_tts_providers(yaml_path: Path) -> dict[str, TTSProviderConfig]:
     """读 tts_ref.yaml。
 
     用最小依赖:不引入 PyYAML,直接正则解析 ``key: value`` 行(yaml 形状在
     ``tts_ref.yaml`` 里是严格的,顶层是扁平的 ``key: value`` + 嵌套 dict,
-    但嵌套层只有一层,正则够用)。失败返回 ``{}``。
+    但嵌套层只有一层,正则够用)。文件缺失/读取失败返回 ``{}``;
+    **参数 schema 非法则抛** :class:`TTSProviderSchemaError`(fail-fast,
+    不把非法 schema 拖到 Agent Gate 运行时)。
     """
     if not yaml_path.exists():
         return {}
@@ -226,13 +287,13 @@ def load_tts_providers(yaml_path: Path) -> dict[str, TTSProviderConfig]:
             description=desc_m.group(1) if desc_m else "",
             default_base_url=url_m.group(1) if url_m else "",
             env_var_overrides={},        # 简化:暂不解析(单测不需要)
-            params_schema=_parse_params_schema(body),
+            params_schema=_parse_params_schema(body, provider_name=name),
             env_key_prefix=prefix_m.group(1) if prefix_m else "",
         )
     return out
 
 
-def _parse_params_schema(body: str) -> dict[str, Any]:
+def _parse_params_schema(body: str, *, provider_name: str = "") -> dict[str, Any]:
     """从 provider 块文本解析 ``params_schema``(键 → {type, enum, ...})。
 
     形状严格(本仓库 ``tts_ref.yaml`` 手写):``params_schema:`` 缩进 4,
@@ -240,6 +301,9 @@ def _parse_params_schema(body: str) -> dict[str, Any]:
     ``- "item"`` 列表,行内数组 ``enum: ["a", "b"]`` 也支持。解析不了返回
     ``{}`` —— ``generate_voiceover._infer_tts_params`` 对空 schema 直接跳过
     LLM 推断,与旧行为(loader 恒空)一致。
+
+    第15期 P1-1:``type`` 在解析边界规范化为 Draft-07 类型,未知别名与非法
+    enum/range 约束抛 :class:`TTSProviderSchemaError`(带 provider/参数名)。
 
     2026-11-14 起真实解析:jianying 块靠它让 LLM 从 user_request 推断剪映
     朗读音色(此前 schema 恒空,音色推断从未生效)。
@@ -273,7 +337,9 @@ def _parse_params_schema(body: str) -> dict[str, Any]:
             continue
         m = re.match(r'^ {8}type:\s*"([^"]+)"', line)
         if m:
-            schema[current_key]["type"] = m.group(1)
+            schema[current_key]["type"] = _normalize_param_type(
+                m.group(1), provider=provider_name or "<unknown>", param=current_key
+            )
             in_enum = False
             continue
         m = re.match(r'^ {8}enum:\s*\[(.+)\]\s*$', line)
@@ -312,6 +378,7 @@ def _parse_params_schema(body: str) -> dict[str, Any]:
         if m:
             schema[current_key]["description"] = m.group(1)
             continue
+    _validate_params_schema(schema, provider=provider_name or "<unknown>")
     return schema
 
 
@@ -346,6 +413,7 @@ def resolve_provider_credentials(
 __all__ = [
     "TTSClient",
     "TTSProviderConfig",
+    "TTSProviderSchemaError",
     "TTSResult",
     "StubTTSClient",
     "get_default_tts_client",
