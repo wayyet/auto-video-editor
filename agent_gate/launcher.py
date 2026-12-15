@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional, Sequence
 
-from agent_gate.agent_bin import resolve_agent_bin, resolve_qoder_cli_bin
+from agent_gate.agent_bin import mcode_no_ptc_args, resolve_agent_bin, resolve_qoder_cli_bin
 from agent_gate.cli_client import (
     CLIBackendFailed,
     CLIBackendTimeout,
@@ -175,7 +175,8 @@ class McodeLauncher(AgentLauncher):
             cmd += ["--config", self.config]
         if self.model:
             cmd += ["--model", self.model]
-        return cmd + self.extra_args
+        # mcode 0.8.8 默认 PTC 会把 MCP 工具藏进 run_code,闸门协议需要直接工具名
+        return cmd + mcode_no_ptc_args(self.executable) + self.extra_args
 
 
 class QoderLauncher(AgentLauncher):

@@ -823,11 +823,13 @@
         && !!(liveThreadId && (caps ? (caps.resume || caps.retry) : canResumeOrRetry(st)));
       btnResumeRun.style.display = resumable ? "" : "none";
       if (resumable) {
-        const isRetry = st === "failed" || st === "crashed";
+        const isRetry = st === "failed" || st === "crashed" || st === "stalled";
         btnResumeRun.textContent = isRetry ? "重试失败节点" : "继续运行";
-        btnResumeRun.title = isRetry
-          ? "从最后 checkpoint 续跑,重跑失败的节点(真实重跑,消耗 LLM 调用与时间)"
-          : "工作流已暂停在人工关卡;点击打开恢复面板,人工确认后继续运行";
+        btnResumeRun.title = st === "stalled"
+          ? "上次运行因 Agent 无进展而停止。请先确认 Agent 服务和账户额度恢复;系统将从已有 checkpoint 继续执行,已经成功完成的 LLM 任务结果会优先复用。"
+          : isRetry
+            ? "从最后 checkpoint 续跑,重跑失败的节点(真实重跑,消耗 LLM 调用与时间)"
+            : "工作流已暂停在人工关卡;点击打开恢复面板,人工确认后继续运行";
       }
       // 同 Thread 启动入口:prepared / 可重试 failed。服务端 capabilities 是权威。
       const startable = !noReliableController && !!liveThreadId && (
@@ -1726,10 +1728,11 @@
         showResumePanel();
         return;
       }
-      if (st !== "failed" && st !== "crashed") return;
-      if (!window.confirm(
-        `确认重试任务 ${tid} 的失败节点?\n将从最后 checkpoint 续跑并重跑失败节点(真实重跑,消耗 LLM 调用与时间)。`
-      )) return;
+      if (st !== "failed" && st !== "crashed" && st !== "stalled") return;
+      const confirmText = st === "stalled"
+        ? `上次运行因 Agent 无进展而停止。\n请先确认 Agent 服务和账户额度恢复,再重试任务 ${tid}。\n系统将从已有 checkpoint 继续执行,已经成功完成的 LLM 任务结果会优先复用。`
+        : `确认重试任务 ${tid} 的失败节点?\n将从最后 checkpoint 续跑并重跑失败节点(真实重跑,消耗 LLM 调用与时间)。`;
+      if (!window.confirm(confirmText)) return;
       btnResumeRun.disabled = true;
       try {
         const resp = await postJson(CONSOLE_API_PATHS.resumeRun(tid), { checkpoint: null, value: true });

@@ -566,7 +566,10 @@ def _spawn_resume_drive(
         if mode == "resume" and worker_state != "waiting_human":
             raise GateControlError(f"当前状态为 {worker_state!r}，不是 waiting_human", status_code=409)
         if mode == "retry" and worker_state not in ("failed", "crashed"):
-            raise GateControlError(f"当前状态为 {worker_state!r}，不可从 checkpoint 重试", status_code=409)
+            # stalled 的 worker_state 常仍是 running(被强杀后来不及写终态),
+            # 不能只把 stalled 加进状态白名单;必须确认进程真的死了。
+            if not (reconcile_state(record) == "stalled" and _stalled_retry_safe(record, st)):
+                raise GateControlError(f"当前状态为 {worker_state!r}，不可从 checkpoint 重试", status_code=409)
         if mode == "attach" and worker_state not in ("starting", "running", "waiting_human"):
             raise GateControlError(f"当前状态为 {worker_state!r}，没有可接管的 worker", status_code=409)
         if mode in ("attach", "retry"):
@@ -719,7 +722,9 @@ def resume_run(
             venv_python=venv_python,
             draft_guard=draft_guard,
         )
-    if state in ("failed", "crashed"):
+    if state in ("failed", "crashed") or (
+        reconcile_state(record) == "stalled" and _stalled_retry_safe(record, st)
+    ):
         return _spawn_resume_drive(
             task_dir,
             record,
@@ -776,6 +781,39 @@ def _drive_alive(record: dict[str, Any]) -> bool:
     token = control.get("drive", {}).get("token") or record.get("controller_token")
     markers = () if os.name == "nt" else ("agent_gate", "drive")
     return process_matches(int(pid), token, markers)
+
+
+def _stalled_retry_safe(record: dict[str, Any], st: dict[str, Any]) -> bool:
+    """stalled 开放 checkpoint 重试前的安全校验(防同 Thread 双 Worker)。
+
+    Drive 已退出、Worker 已退出(状态与进程身份双重确认)、checkpoint 可确认存在、
+    且没有正在进行中的同 Thread 恢复/复检,才允许重试。
+    """
+    from web import console_service as cs
+
+    tid = str(record.get("thread_id") or "")
+    if not tid or _drive_alive(record):
+        return False
+    if str(st.get("worker_state") or "") in ("starting", "running"):
+        return False
+    control = read_json(_drive_control_path(record)) or {}
+    worker = control.get("worker") or {}
+    pid = worker.get("pid")
+    if pid:
+        from runtime.process_identity import process_matches
+
+        markers = () if os.name == "nt" else ("agent_gate", "worker")
+        try:
+            if process_matches(int(pid), worker.get("token"), markers):
+                return False
+        except (TypeError, ValueError, OSError):
+            return False
+    if tid in cs._CLAIMED_TIDS or qa_recheck_active(record):
+        return False
+    try:
+        return runner.checkpoint_exists(tid) is True
+    except Exception:  # noqa: BLE001 — 无法确认 checkpoint 时一律不开放重试
+        return False
 
 
 def reconcile_state(record: dict[str, Any]) -> str:
@@ -886,7 +924,9 @@ def status_payload(record: dict[str, Any]) -> dict[str, Any]:
             ),
             "cancel": state in ("starting", "running") and _drive_alive(record),
             "resume": state == "waiting_human",
-            "retry": state in ("failed", "crashed"),
+            # stalled 只有在 Drive/Worker 均已退出且 checkpoint 可确认时才开放重试。
+            "retry": state in ("failed", "crashed")
+            or (state == "stalled" and _stalled_retry_safe(record, st)),
             "attach": state in ("orphaned", "budget_exhausted", "stalled")
             and st.get("worker_state") in ("starting", "running", "waiting_human"),
             "qa_recheck": not active

@@ -207,7 +207,12 @@ def understand_clips(
         f"- {d.get('clip_id', '?')}: {d.get('caption', '')}" for d in captions
     ]
     overall: str = ""
+    # 结构化汇总状态(append-only):旧字段与类型保持不变,下游可据
+    # overall_status 区分正常模型输出与降级结果,不会把降级文本当成成功。
+    overall_status: str = "skipped"
+    degraded_reasons: list[dict[str, str]] = []
     if desc_lines and (client is not None or not isinstance(effective, StubLLMClient)):
+        overall_status = "ok"
         sys_overall = render_prompt(
             "understand_clips", _SYSTEM_OVERALL, lang=lang
         )
@@ -226,14 +231,25 @@ def understand_clips(
                 max_tokens=4096,
                 client=client,
             )
+            if not str(overall).strip():
+                overall = "Error: Summary generation failed: empty model response"
+                overall_status = "degraded"
+                degraded_reasons.append({"code": "empty_overall", "message": "模型返回空响应"})
         except Exception as e:  # noqa: BLE001
             overall = f"Error: Summary generation failed: {type(e).__name__}: {e}"
+            overall_status = "degraded"
+            degraded_reasons.append({
+                "code": str(getattr(e, "reason", None) or type(e).__name__),
+                "message": f"整体汇总任务无法获取模型回答:{type(e).__name__}",
+            })
 
     return {
         "clip_captions": captions,
         "overall": overall,
         "vlm_errors": vlm_errors,
         "parse_errors": parse_errors,
+        "overall_status": overall_status,
+        "degraded_reasons": degraded_reasons,
     }
 
 

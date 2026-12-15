@@ -14,12 +14,13 @@
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import threading
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 
 from agent_gate.protocol import utc_now
 from agent_gate.safety import (
@@ -30,6 +31,62 @@ from agent_gate.safety import (
 )
 
 _LOCK = threading.Lock()
+#: 任务终态锁的等待预算。锁由操作系统在进程退出/崩溃时自动释放,
+#: 这里只防止异常情况下长时间占着 Drive 的降级收敛循环。
+TASK_LOCK_TIMEOUT_S = 10.0
+_TASK_LOCK_HELD = threading.local()
+
+
+class TaskLockBusy(RuntimeError):
+    """拿不到任务终态锁(不静默继续写终态文件)。"""
+
+
+@contextlib.contextmanager
+def _file_lock(path: Path, tid: str) -> Iterator[None]:
+    """Windows 用 msvcrt 文件锁、POSIX 用 flock;同一线程可重入。"""
+    held: set[str] = getattr(_TASK_LOCK_HELD, "held", set())
+    _TASK_LOCK_HELD.held = held
+    key = str(path.resolve())
+    if key in held:
+        yield
+        return
+    with open(path, "a+b") as f:
+        if os.name == "nt":
+            import msvcrt
+
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                f.write(b"0")   # Windows 锁定区间需要有实体字节,避免边界差异
+                f.flush()
+            f.seek(0)
+            deadline = time.monotonic() + TASK_LOCK_TIMEOUT_S
+            while True:
+                try:
+                    msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TaskLockBusy(f"任务 {tid} 终态锁等待超时")
+                    time.sleep(0.01)
+            def unlock() -> None:
+                f.seek(0)
+                msvcrt.locking(f.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(f.fileno(), fcntl.LOCK_EX)
+
+            def unlock() -> None:
+                fcntl.flock(f.fileno(), fcntl.LOCK_UN)
+        held.add(key)
+        try:
+            yield
+        finally:
+            held.discard(key)
+            try:
+                unlock()
+            except OSError:
+                pass
 
 
 def atomic_write_json(path: Path, obj: Any) -> None:
@@ -104,6 +161,19 @@ class Mailbox:
         safe_task_id(tid)
         return safe_frame_dir(self, tid)
 
+    def lock_path(self, tid: str) -> Path:
+        return _under(self.tasks_dir, safe_task_id(tid), f"{tid}.lock")
+
+    @contextlib.contextmanager
+    def task_lock(self, tid: str) -> Iterator[None]:
+        """同一 task_id 的 result/error 终态写入串行化(跨进程、同线程可重入)。
+
+        Drive 关闭任务与 Agent 提交答案必须走同一把锁,否则可能同时写出
+        ``result + error`` 两个有效终态。锁文件 OS 级,进程崩溃自动释放。
+        """
+        with _file_lock(self.lock_path(tid), tid):
+            yield
+
     @property
     def status_path(self) -> Path:
         return self.root / "status.json"
@@ -120,20 +190,52 @@ class Mailbox:
     def read_task(self, tid: str) -> Optional[dict[str, Any]]:
         return read_json(self.task_path(tid))
 
-    def write_result(self, tid: str, record: dict[str, Any]) -> None:
-        atomic_write_json(self.result_path(tid), record)
+    def write_result(self, tid: str, record: dict[str, Any]) -> bool:
+        """只在尚无终态时写 result。返回是否真的写入。"""
+        with self.task_lock(tid):
+            if self.read_error(tid) is not None or self.read_result(tid) is not None:
+                return False
+            atomic_write_json(self.result_path(tid), record)
+            return True
 
     def read_result(self, tid: str) -> Optional[dict[str, Any]]:
         return read_json(self.result_path(tid))
 
-    def write_error(self, tid: str, reason: str, message: str) -> None:
-        atomic_write_json(
-            self.error_path(tid),
-            {"task_id": tid, "reason": reason, "message": message, "created_at": utc_now()},
-        )
+    def write_error(self, tid: str, reason: str, message: str, *, source: str = "gate") -> bool:
+        """只在尚无终态时写 error。返回是否真的写入。"""
+        with self.task_lock(tid):
+            if self.read_result(tid) is not None or self.read_error(tid) is not None:
+                return False
+            atomic_write_json(
+                self.error_path(tid),
+                {"task_id": tid, "reason": reason, "message": message,
+                 "source": source, "created_at": utc_now()},
+            )
+            return True
 
     def read_error(self, tid: str) -> Optional[dict[str, Any]]:
         return read_json(self.error_path(tid))
+
+    def close_task_if_pending(
+        self, tid: str, reason: str, message: str, *, source: str = "drive"
+    ) -> str:
+        """条件关闭待办任务,保证「已成功结果优先、终态唯一」。
+
+        返回 ``closed`` / ``already_answered`` / ``already_closed`` / ``unknown_task``。
+        """
+        try:
+            safe_task_id(tid)
+        except (UnsafeIdentifier, UnsafePath):
+            return "unknown_task"
+        with self.task_lock(tid):
+            if self.read_task(tid) is None:
+                return "unknown_task"
+            if self.read_result(tid) is not None:
+                return "already_answered"
+            if self.read_error(tid) is not None:
+                return "already_closed"
+            self.write_error(tid, reason, message, source=source)  # 重入:同一把锁
+            return "closed"
 
     def reset_errors(self) -> int:
         """worker 启动时清掉上次遗留的失败标记,让这些任务重新开放。返回清掉的个数。"""

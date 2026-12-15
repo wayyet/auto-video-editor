@@ -122,12 +122,34 @@ def test_drive_until_human_gate_then_done(tmp_path, monkeypatch):
     assert res2["status"]["answered_tasks"] == 7
 
 
-def test_drive_stops_when_agent_makes_no_progress(tmp_path, monkeypatch):
+def test_drive_degrades_and_drains_when_agent_makes_no_progress(tmp_path, monkeypatch):
+    """第15期端到端故障复现:Agent 连续无进展时 Worker 必须活着完成降级。
+
+    旧行为是 finish("stalled") 直接 terminate_worker(),节点永远停在 node.started。
+    修复后:关闭 pending → Worker 读到 error → 能力层 except 降级 → checkpoint
+    推进 → 下游节点执行 → Drive 返回 Worker 的真实终态。
+    """
     out, init = _setup(tmp_path, monkeypatch, "d2")
     try:
-        res = _run(out, "d2", FakeLauncher(out, "d2", do_nothing=True), init, stall_limit=2)
-        assert (res["outcome"], res["exit_code"]) == ("stalled", 4)
-        assert res["sessions"] == 2
+        launcher = FakeLauncher(out, "d2", do_nothing=True)
+        res = _run(out, "d2", launcher, init, stall_limit=2, degraded_drain_grace_s=60)
+        assert (res["outcome"], res["exit_code"]) == ("ask_human", 10)
+        assert res["sessions"] == 2 and launcher.sessions == 2   # 降级期不再拉起 Agent
+        assert res["degraded"] is True
+        assert res["degraded_tasks"] > 0
+        mb = Mailbox(runner.gate_root(out, "d2"))
+        assert mb.read_status()["state"] == "waiting_human"
+        assert mb.pending_ids() == []                             # 无永久 pending
+        # 终态唯一:不允许同一 task 同时有 result 和 error
+        for p in mb.tasks_dir.glob("*.task.json"):
+            tid = p.name[: -len(".task.json")]
+            assert not (mb.result_path(tid).exists() and mb.error_path(tid).exists()), tid
+        events = [e["event"] for e in mb.read_events(5000)]
+        for name in ("drive_stalled_detected", "drive_degraded_drain_started",
+                     "task_degraded_closed", "drive_degraded_drain_completed"):
+            assert name in events, name
+        persisted = json.loads((mb.root / "drive_result.json").read_text(encoding="utf-8"))
+        assert persisted["outcome"] == "ask_human" and persisted["degraded"] is True
     finally:
         _kill_worker(out, "d2")
 

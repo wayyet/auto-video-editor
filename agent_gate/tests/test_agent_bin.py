@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -217,3 +218,50 @@ def test_augment_path_is_idempotent(tmp_path: Path, monkeypatch) -> None:
     once = augment_path(str(d), ("ffmpeg",))
     twice = augment_path(once, ("ffmpeg",))
     assert once == twice
+
+
+# ------------------------------------------------------------------ mcode 0.8.8 PTC 兼容
+def _fake_help(monkeypatch, calls: list, help_text: str) -> None:
+    from agent_gate import agent_bin
+
+    monkeypatch.delenv("AGENT_GATE_MCODE_NO_PTC", raising=False)
+    monkeypatch.setattr(agent_bin, "_MCODE_NO_PTC_CACHE", {})
+
+    def fake_run(argv, **kw):
+        calls.append(argv)
+        return subprocess.CompletedProcess(argv, 0, help_text, "")
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+
+
+def test_mcode_no_ptc_args_detects_switch_and_caches(monkeypatch) -> None:
+    from agent_gate import agent_bin
+
+    calls: list = []
+    _fake_help(monkeypatch, calls, "Options:\n  --no-ptc   call tools directly\n")
+    assert agent_bin.mcode_no_ptc_args("mcode-new") == ["--no-ptc"]
+    assert agent_bin.mcode_no_ptc_args("mcode-new") == ["--no-ptc"]
+    assert len(calls) == 1 and calls[0][1:] == ["exec", "--help"]
+
+
+def test_mcode_no_ptc_args_skips_old_versions_and_rollback(monkeypatch) -> None:
+    from agent_gate import agent_bin
+
+    calls: list = []
+    _fake_help(monkeypatch, calls, "Options:\n  --mode <mode>\n")
+    assert agent_bin.mcode_no_ptc_args("mcode-old") == []
+    monkeypatch.setenv("AGENT_GATE_MCODE_NO_PTC", "0")
+    assert agent_bin.mcode_no_ptc_args("mcode-new") == []
+    assert len(calls) == 1                       # 回滚后连探测都不做
+
+
+def test_mcode_command_builders_add_no_ptc_only_when_supported(tmp_path, monkeypatch) -> None:
+    monkeypatch.setattr("agent_gate.launcher.mcode_no_ptc_args", lambda exe: ["--no-ptc"])
+    monkeypatch.setattr("agent_gate.cli_client.mcode_no_ptc_args", lambda exe: ["--no-ptc"])
+    from agent_gate.cli_client import McodeCLIClient
+
+    assert "--no-ptc" in McodeLauncher(project_dir=tmp_path, executable="mcode").command()
+    standard = McodeCLIClient(executable="mcode", lightweight=False)
+    lightweight = McodeCLIClient(executable="mcode")
+    assert "--no-ptc" in standard.build_command(tmp_path, "系统提示", [], None)
+    assert "--no-ptc" not in lightweight.build_command(tmp_path, "系统提示", [], None)

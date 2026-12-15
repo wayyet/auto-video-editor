@@ -113,6 +113,49 @@ def test_drive_result_outcome_beats_worker_heartbeat(
     assert web_controller.reconcile_state(_record(tmp_path)) == "stalled"
 
 
+def test_stalled_retry_requires_dead_worker_and_checkpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """第15期:stalled 只有在 Drive/Worker 已退出且 checkpoint 可确认时才可重试。"""
+    from agent_gate import runner
+
+    # Worker 仍存活(即使心跳已派生 crashed 之前的状态是 running)不得重试
+    _patch(monkeypatch, worker_state="running", drive_alive=False, outcome="stalled")
+    assert web_controller.status_payload(_record(tmp_path))["capabilities"]["retry"] is False
+
+    _patch(monkeypatch, worker_state="crashed", drive_alive=True, outcome="stalled")
+    monkeypatch.setattr(runner, "checkpoint_exists", lambda tid: True)
+    assert web_controller.status_payload(_record(tmp_path))["capabilities"]["retry"] is False
+
+    _patch(monkeypatch, worker_state="crashed", drive_alive=False, outcome="stalled")
+    monkeypatch.setattr(runner, "checkpoint_exists", lambda tid: False)
+    assert web_controller.status_payload(_record(tmp_path))["capabilities"]["retry"] is False
+
+    monkeypatch.setattr(runner, "checkpoint_exists", lambda tid: True)
+    payload = web_controller.status_payload(_record(tmp_path))
+    assert payload["state"] == "stalled"
+    assert payload["capabilities"]["retry"] is True
+
+
+def test_get_console_run_prefers_authoritative_gate_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """PG 派生 running 时,顶层 state 必须被 Gate 的 stalled 覆盖。"""
+    import web.console_service as cs
+    from web import history_service
+
+    monkeypatch.setattr(history_service, "catalog_enabled", lambda: False)
+    monkeypatch.setattr(cs, "_load_record_and_dir",
+                        lambda tid, outputs_root=None: ({"controller": "agent_gate",
+                                                         "thread_id": tid}, tmp_path))
+    monkeypatch.setattr(cs, "reconcile_run_state", lambda record, tid: "running")
+    monkeypatch.setattr(cs, "_read_initial_state", lambda *a, **k: {})
+    monkeypatch.setattr(web_controller, "public_record", lambda record: record)
+    monkeypatch.setattr(web_controller, "status_payload", lambda record: {"state": "stalled"})
+    out = cs.get_console_run("console-deadbeef1234")
+    assert out["state"] == "stalled" and out["gate"]["state"] == "stalled"
+
+
 def test_orphaned_payload_allows_attach_but_not_cancel(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

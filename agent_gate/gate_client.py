@@ -34,7 +34,19 @@ class LLMGateTimeout(LLMGateError):
 
 
 class LLMGateRejected(LLMGateError):
-    """任务被放弃(Agent 多次提交不合格结果,或已超时)。"""
+    """任务被放弃(Agent 多次提交不合格结果、已关闭或已超时)。
+
+    ``task_id`` / ``reason`` / ``message`` 是可选的机器可读字段;异常仍然
+    是普通的 ``Exception`` 子类,``str(e)`` 与旧的纯文本消息保持一致。
+    """
+
+    def __init__(self, message: str, *, task_id: str | None = None,
+                 reason: str | None = None, detail: str | None = None) -> None:
+        super().__init__(message)
+        self.task_id = task_id
+        self.reason = reason
+        self.message = message
+        self.detail = detail or ""
 
 
 def answer_to_text(answer: Any) -> str:
@@ -168,10 +180,22 @@ class GateLLMClient:
             err = self.mailbox.read_error(tid)
             if err is not None:
                 self._failed.add(tid)
-                raise LLMGateRejected(f"任务 {tid} 被放弃:{err.get('reason')}:{err.get('message')}")
+                raise LLMGateRejected(
+                    f"任务 {tid} 被放弃:{err.get('reason')}:{err.get('message')}",
+                    task_id=tid,
+                    reason=str(err.get("reason") or ""),
+                    detail=str(err.get("message") or ""),
+                )
             if self._clock() >= deadline:
-                self.mailbox.write_error(tid, "timeout", f"等待超过 {self.timeout_s:.0f}s")
-                self.mailbox.log_event("task_timeout", task_id=tid)
+                # 条件关闭:此时 Agent 可能刚提交成功 result,不能覆盖成 error。
+                outcome = self.mailbox.close_task_if_pending(
+                    tid, "timeout", f"等待超过 {self.timeout_s:.0f}s", source="worker"
+                )
+                if outcome == "already_answered":
+                    rec = self.mailbox.read_result(tid)
+                    if rec is not None:
+                        return answer_to_text(rec["answer"])
+                self.mailbox.log_event("task_timeout", task_id=tid, close_result=outcome)
                 self._failed.add(tid)
                 raise LLMGateTimeout(f"任务 {tid} 等待超过 {self.timeout_s:.0f}s")
             self._sleep(self.poll_s)

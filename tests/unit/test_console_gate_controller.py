@@ -247,6 +247,37 @@ def test_retry_restarts_drive_without_initial_state(tmp_path, monkeypatch):
     assert record["resumes"][-1]["mode"] == "retry"
 
 
+def test_stalled_retry_requires_dead_worker_and_checkpoint_contract(tmp_path, monkeypatch):
+    """第15期:stalled 重试资格必须经 _stalled_retry_safe 双重校验。"""
+    tid, _task_dir = _resume_record(tmp_path, monkeypatch, "running")
+    monkeypatch.setattr(web_controller, "reconcile_state", lambda record: "stalled")
+    monkeypatch.setattr(runner, "checkpoint_exists", lambda thread_id: True)
+
+    # 安全校验不通过:不能悄悄起第二个 Worker/Drive
+    monkeypatch.setattr(web_controller, "_stalled_retry_safe", lambda record, st: False)
+    with pytest.raises(cs.ConsoleLaunchError) as ei:
+        cs.resume_run(tid, popen=lambda *a, **k: FakeProc(), pg_check=lambda: None,
+                      venv_python="py", draft_guard=lambda t: {"ok": True})
+    assert ei.value.status_code == 409
+
+    # 安全校验通过:沿用既有 retry 通道,不喂 initial state
+    monkeypatch.setattr(web_controller, "_stalled_retry_safe", lambda record, st: True)
+    captured = {}
+
+    def fake_popen(argv, **kwargs):
+        captured["argv"] = argv
+        return FakeProc()
+
+    record = cs.resume_run(
+        tid, popen=fake_popen,
+        pg_check=lambda: None, venv_python="py",
+        draft_guard=lambda t: {"ok": True, "problems": [], "hashes": {}},
+    )
+    assert "--continue-after-failure" in captured["argv"]
+    assert "--initial-state-file" not in captured["argv"]
+    assert record["resumes"][-1]["mode"] == "retry"
+
+
 def test_attach_restarts_drive_without_reseed(tmp_path, monkeypatch):
     tid, _task_dir = _resume_record(tmp_path, monkeypatch, "running")
     monkeypatch.setattr(runner, "checkpoint_exists", lambda thread_id: True)

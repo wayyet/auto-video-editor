@@ -197,6 +197,42 @@ def resolve_qoder_cli_bin(name: Optional[str] = None) -> str:
     return resolve_executable(raw, env_var="") or raw
 
 
+#: mcode 0.8.8 起默认启用 PTC(Programmatic Tool Calling / ``run_code``):
+#: MCP 与 bash 等工具不再直接出现在模型请求里,Agent Gate 的 MCP 工具协议
+#: (以及 mcode-lock 的工具白名单)全部失效。支持 ``--no-ptc`` 的版本显式关掉,
+#: 恢复 0.8.4 的直接工具调用语义;不支持的旧版本不加,避免未知参数报错。
+#: ``AGENT_GATE_MCODE_NO_PTC=0`` 可回滚到版本默认行为。
+_MCODE_NO_PTC_CACHE: dict[str, bool] = {}
+
+
+def mcode_no_ptc_args(executable: str) -> list[str]:
+    """探测 ``mcode exec --help`` 是否含 --no-ptc,返回要追加的命令行参数。
+
+    探测结果按可执行文件缓存(每个进程只跑一次 help),失败一律返回空列表,
+    不静默改变调用方的其它行为。
+    """
+    if os.environ.get("AGENT_GATE_MCODE_NO_PTC", "1") == "0":
+        return []
+    key = str(executable or "")
+    if key not in _MCODE_NO_PTC_CACHE:
+        supported = False
+        try:
+            import subprocess
+
+            base = {k: v for k, v in os.environ.items()
+                    if k in ("PATH", "SYSTEMROOT", "TEMP", "TMP")}
+            cp = subprocess.run([key, "exec", "--help"], capture_output=True, text=True,
+                                encoding="utf-8", errors="replace", timeout=15,
+                                stdin=subprocess.DEVNULL, env=base, check=False)
+            supported = "--no-ptc" in (cp.stdout or "") + (cp.stderr or "")
+        except (OSError, ValueError, TypeError):
+            supported = False
+        except Exception:  # noqa: BLE001 — 探测失败不能影响主流程
+            supported = False
+        _MCODE_NO_PTC_CACHE[key] = supported
+    return ["--no-ptc"] if _MCODE_NO_PTC_CACHE[key] else []
+
+
 def tool_dirs(names: Sequence[str]) -> list[str]:
     """返回装着这些工具的目录(去重、保持顺序)。"""
     out: list[str] = []

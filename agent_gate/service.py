@@ -115,6 +115,13 @@ def submit_result(mb: Mailbox, tid: str, answer: Any, *,
     if not lease_res.get("ok"):
         return lease_res
 
+    # 终态互斥:读 result/error 与写终态必须在同一把跨进程任务锁内完成,
+    # 否则 Drive 关闭任务与 Agent 提交答案会同时成功,出现双终态。
+    with mb.task_lock(tid):
+        return _submit_result_locked(mb, tid, answer)
+
+
+def _submit_result_locked(mb: Mailbox, tid: str, answer: Any) -> dict[str, Any]:
     task = mb.read_task(tid)
     if task is None:
         return {"ok": False, "code": "unknown_task", "message": f"没有这个任务:{tid}"}
@@ -161,8 +168,9 @@ def submit_result(mb: Mailbox, tid: str, answer: Any, *,
             return {"ok": False, "code": "attempts_exhausted", "errors": errors, "attempts_left": 0}
         return {"ok": False, "code": "invalid", "errors": errors, "attempts_left": left}
 
-    mb.write_result(tid, {"task_id": tid, "answer": value, "submitted_at": utc_now(),
-                          "attempts": mb.attempts(tid) + 1})
+    if not mb.write_result(tid, {"task_id": tid, "answer": value, "submitted_at": utc_now(),
+                                 "attempts": mb.attempts(tid) + 1}):
+        return {"ok": False, "code": "task_closed", "message": "任务已有终态,不再接收答案"}
     mb.log_event("task_answered", task_id=tid)
     return {"ok": True}
 

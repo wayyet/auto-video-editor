@@ -6,6 +6,8 @@ import json
 import threading
 from pathlib import Path
 
+import pytest
+
 from agent_gate import drive as drive_mod
 from agent_gate import runner, service
 from agent_gate.launcher import LaunchResult
@@ -100,6 +102,97 @@ def test_resume_file_bootstraps_worker_once(tmp_path, monkeypatch):
     assert calls[0]["mode"] == "resume"
     assert calls[0]["resume_values"] == {"①": True}
     assert calls[0]["return_process"] is True
+
+
+# ---------------------------------------------------------------- 第15期降级收敛
+def _drain_mailbox(tmp_path, *task_ids):
+    mb = Mailbox(runner.gate_root(tmp_path / "out", "d-drain"))
+    for tid in task_ids:
+        mb.write_task({"task_id": tid, "answer_format": "text", "system_prompt": "s",
+                       "user_prompt": "u", "attempt_limit": 3})
+    return mb
+
+
+def _fake_clock():
+    state = {"t": 0.0}
+
+    def clock():
+        return state["t"]
+
+    def sleep(dt):
+        state["t"] += dt
+
+    return clock, sleep
+
+
+def _st_summary(worker_state):
+    return {"worker_state": worker_state, "answered_tasks": 0, "degraded_tasks": 0,
+            "next_action": "answer_tasks" if worker_state == "running" else "wait"}
+
+
+def test_drain_closes_tasks_and_keeps_worker_until_terminal(tmp_path, monkeypatch):
+    mb = _drain_mailbox(tmp_path, "t_0000000000000001", "t_0000000000000002")
+    clock, sleep = _fake_clock()
+    calls = []
+
+    def summary(*a, **k):
+        calls.append(1)
+        if len(calls) == 1:
+            # 第一轮后 Worker 又从下游节点产生了一个新任务
+            mb.write_task({"task_id": "t_0000000000000003", "answer_format": "text",
+                           "system_prompt": "s", "user_prompt": "u", "attempt_limit": 3})
+            return _st_summary("running")
+        return _st_summary("waiting_human")
+
+    monkeypatch.setattr(service, "status_summary", summary)
+    res = drive_mod.drain_worker_after_agent_failure(
+        mb, thread_id="d-drain", grace_s=30, clock=clock, sleep=sleep
+    )
+    assert res["outcome"] == "ask_human" and res["degraded"] is True
+    assert res["degraded_tasks"] == 3
+    assert mb.pending_ids() == []
+    events = [e["event"] for e in mb.read_events(500)]
+    assert "drive_stalled_detected" in events
+    assert "drive_degraded_drain_started" in events
+    assert events.count("task_degraded_closed") == 3
+    assert "drive_degraded_drain_completed" in events
+    assert "worker_termination_requested" not in events   # 收敛函数不杀 Worker
+
+
+@pytest.mark.parametrize("worker_state,expected", [
+    ("completed", "done"), ("failed", "failed"), ("crashed", "crashed"),
+])
+def test_drain_maps_worker_terminal_states(tmp_path, monkeypatch, worker_state, expected):
+    mb = _drain_mailbox(tmp_path, "t_0000000000000001")
+    clock, sleep = _fake_clock()
+    monkeypatch.setattr(service, "status_summary", lambda *a, **k: _st_summary(worker_state))
+    res = drive_mod.drain_worker_after_agent_failure(
+        mb, thread_id="d-drain", grace_s=30, clock=clock, sleep=sleep
+    )
+    assert res["outcome"] == expected
+
+
+def test_drain_timeout_has_determined_outcome(tmp_path, monkeypatch):
+    mb = _drain_mailbox(tmp_path, "t_0000000000000001")
+    clock, sleep = _fake_clock()
+    monkeypatch.setattr(service, "status_summary", lambda *a, **k: _st_summary("running"))
+    res = drive_mod.drain_worker_after_agent_failure(
+        mb, thread_id="d-drain", grace_s=5, clock=clock, sleep=sleep
+    )
+    assert res["outcome"] == "stalled" and res["reason"] == "degraded_drain_timeout"
+    assert "drive_degraded_drain_timeout" in [e["event"] for e in mb.read_events(500)]
+
+
+def test_drain_honours_cancel(tmp_path, monkeypatch):
+    mb = _drain_mailbox(tmp_path, "t_0000000000000001")
+    clock, sleep = _fake_clock()
+    stop = threading.Event()
+    stop.set()
+    monkeypatch.setattr(service, "status_summary", lambda *a, **k: _st_summary("running"))
+    res = drive_mod.drain_worker_after_agent_failure(
+        mb, thread_id="d-drain", grace_s=30, clock=clock, sleep=sleep, stop_event=stop
+    )
+    assert res["outcome"] == "cancelled"
 
 
 def test_continue_after_failure_bootstraps_worker(tmp_path, monkeypatch):

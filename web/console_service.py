@@ -1365,7 +1365,12 @@ def get_console_run(
 
         result["record"] = public_record(record)
         try:
-            result["gate"] = status_payload(record)
+            gate = status_payload(record)
+            result["gate"] = gate
+            # Gate 的 Drive/Worker 生命周期状态是权威事实源;PG 事件派生状态
+            # 只用于节点进度与回放,否则会出现 "PG running / Gate stalled"。
+            if gate.get("state"):
+                result["state"] = gate["state"]
         except Exception as e:
             result["gate"] = {"state": result["state"], "error": str(e)[:500]}
     return result

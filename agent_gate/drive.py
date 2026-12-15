@@ -26,6 +26,20 @@ from agent_gate.protocol import utc_now
 EXIT_CODES = {"done": 0, "failed": 1, "need_input": 2, "budget": 3, "stalled": 4,
               "crashed": 5, "ask_human": 10, "cancelled": 130}
 
+#: Agent 连续无进展后,给 Worker 优雅降级收敛的时间预算(秒)。
+#: 只用于 stalled 后的收敛,不替代 DEFAULT_TIMEOUT_S / session_timeout_s / max_wall_s。
+def _drain_grace_default() -> float:
+    try:
+        value = float(os.environ.get("AGENT_GATE_DEGRADED_DRAIN_GRACE_S", "30"))
+    except (TypeError, ValueError):
+        return 30.0
+    return max(5.0, min(300.0, value))
+
+
+DEGRADED_DRAIN_GRACE_S = _drain_grace_default()
+DEGRADED_TASK_REASON = "agent_unavailable"
+DEGRADED_TASK_MESSAGE = "Agent 连续无进展,任务已进入降级处理"
+
 BATCH_PROMPT = (
     "你是 video-agent 流水线的「大模型」。thread_id={thread_id}。\n"
     "只做一件事:答题。步骤:\n"
@@ -77,6 +91,90 @@ def _terminate_process(proc: Any, *, grace_s: float = 5.0) -> None:
             pass
 
 
+def drain_worker_after_agent_failure(
+    mb: Mailbox,
+    *,
+    thread_id: str,
+    grace_s: float = DEGRADED_DRAIN_GRACE_S,
+    clock: Callable[[], float] = time.monotonic,
+    sleep: Callable[[float], None] = time.sleep,
+    stop_event: Optional[threading.Event] = None,
+    wall_deadline: Optional[float] = None,
+    session_count: int = 0,
+    reason: str = "agent_no_progress",
+) -> dict[str, Any]:
+    """Agent 无进展后的降级收敛:关闭待办任务,让 Worker 自己完成异常降级。
+
+    本函数**不会**启动 Agent 会话,也**不会**终止 Worker。每轮都会重新关闭
+    pending 任务,因此下游节点新产生的 LLM 调用也会被及时收敛。
+    """
+    started = clock()
+    deadline = started + max(0.0, grace_s)
+    if wall_deadline is not None:
+        deadline = min(deadline, wall_deadline)
+    closed = 0
+
+    def result(outcome: str, *, why: str, st: Optional[dict[str, Any]] = None) -> dict[str, Any]:
+        payload = {
+            "outcome": outcome,
+            "degraded": True,
+            "reason": why,
+            "degraded_tasks": closed,
+            "answered_tasks": (st or {}).get("answered_tasks", mb.count("result")),
+            "worker_state": (st or {}).get("worker_state"),
+            "session_count": session_count,
+            "duration_ms": int((clock() - started) * 1000),
+        }
+        mb.log_event("drive_degraded_drain_completed", thread_id=thread_id, **payload)
+        return payload
+
+    mb.log_event("drive_stalled_detected", thread_id=thread_id, reason_code=reason,
+                 session_count=session_count, pending_task_count=len(mb.pending_ids()))
+    mb.log_event("drive_degraded_drain_started", thread_id=thread_id, reason_code=reason,
+                 grace_s=grace_s, session_count=session_count)
+    while True:
+        if stop_event is not None and stop_event.is_set():
+            return result("cancelled", why="cancelled")
+        pending = mb.pending_ids()
+        for tid in pending:
+            try:
+                outcome = mb.close_task_if_pending(tid, DEGRADED_TASK_REASON, DEGRADED_TASK_MESSAGE)
+            except (OSError, ValueError) as e:
+                # 损坏的任务文件不能被当成成功关闭,也不能中断整个收敛循环。
+                mb.log_event("task_degraded_close_failed", thread_id=thread_id, task_id=tid,
+                             reason_code="task_unreadable", error=f"{type(e).__name__}: {e}"[:300])
+                continue
+            if outcome == "closed":
+                closed += 1
+                mb.log_event("task_degraded_closed", thread_id=thread_id, task_id=tid,
+                             reason_code="agent_task_aborted")
+        try:
+            st = service.status_summary(mb, thread_id=thread_id)
+        except Exception:  # noqa: BLE001 — 状态读取失败不阻塞收敛,继续到期限判定
+            st = {}
+        state = st.get("worker_state")
+        action = st.get("next_action")
+        if state == "completed" or action == "done":
+            return result("done", why=reason, st=st)
+        if state == "waiting_human" or action == "ask_human":
+            return result("ask_human", why=reason, st=st)
+        if state == "failed" or action == "report_failure":
+            return result("failed", why=reason, st=st)
+        if state == "crashed":
+            return result("crashed", why=reason, st=st)
+        now = clock()
+        if now >= deadline:
+            mb.log_event("drive_degraded_drain_timeout", thread_id=thread_id,
+                         reason_code="degraded_drain_timeout", session_count=session_count,
+                         pending_task_count=len(mb.pending_ids()), degraded_task_count=closed,
+                         worker_state=state)
+            return result("stalled", why="degraded_drain_timeout", st=st)
+        mb.log_event("drive_degraded_drain_progress", thread_id=thread_id,
+                     pending_task_count=len(pending), degraded_task_count=closed,
+                     worker_state=state)
+        sleep(min(0.25, max(0.0, deadline - now)))
+
+
 def drive(
     *,
     thread_id: str,
@@ -95,6 +193,7 @@ def drive(
     stop_event: Optional[threading.Event] = None,
     sleep: Callable[[float], None] = time.sleep,
     clock: Callable[[], float] = time.monotonic,
+    degraded_drain_grace_s: float = DEGRADED_DRAIN_GRACE_S,
 ) -> dict[str, Any]:
     """监督 worker 与 Agent 会话，并持久化 Web 控制面需要的控制/结果文件。"""
     if sum((initial_state_file is not None, resume_file is not None, continue_after_failure)) > 1:
@@ -176,37 +275,51 @@ def drive(
 
     threading.Thread(target=watch_cancel, daemon=True, name=f"drive-cancel-{thread_id}").start()
 
-    def terminate_worker() -> None:
-        if worker_proc is not None:
-            _terminate_process(worker_proc)
-            return
-        if not attached_worker_identity:
-            return
-        from runtime.process_identity import get_process_group_id, process_matches
+    termination_done = False
+    keep_worker = False
 
-        pid = int(attached_worker_identity.get("pid") or 0)
-        token = attached_worker_identity.get("token")
-        markers = () if os.name == "nt" else ("agent_gate", "worker")
-        if not pid or not process_matches(pid, token, markers):
+    def terminate_worker(reason: str = "finish") -> None:
+        """幂等的 Worker 清理;只由本方法负责,finish 与 finally 不会重复强杀。"""
+        nonlocal termination_done
+        if termination_done:
             return
+        termination_done = True
+        mb.log_event("worker_termination_requested", reason=reason, thread_id=thread_id,
+                     worker_pid=(worker_proc.pid if worker_proc is not None
+                                 else (attached_worker_identity or {}).get("pid")))
         try:
-            if os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
-                               capture_output=True, timeout=30, check=False)
-                return
-            pgid = get_process_group_id(pid) or pid
-            os.killpg(pgid, signal.SIGTERM)
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and process_matches(pid, token, markers):
-                time.sleep(0.1)
-            if process_matches(pid, token, markers):
-                os.killpg(pgid, signal.SIGKILL)
-        except (OSError, subprocess.SubprocessError):
-            pass
+            if worker_proc is not None:
+                _terminate_process(worker_proc)
+            elif attached_worker_identity:
+                from runtime.process_identity import get_process_group_id, process_matches
+
+                pid = int(attached_worker_identity.get("pid") or 0)
+                token = attached_worker_identity.get("token")
+                markers = () if os.name == "nt" else ("agent_gate", "worker")
+                if pid and process_matches(pid, token, markers):
+                    if os.name == "nt":
+                        subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)],
+                                       capture_output=True, timeout=30, check=False)
+                    else:
+                        pgid = get_process_group_id(pid) or pid
+                        os.killpg(pgid, signal.SIGTERM)
+                        deadline = time.monotonic() + 5.0
+                        while time.monotonic() < deadline and process_matches(pid, token, markers):
+                            time.sleep(0.1)
+                        if process_matches(pid, token, markers):
+                            os.killpg(pgid, signal.SIGKILL)
+            mb.log_event("worker_termination_completed", reason=reason, thread_id=thread_id)
+        except (OSError, subprocess.SubprocessError) as e:
+            # 留痕但不让终止失败覆盖已有的主要运行错误。
+            mb.log_event("worker_termination_failed", reason=reason, thread_id=thread_id,
+                         error=f"{type(e).__name__}: {e}"[:300])
 
     def finish(outcome: str, **extra: Any) -> dict[str, Any]:
+        nonlocal keep_worker
         if outcome not in ("done", "ask_human"):
-            terminate_worker()
+            terminate_worker(f"finish:{outcome}")
+        else:
+            keep_worker = True
         if agent_proc is not None and agent_proc.poll() is None:
             _terminate_process(agent_proc)
         try:
@@ -316,8 +429,28 @@ def drive(
                              **summarize_output(launcher.name, res.stdout))
                 stalled = 0 if after > before else stalled + 1
                 if stalled >= stall_limit:
-                    return finish("stalled", message=f"连续 {stalled} 个 Agent 会话没有提交任何答案,"
-                                                     f"见 {sdir}")
+                    # 不再直接 finish("stalled") 杀掉 Worker:先关闭待办任务,
+                    # 让 Worker 读到 error 后执行节点已有的异常降级与 checkpoint。
+                    write_control("degraded_drain")
+                    drain = drain_worker_after_agent_failure(
+                        mb,
+                        thread_id=thread_id,
+                        grace_s=degraded_drain_grace_s,
+                        clock=clock,
+                        sleep=sleep,
+                        stop_event=stop,
+                        wall_deadline=t0 + max_wall_s,
+                        session_count=sessions,
+                    )
+                    return finish(
+                        drain["outcome"],
+                        degraded=True,
+                        degraded_reason=drain["reason"],
+                        degraded_tasks=drain["degraded_tasks"],
+                        message=(f"连续 {stalled} 个 Agent 会话没有提交任何答案,已进入降级收敛;"
+                                 f"worker={drain.get('worker_state')},"
+                                 f"degraded_tasks={drain['degraded_tasks']},见 {sdir}"),
+                    )
                 continue
 
             write_control("waiting")
@@ -325,7 +458,8 @@ def drive(
     except BaseException as e:
         return finish("failed", message=f"{type(e).__name__}: {e}"[:2000])
     finally:
-        terminate_worker()
+        if not keep_worker:
+            terminate_worker("finally")
         if agent_proc is not None and agent_proc.poll() is None:
             _terminate_process(agent_proc)
         for sig, handler in previous_handlers.items():

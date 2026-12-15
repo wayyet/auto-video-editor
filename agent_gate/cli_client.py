@@ -27,7 +27,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Optional, Sequence
 
-from agent_gate.agent_bin import resolve_agent_bin, resolve_qoder_cli_bin
+from agent_gate.agent_bin import mcode_no_ptc_args, resolve_agent_bin, resolve_qoder_cli_bin
 from agent_gate.cli_trace import CallTrace, current_trace, reset_trace, set_trace
 from agent_gate.media import extract_frames, is_image
 from agent_gate.proc_tree import ProcessTreeGuard, snapshot_tree, terminate_and_verify
@@ -597,6 +597,10 @@ class McodeCLIClient(_CLIClient):
             cmd += ["--file", p]
         if self.model:
             cmd += ["--model", self.model]
+        # 标准模式带工具;mcode 0.8.8 的 PTC 会改成 run_code,恢复直接工具面。
+        # lightweight 本来就没有工具,命令保持原样。
+        if not self.lightweight:
+            cmd += mcode_no_ptc_args(self.executable)
         return cmd + self.extra_args
 
     def _run(self, cmd: list[str], stdin_text: str, cwd: Path) -> tuple[int, str, str]:
