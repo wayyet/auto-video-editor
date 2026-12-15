@@ -268,6 +268,24 @@ def _mcode_strip_shim_enabled() -> bool:
     return os.environ.get("AGENT_GATE_MCODE_STRIP_SHIM", "1").strip() not in ("0", "false", "False")
 
 
+def strip_mcode_shim_vars(env: dict[str, str]) -> dict[str, str]:
+    """精确剥离 mcode **子进程**环境里的 shim 注入变量,返回同一个 dict。
+
+    两条 mcode 启动路径共用本 helper:
+      - ``McodeCLIClient._env()``(把 mcode 当大模型,一问一答);
+      - ``agent_gate.launcher.McodeLauncher.env()``(把 mcode 当 Agent Gate 操作员)。
+
+    只作用于调用方传入的环境字典:不改 ``os.environ``、不关全局 shim、不调
+    bulk guard 阈值、不影响 Claude/Qoder。开关
+    ``AGENT_GATE_MCODE_STRIP_SHIM=0``(或 ``false``/``False``)时原样返回,
+    用于回滚。
+    """
+    if _mcode_strip_shim_enabled():
+        for name in _SHIM_INJECT_VARS:
+            env.pop(name, None)
+    return env
+
+
 #: mcode 0.8 的多个进程共享同一 HOME/runtime SQLite；并行启动会互相争用迁移锁。
 #: 这是**进程内**线程锁，不是跨 Python 进程的互斥（复核修复阶段 3.2 明确此边界）。
 _MCODE_PROCESS_LOCK = threading.Lock()
@@ -568,10 +586,7 @@ class McodeCLIClient(_CLIClient):
         全局 shim、阈值、调用方进程环境均不变。
         """
         env = super()._env()
-        if _mcode_strip_shim_enabled():
-            for name in _SHIM_INJECT_VARS:
-                env.pop(name, None)
-        return env
+        return strip_mcode_shim_vars(env)
 
     def compose_prompt(self, system_prompt: str, prompt: str) -> str:
         if self.lightweight and system_prompt:

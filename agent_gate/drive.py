@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable, Optional
 
 from agent_gate import runner, service
+from agent_gate.diagnostics import redact_error_detail
 from agent_gate.launcher import AgentLauncher, summarize_output
 from agent_gate.mailbox import Mailbox, atomic_write_json, read_json
 from agent_gate.protocol import utc_now
@@ -91,6 +92,48 @@ def _terminate_process(proc: Any, *, grace_s: float = 5.0) -> None:
             pass
 
 
+#: Agent 会话错误摘要上限(脱敏后);不把完整 stderr / 命令行写进事件与 UI。
+_AGENT_ERR_SUMMARY_LIMIT = 300
+
+
+def summarize_agent_session_error(res: Any, *, has_progress: bool) -> dict[str, Any]:
+    """第15期 阶段 4:把一次 Agent 会话的失败信号归一成结构化、脱敏摘要。
+
+    只记录白名单字段:错误阶段(startup / execution / shutdown)、错误代码、
+    是否有进展,以及有限长度的 stderr 摘要;returncode / timed_out 由
+    ``agent_session`` 事件原有字段携带,避免重复键。
+    观测写入失败或字段缺失都不得改变 drive 状态机。
+    """
+    stderr = str(getattr(res, "stderr", "") or "")
+    low = stderr.lower()
+    rc = int(getattr(res, "returncode", 0) or 0)
+    timed_out = bool(getattr(res, "timed_out", False))
+    if "startup" in low:
+        stage = "startup"
+    elif "shutdown" in low or "close failed" in low:
+        stage = "shutdown"
+    elif rc != 0 or timed_out or stderr.strip():
+        stage = "execution"
+    else:
+        stage = "none"
+    if timed_out:
+        code = "agent_timeout"
+    elif "runtime_shutdown_failed" in low:
+        code = "runtime_shutdown_failed"
+    elif "startup cleanup failed" in low or "runtime startup" in low:
+        code = "runtime_startup_cleanup_failed"
+    elif rc != 0 or stderr.strip():
+        code = "agent_session_failed"
+    else:
+        code = ""
+    return {
+        "error_stage": stage,
+        "error_code": code,
+        "has_progress": has_progress,
+        "stderr_summary": redact_error_detail(stderr[-1000:], limit=_AGENT_ERR_SUMMARY_LIMIT),
+    }
+
+
 def drain_worker_after_agent_failure(
     mb: Mailbox,
     *,
@@ -102,6 +145,8 @@ def drain_worker_after_agent_failure(
     wall_deadline: Optional[float] = None,
     session_count: int = 0,
     reason: str = "agent_no_progress",
+    last_agent_error: Optional[dict[str, Any]] = None,
+    stall_limit: int = 0,
 ) -> dict[str, Any]:
     """Agent 无进展后的降级收敛:关闭待办任务,让 Worker 自己完成异常降级。
 
@@ -128,8 +173,14 @@ def drain_worker_after_agent_failure(
         mb.log_event("drive_degraded_drain_completed", thread_id=thread_id, **payload)
         return payload
 
-    mb.log_event("drive_stalled_detected", thread_id=thread_id, reason_code=reason,
-                 session_count=session_count, pending_task_count=len(mb.pending_ids()))
+    stalled_payload: dict[str, Any] = {
+        "thread_id": thread_id, "reason_code": reason,
+        "session_count": session_count, "pending_task_count": len(mb.pending_ids()),
+        "stall_limit": stall_limit,
+    }
+    if last_agent_error:
+        stalled_payload["last_agent_error"] = last_agent_error
+    mb.log_event("drive_stalled_detected", **stalled_payload)
     mb.log_event("drive_degraded_drain_started", thread_id=thread_id, reason_code=reason,
                  grace_s=grace_s, session_count=session_count)
     while True:
@@ -424,10 +475,19 @@ def drive(
                 (sdir / f"{sessions:03d}.out.txt").write_text(res.stdout[-6000:], encoding="utf-8")
                 (sdir / f"{sessions:03d}.err.txt").write_text(res.stderr[-3000:], encoding="utf-8")
                 after = service.status_summary(mb, thread_id=thread_id)["answered_tasks"]
-                mb.log_event("agent_session", n=sessions, returncode=res.returncode, timed_out=res.timed_out,
-                             answered_before=before, answered_after=after,
-                             **summarize_output(launcher.name, res.stdout))
-                stalled = 0 if after > before else stalled + 1
+                has_progress = after > before
+                try:
+                    session_error = summarize_agent_session_error(res, has_progress=has_progress)
+                except Exception:  # noqa: BLE001 — 观测失败不得改变状态机
+                    session_error = {}
+                try:
+                    mb.log_event("agent_session", n=sessions, returncode=res.returncode,
+                                 timed_out=res.timed_out, answered_before=before,
+                                 answered_after=after,
+                                 **session_error, **summarize_output(launcher.name, res.stdout))
+                except Exception:  # noqa: BLE001 — 观测写入失败不改变状态机
+                    pass
+                stalled = 0 if has_progress else stalled + 1
                 if stalled >= stall_limit:
                     # 不再直接 finish("stalled") 杀掉 Worker:先关闭待办任务,
                     # 让 Worker 读到 error 后执行节点已有的异常降级与 checkpoint。
@@ -441,15 +501,22 @@ def drive(
                         stop_event=stop,
                         wall_deadline=t0 + max_wall_s,
                         session_count=sessions,
+                        last_agent_error=session_error,
+                        stall_limit=stall_limit,
                     )
+                    error_hint = ""
+                    if session_error.get("error_code"):
+                        error_hint = (f",last_agent_error={session_error['error_code']}"
+                                      f"/{session_error['error_stage']}")
                     return finish(
                         drain["outcome"],
                         degraded=True,
                         degraded_reason=drain["reason"],
                         degraded_tasks=drain["degraded_tasks"],
+                        last_agent_error=session_error,
                         message=(f"连续 {stalled} 个 Agent 会话没有提交任何答案,已进入降级收敛;"
                                  f"worker={drain.get('worker_state')},"
-                                 f"degraded_tasks={drain['degraded_tasks']},见 {sdir}"),
+                                 f"degraded_tasks={drain['degraded_tasks']}{error_hint},见 {sdir}"),
                     )
                 continue
 

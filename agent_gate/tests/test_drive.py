@@ -150,6 +150,12 @@ def test_drive_degrades_and_drains_when_agent_makes_no_progress(tmp_path, monkey
             assert name in events, name
         persisted = json.loads((mb.root / "drive_result.json").read_text(encoding="utf-8"))
         assert persisted["outcome"] == "ask_human" and persisted["degraded"] is True
+        # 第15期 阶段 4:最后一次零进展会话的错误摘要能进入降级事件与 drive_result
+        stalled = next(e for e in mb.read_events(5000) if e["event"] == "drive_stalled_detected")
+        assert stalled["stall_limit"] == 2 and "last_agent_error" in stalled
+        assert "last_agent_error" in persisted
+        sessions = [e for e in mb.read_events(5000) if e["event"] == "agent_session"]
+        assert all("error_stage" in e and "has_progress" in e for e in sessions)
     finally:
         _kill_worker(out, "d2")
 

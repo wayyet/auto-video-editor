@@ -24,6 +24,7 @@ from agent_gate.cli_client import (
     QODER_ENV_KEEP,
     build_agent_env,
     run_process,
+    strip_mcode_shim_vars,
 )
 
 MCP_SERVER_NAME = "video-agent"   # 必须与 .mcp.json 里的服务名一致
@@ -177,6 +178,18 @@ class McodeLauncher(AgentLauncher):
             cmd += ["--model", self.model]
         # mcode 0.8.8 默认 PTC 会把 MCP 工具藏进 run_code,闸门协议需要直接工具名
         return cmd + mcode_no_ptc_args(self.executable) + self.extra_args
+
+    def env(self) -> dict[str, str]:
+        """Agent Gate 操作员会话的子进程环境(第15期 P1:补齐 SHIM 作用域)。
+
+        本类继承 ``AgentLauncher.env()``,默认 ``clean_env=False`` 会复制调用方
+        全部环境变量;此前只有 ``McodeCLIClient`` 做了精确剥离,导致创建台 B
+        链路的 mcode 操作员会话仍继承 WorkBuddy 注入的 NODE_OPTIONS /
+        CODEBUDDY_SAFE_DELETE_BULK_GUARD。这里复用同一 helper,只从本子进程
+        环境字典移除这两个变量,父进程与其它 Agent 均不受影响;
+        ``AGENT_GATE_MCODE_STRIP_SHIM=0`` 可回滚。
+        """
+        return strip_mcode_shim_vars(super().env())
 
 
 class QoderLauncher(AgentLauncher):

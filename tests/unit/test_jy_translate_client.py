@@ -10,6 +10,7 @@ import json
 
 import pytest
 
+from agent_gate.gate_client import LLMGateRejected, LLMGateTimeout
 from jy_common.translate_client import (
     TRANSLATION_PROMPT_VERSION,
     LLMTranslateClient,
@@ -200,8 +201,12 @@ def test_incident_shapes_retry_once_then_raise(bad) -> None:
 
 
 def test_trace_attempts_accumulate_cli_internal_failures() -> None:
-    """审查 §5.1:CLI 内部重试耗尽(attempts 随异常携带)时,外层两次尝试的
-    逐次摘要都进入最终 trace —— 不再只保留最后一轮的证据。"""
+    """审查 §5.1 + 第15期 阶段 2:CLI 内部重试耗尽(attempts 随异常携带)时,
+    外层两次尝试的逐次摘要都进入最终 trace。
+
+    新语义:异常是**调用失败**,外层业务尝试记 ``call_failed`` 而不是
+    ``validation_failed``(后者只用于 chat 成功返回后的 JSON/Schema 校验);
+    普通后端错误仍保留既有 1 次外层重试预算。"""
 
     class _CliLikeError(Exception):
         """模拟 CLIBackendInvalid:携带 CLI 内部逐次尝试摘要。"""
@@ -224,13 +229,15 @@ def test_trace_attempts_accumulate_cli_internal_failures() -> None:
     with pytest.raises(TranslationError, match="重试 1 次后仍失败") as exc_info:
         LLMTranslateClient(_CliLLM(), max_retries=1).translate(_segs("你好", "世界"))
     attempts = exc_info.value.trace["attempts"]
-    # 每个外层尝试 = 2 条 CLI 内层记录 + 1 条业务校验失败记录,共 6 条
+    # 每个外层尝试 = 2 条 CLI 内层记录 + 1 条业务调用失败记录,共 6 条
     assert [a["outer_attempt"] for a in attempts] == [1, 1, 1, 2, 2, 2]
     assert [a["cli_attempt"] for a in attempts] == [1, 2, None, 1, 2, None]
     assert [a["status"] for a in attempts] == [
-        "invalid_structured_output", "invalid_structured_output", "validation_failed",
-        "invalid_structured_output", "invalid_structured_output", "validation_failed",
+        "invalid_structured_output", "invalid_structured_output", "call_failed",
+        "invalid_structured_output", "invalid_structured_output", "call_failed",
     ]
+    assert all(a["error_code"] == "backend_error" for a in attempts if a["status"] == "call_failed")
+    assert all(a["retryable"] for a in attempts if a["status"] == "call_failed")
     assert attempts[0]["raw_head"].startswith('{"segments"')
     assert attempts[3]["raw_head"].startswith('{"segments"')  # 外层重试又漂回 segments
 

@@ -16,6 +16,9 @@
 - 翻译失败(schema 不符 / index 缺重 / 空译文 / LLM 异常)重试 1 次后抛
   :class:`TranslationError` —— fail-closed:marker 不落盘,resume 可重试,
   绝不把未翻译段当成功。
+  - 第15期 阶段 2:先判断 ``trace.ok``。调用失败(Gate 任务终态 / 超时 /
+    后端异常)与模型真实格式错误分开诊断;Gate 终态错误在当前 Worker 内
+    不再对同一 task_id 做无意义重试。
 """
 
 from __future__ import annotations
@@ -253,6 +256,29 @@ class LLMTranslateClient:
             for rec in trace.get("attempts") or []:
                 if isinstance(rec, dict):
                     all_attempts.append({**rec, "outer_attempt": attempt + 1})
+            if not trace.get("ok", False):
+                # 第15期 阶段 2:调用失败 ≠ 模型输出不符合 Schema。
+                # chat_json_with_trace 在异常时返回 ({}, trace),绝不能把这里的
+                # {} 交给 _validate_and_merge,否则会误报「缺少 translations 数组」。
+                last_trace = trace
+                last_error = TranslationError(self._call_failure_message(trace), trace=trace)
+                all_attempts.append({
+                    "outer_attempt": attempt + 1,
+                    "cli_attempt": None,  # Gate 调用失败不伪造 CLI 推理次数
+                    "status": "call_failed",
+                    "error_type": str(trace.get("error_type") or ""),
+                    "error_code": str(trace.get("error_code") or "backend_error"),
+                    "retryable": bool(trace.get("retryable", True)),
+                    "error_detail": str(trace.get("error_detail") or "")[:300],
+                    "raw_head": str(trace.get("raw_head") or "")[:600],
+                })
+                if not trace.get("retryable", True):
+                    # Gate 任务已终态 / 等待超时:同一 Worker 再问同一 task_id
+                    # 只会立即被 _failed 拒绝,直接收敛,不浪费重试预算。
+                    final_trace = dict(last_trace)
+                    final_trace["attempts"] = all_attempts
+                    raise TranslationError(str(last_error), trace=final_trace)
+                continue
             try:
                 return self._validate_and_merge(obj, batch, expected_indexes)
             except TranslationError as exc:
@@ -271,6 +297,25 @@ class LLMTranslateClient:
         raise TranslationError(
             f"翻译重试 {self._max_retries} 次后仍失败: {last_error}", trace=final_trace
         )
+
+    @staticmethod
+    def _call_failure_message(trace: dict[str, Any]) -> str:
+        """构造调用失败文案:错误类型 / 任务标识 / 重试属性 / 是否有原始输出。
+
+        真实模型格式错误走 ``_validate_and_merge`` 的既有文案,不受本方法影响。
+        """
+        error_type = str(trace.get("error_type") or "UnknownError")
+        error_code = str(trace.get("error_code") or "backend_error")
+        task_id = str(trace.get("task_id") or "unknown")
+        retryable = "true" if trace.get("retryable", True) else "false"
+        raw_note = ("有模型原始输出" if trace.get("raw_available")
+                    else "本次没有模型原始输出")
+        detail = str(trace.get("error_detail") or "")[:300]
+        msg = (
+            f"翻译调用失败(error_type={error_type}, error_code={error_code}, "
+            f"task_id={task_id}, retryable={retryable}):{raw_note}"
+        )
+        return f"{msg};{detail}" if detail else msg
 
     def _call_llm(
         self,

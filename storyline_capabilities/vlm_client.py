@@ -22,6 +22,8 @@ import json
 from pathlib import Path
 from typing import Any, Iterable, Optional, Protocol, runtime_checkable
 
+from agent_gate.diagnostics import redact_error_detail
+
 
 # ---------------------------------------------------------------------------
 # 协议
@@ -169,8 +171,40 @@ def register_default_clients() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 调用便捷函数 — 让 capability 实现更短
+# 调用异常的结构化诊断(第15期 阶段 2)
 # ---------------------------------------------------------------------------
+def classify_chat_exception(exc: BaseException) -> dict[str, Any]:
+    """把 ``client.chat()`` 异常归一成机器可读字段,**不解析** ``repr(exc)`` 文本。
+
+    字段:``error_type`` / ``error_code`` / ``task_id`` / ``retryable`` /
+    ``error_detail``。``retryable`` 表示**当前 Worker 进程内**重试是否可能产生
+    新结果:Gate 任务终态(``LLMGateRejected``)与等待超时(``LLMGateTimeout``)
+    都为 False —— 确定性 task_id 在 ``GateLLMClient._failed`` 中已终态,再问
+    一次只会立即被拒。普通传输/后端异常保持 True,沿用既有有限重试预算。
+    """
+    detail = str(getattr(exc, "detail", "") or str(exc))
+    out: dict[str, Any] = {
+        "error_type": type(exc).__name__,
+        "error_code": "backend_error",
+        "task_id": str(getattr(exc, "task_id", "") or "") or None,
+        "retryable": True,
+        "error_detail": redact_error_detail(detail),
+    }
+    # 延迟 import:异常分类不应把 gate_client(及其 mailbox/media 依赖)拖进
+    # 本模块的 import 期;异常路径里任何二次异常都不得覆盖原始异常语义。
+    try:
+        from agent_gate.gate_client import LLMGateRejected, LLMGateTimeout
+    except Exception:  # noqa: BLE001
+        return out
+    if isinstance(exc, LLMGateTimeout):
+        out["error_code"] = "gate_timeout"
+        out["retryable"] = False
+    elif isinstance(exc, LLMGateRejected):
+        out["error_code"] = str(getattr(exc, "reason", "") or "").strip() or "gate_rejected"
+        out["retryable"] = False
+    return out
+
+
 def chat_json_with_trace(
     *,
     system_prompt: str,
@@ -197,6 +231,11 @@ def chat_json_with_trace(
          "attempts": list}    # 仅 ok=False 且异常携带时存在:CLI 逐次尝试摘要
                               # (cli_attempt/status/validation_error/raw_head,
                               # 截断留证;凭据/环境变量/命令行不入记录)
+
+    第15期 阶段 2:``ok=False`` 时追加机器可读字段 ``error_type`` /
+    ``error_code``(如 agent_unavailable / gate_timeout / backend_error)/
+    ``task_id`` / ``retryable`` / ``error_detail``(截断且脱敏)。返回契约
+    仍是 ``(parsed_obj, trace)``,异常不向上抛,由调用方先消费 ``trace.ok``。
     """
     trace: dict[str, Any] = {
         "ok": False,
@@ -215,6 +254,12 @@ def chat_json_with_trace(
         )
     except Exception as exc:  # noqa: BLE001
         trace["error"] = repr(exc)
+        # 机器可读诊断字段(best-effort:写诊断失败不得覆盖原始异常语义)
+        try:
+            trace.update(classify_chat_exception(exc))
+        except Exception:  # noqa: BLE001
+            trace.update({"error_type": type(exc).__name__, "error_code": "backend_error",
+                          "task_id": None, "retryable": True, "error_detail": ""})
         # 2026-11-20 形状漂移审查 §5.1:CLI 适配器(CLIBackendInvalid/Failed 等)
         # 现在携带逐次尝试摘要(attempts,含有限长度 raw_head);没有原始输出时
         # 显式 raw_available=False,不用空字符串伪装成模型输出。
@@ -318,6 +363,7 @@ __all__ = [
     "register_default_clients",
     "chat_json",
     "chat_json_with_trace",
+    "classify_chat_exception",
     "chat_text",
     "parse_json_loose",
 ]

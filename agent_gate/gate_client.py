@@ -30,7 +30,14 @@ class LLMGateError(Exception):
 
 
 class LLMGateTimeout(LLMGateError):
-    """等 Agent 回答超时。"""
+    """等 Agent 回答超时。
+
+    ``task_id`` 为机器可读字段,供 trace / 事件关联;``str(e)`` 保持原文本。
+    """
+
+    def __init__(self, message: str, *, task_id: str | None = None) -> None:
+        super().__init__(message)
+        self.task_id = task_id
 
 
 class LLMGateRejected(LLMGateError):
@@ -112,7 +119,7 @@ class GateLLMClient:
         if done is not None:  # 重启后重放:上次已经答过
             return answer_to_text(done["answer"])
         if tid in self._failed:  # 同一进程里已经放弃过,别再等一遍
-            raise LLMGateRejected(f"任务 {tid} 本次运行已放弃")
+            raise LLMGateRejected(f"任务 {tid} 本次运行已放弃", task_id=tid)
 
         if self.mailbox.read_task(tid) is None:
             self._create_task(
@@ -197,5 +204,5 @@ class GateLLMClient:
                         return answer_to_text(rec["answer"])
                 self.mailbox.log_event("task_timeout", task_id=tid, close_result=outcome)
                 self._failed.add(tid)
-                raise LLMGateTimeout(f"任务 {tid} 等待超过 {self.timeout_s:.0f}s")
+                raise LLMGateTimeout(f"任务 {tid} 等待超过 {self.timeout_s:.0f}s", task_id=tid)
             self._sleep(self.poll_s)

@@ -681,7 +681,20 @@ def run_worker(
     except BaseException as e:  # noqa: BLE001 — 任何失败都要落盘,方便 Agent 汇报
         w.set(STATE_FAILED, error={"type": type(e).__name__, "message": str(e)[:2000],
                                    "traceback": traceback.format_exc()[-4000:]})
-        mb.log_event("worker_failed", error=f"{type(e).__name__}: {e}"[:500])
+        # 第15期 阶段 4:能力层若携带结构化 trace(如 TranslationError.trace),
+        # 把机器可读字段并入 worker_failed 事件,便于与 Drive/UI 对齐诊断。
+        # 只取白名单字段,且整段 best-effort:观测失败不得改变业务状态机。
+        worker_diag: dict[str, Any] = {}
+        try:
+            exc_trace = getattr(e, "trace", None)
+            if isinstance(exc_trace, dict):
+                for key in ("error_type", "error_code", "task_id", "retryable",
+                            "raw_available"):
+                    if key in exc_trace:
+                        worker_diag[key] = exc_trace[key]
+        except Exception:  # noqa: BLE001
+            worker_diag = {}
+        mb.log_event("worker_failed", error=f"{type(e).__name__}: {e}"[:500], **worker_diag)
         if not stream_started:
             _emit_run_event(thread_id, "run.failed", run_id,
                             {"error": {"type": type(e).__name__, "message": str(e)[:2000]}})
