@@ -355,6 +355,7 @@
     let source = null;
     let csrfToken = null;
     let resumeGuidanceShown = false;
+    let resumeSubmitting = false;  // 第15期:202 之后仍保持 resuming,由 SSE 状态驱动解锁
     let currentRecord = null;
     let currentDetail = null;  // 详情载荷(含 history/artifacts),查看模式只读展示
     let gateStatus = null;
@@ -1282,6 +1283,7 @@
         resumeBox.classList.remove("active");
       } else if (["completed", "failed", "cancelled", "need_input", "budget_exhausted", "stalled", "crashed", "unknown"].includes(st)) {
         resumeBox.classList.remove("active");
+        setResumeBusy(false);
       }
     }
 
@@ -1291,6 +1293,8 @@
     async function showResumePanel() {
       const tid = liveThreadId;
       if (!tid) return;
+      // 回到 waiting_human(新关卡/同一关卡再次挂起)才解锁恢复按钮。
+      setResumeBusy(false);
       resumeText.textContent = "工作流已暂停在人工关卡,等待人工处理(正常状态,不是失败)。";
       showResumeError("");
       resumeNote.textContent = "";
@@ -1323,6 +1327,27 @@
       return `<div style="margin-top:4px"><span class="hint">${label}:</span> ` +
         `<code style="word-break:break-all">${esc(p)}</code></div>`;
     }
+    // 第15期 §5.3:关卡② 卡片把 Thread / 草稿角色 / 草稿名 / 完整路径 /
+    // BGM 检测结果放在同一上下文,避免用户操作英文分支或旧 Thread 草稿。
+    function bgmIdentityBlock(g) {
+      if (g.checkpoint !== "②") return "";
+      const p = g.bgm_precheck || {};
+      const tid = p.thread_id || liveThreadId || "-";
+      const path = p.draft_path || (g.draft_paths || [])[0] || "";
+      const dir = p.draft_dir || (g.draft_dirs || [])[0] || "";
+      const name = p.draft_name || (dir ? dir.split(/[\\/]/).filter(Boolean).pop() : "") || "-";
+      const count = Number.isFinite(p.bgm_segment_count) ? p.bgm_segment_count : "未知";
+      const mtime = p.draft_mtime || "未知";
+      const status = p.ok === true ? "已检测到 BGM" : (p.code ? `未通过(${esc(p.code)})` : "未检测");
+      return `<div style="margin-top:6px;padding:6px;border:1px dashed var(--st-wait);border-radius:4px">` +
+        `<div><strong>关卡② 唯一检测对象:中文主草稿(zh_main)</strong></div>` +
+        `<div class="hint">Thread ID:<code>${esc(tid)}</code> | 草稿名:<code>${esc(name)}</code> | 草稿角色:<code>zh_main</code></div>` +
+        pathLine("完整草稿文件", path) + pathLine("完整草稿目录", dir) +
+        `<div class="hint">BGM 段数:<strong>${esc(count)}</strong> | 最后修改(UTC):${esc(mtime)} | 预检:${status}</div>` +
+        `<div class="hint">反向提示:en_branch_* 是英文输出分支,不是本关卡输入;其他 Thread 的草稿不可复用。</div>` +
+        (path ? `<button class="btn" type="button" data-copy-path="${esc(path)}" style="margin-top:6px">复制完整路径</button>` : "") +
+        `</div>`;
+    }
     // 第14期:login_gate 专用渲染状态(控件 → 结构化 resume value)
     let loginGateMeta = null;
     const resumeErrBanner = $("resumeErrBanner");
@@ -1332,6 +1357,11 @@
       if (!resumeErrBanner) return;
       resumeErrBanner.textContent = text;
       resumeErrBanner.style.display = text ? "" : "none";
+    }
+    function setResumeBusy(busy, label) {
+      resumeSubmitting = !!busy;
+      btnResume.disabled = !!busy;
+      btnResume.textContent = busy ? (label || "恢复中…") : "确认恢复";
     }
     // Rev.2/P0-07:动作严格来自服务端白名单;字段缺失或空数组一律不开放动作,
     // 绝不回退成默认集合(否则终态/异常态会显示本不允许的动作)。
@@ -1570,6 +1600,7 @@
           `<span class="hint">${esc(g.node || "")}</span></legend>` +
           (g.instructions ? `<div>${esc(g.instructions)}</div>` : "") +
           `<div class="hint" style="margin-top:4px">${esc(g.action_hint || "")}</div>` +
+          bgmIdentityBlock(g) +
           (g.assembly_qc_status
             ? `<div class="hint" style="margin-top:4px">Assembly QC: <strong>${esc(g.assembly_qc_status)}</strong>` +
               (qcWarns.length ? `;关键问题:${esc(qcWarns.join(" | "))}` : "") +
@@ -1619,6 +1650,19 @@
         await submitLoginGateAction(actionBtn.dataset.lgAction || "confirm", actionBtn);
         return;
       }
+      // 第15期 §5.3:复制服务端给出的完整草稿文件路径(不打开、不修改文件)。
+      const copyBtn = ev.target.closest("[data-copy-path]");
+      if (copyBtn) {
+        ev.preventDefault();
+        const text = copyBtn.dataset.copyPath || "";
+        try {
+          await navigator.clipboard.writeText(text);
+          resumeNote.textContent = "已复制完整草稿路径(仅复制路径,不会打开剪映或导入草稿)。";
+        } catch (e) {
+          showResumeError("复制失败,请手动选择上方完整路径: " + text);
+        }
+        return;
+      }
       // P1-7:同时处理"打开草稿目录"与"打开 assembly 报告/预览目录"两类按钮,
       // 目标种类一律由按钮 data 属性声明,路径由服务端从 checkpoint state 取。
       const btn = ev.target.closest("[data-open-dir],[data-open-assembly]");
@@ -1644,7 +1688,13 @@
         body: JSON.stringify(body || {}),
       });
       const data = await r.json().catch(() => ({}));
-      if (!r.ok) throw friendlyError(r.status, String(data.detail || r.statusText || ""));
+      if (!r.ok) {
+        const err = friendlyError(r.status, String(data.detail || r.statusText || ""));
+        // 第15期:关卡② 预检返回结构化 error,供恢复卡片展示目标草稿身份。
+        if (data && data.error && typeof data.error.code === "string"
+            && data.error.code.startsWith("BGM_")) err.bgm = data.error;
+        throw err;
+      }
       return data;
     }
     btnResume.addEventListener("click", async () => {
@@ -1655,29 +1705,43 @@
         await submitLoginGateAction("confirm", btnResume);
         return;
       }
+      if (resumeSubmitting) return;
       const parsed = parseResumeValue(resumeValue.value);
       if (!parsed.ok) { showResumeError(parsed.error); return; }
-      btnResume.disabled = true;
+      setResumeBusy(true, "提交中…");
       showResumeError("");
       try {
         const resp = await postJson(CONSOLE_API_PATHS.resumeRun(tid), {
           checkpoint: resumeCheckpoint.value.trim() || null,
           value: parsed.value,
         });
+        // 202 = 已受理,不是关卡已通过;按钮保持 resuming,由 SSE/事件状态解锁。
+        setResumeBusy(true, "恢复中…");
         resumeBox.classList.remove("active");
         resumeGuidanceShown = false;
         runMeta.textContent = "执行状态:恢复已提交,等待执行事件…";
-        resumeNote.textContent = `已受理(attempt=${esc(resp?.attempt_id || "-")}),正在恢复。`;
+        resumeNote.textContent = `已受理(attempt=${esc(resp?.attempt_id || "-")}),正在恢复;202 不代表关卡已通过。`;
       } catch (err) {
+        setResumeBusy(false);
         const code = Number(err?.code || 0);
+        const bgm = err?.bgm;
+        if (bgm) {
+          const msg =
+            `${err?.detail || err?.message || "关卡② BGM 预检未通过"}\n` +
+            `草稿角色:${bgm.draft_role || "zh_main"} | 草稿名:${bgm.draft_name || "-"}\n` +
+            `完整路径:${bgm.draft_path || "-"}\n` +
+            `BGM 段数:${bgm.bgm_segment_count ?? 0}。没有启动恢复任务,请编辑上述中文主草稿并保存后再恢复。`;
+          showResumeError(msg);
+          if (code === 409) await reloadGateCards();  // 刷新 BGM 计数与 mtime
+          showResumeError(msg);  // renderGateCards 会清空错误横幅,这里重新展示
+          return;
+        }
         showResumeError(
           code === 409
             ? `${err?.message || "关卡状态已变化"}\n已重新读取关卡,请确认最新状态后再操作。`
             : (err?.message || "恢复提交失败")
         );
         if (code === 409) await reloadGateCards();
-      } finally {
-        btnResume.disabled = false;
       }
     });
 

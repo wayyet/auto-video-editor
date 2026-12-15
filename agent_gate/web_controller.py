@@ -579,6 +579,22 @@ def _spawn_resume_drive(
             if has_checkpoint is False:
                 raise GateControlError("没有可恢复的 worker checkpoint", status_code=409)
 
+        # 第15期 §6.1:Agent Gate 所有 resume 路径都要过关卡② 内容预检。
+        # checkpoint 由 _resume_values 从服务端挂起关卡解析,不信任调用方 UI;
+        # BGM 缺失/草稿不可读时直接拒绝,不写 mailbox、不启动 drive。
+        if mode == "resume":
+            from web.bgm_gate_resume import is_bgm_checkpoint, validate_bgm_gate_resume
+
+            if is_bgm_checkpoint(checkpoint):
+                bgm_error = validate_bgm_gate_resume(
+                    thread_id=tid, checkpoint=checkpoint
+                )
+                if bgm_error is not None:
+                    raise GateControlError(
+                        f"{bgm_error['code']}: {bgm_error['message']}",
+                        status_code=bgm_error["status"],
+                    )
+
         if mode == "attach":
             guard_result = {"ok": True, "problems": [], "hashes": {}}
         elif draft_guard is not None:

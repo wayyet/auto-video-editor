@@ -51,6 +51,7 @@ from starlette.concurrency import run_in_threadpool
 
 import config  # 运行时读 config.CONSOLE_*(可 monkeypatch),不在 import 期固化值
 from web.api_workflow import _verify_same_origin
+from web.bgm_gate_resume import is_bgm_checkpoint
 from web import cache_cleaner, console_service
 from web.console_service import (
     CONSOLE_GATE_AGENTS,
@@ -593,8 +594,19 @@ def _fetch_gate_data_sync(thread_id: str) -> tuple[list[dict[str, Any]], dict[st
 
 
 def _fetch_gate_views_sync(thread_id: str) -> list[dict[str, Any]]:
-    """只取展示载荷(gates 端点用;state values 留给 open-draft-dir 复用入口)。"""
-    gates, _values = _fetch_gate_data_sync(thread_id)
+    """取展示载荷(gates 端点用);关卡②附只读 BGM 预检视图(第15期 §5.3)。
+
+    身份信息(Thread/草稿角色/草稿名/完整路径/BGM 计数/mtime)全部由服务端
+    checkpoint state 派生,不信任前端;预检视图不决定放行,只用于展示。
+    """
+    from web.bgm_gate_resume import bgm_gate_view, is_bgm_checkpoint
+
+    gates, values = _fetch_gate_data_sync(thread_id)
+    if any(is_bgm_checkpoint(g.get("checkpoint")) for g in gates):
+        view = bgm_gate_view(values, thread_id=thread_id)
+        for gate in gates:
+            if is_bgm_checkpoint(gate.get("checkpoint")):
+                gate["bgm_precheck"] = view
     return gates
 
 
@@ -794,8 +806,9 @@ def resume_run(request: Request, thread_id: str, body: ResumeBody) -> JSONRespon
     # 关卡上,恢复必然撞 LangGraph 内部错误;在此明确 409 作废提示。
     # 取数失败(PG 抖动等)不拦:放行到 resume_run 的既有 pg_check/503 语义。
     _gate_fetch_failed = False
+    _gate_values: dict[str, Any] = {}
     try:
-        _pending_gates = _fetch_gate_data_sync(thread_id)[0]
+        _pending_gates, _gate_values = _fetch_gate_data_sync(thread_id)
     except Exception:  # noqa: BLE001 — 守卫只做增强,不替代恢复主链的 fail-closed
         _pending_gates = []
         _gate_fetch_failed = True
@@ -862,6 +875,29 @@ def resume_run(request: Request, thread_id: str, body: ResumeBody) -> JSONRespon
                     body.value.get("operator_label")
                 ),
             }
+
+    # 第15期 §5.2/§6.1:关卡② BGM 内容预检 —— 在启动 worker 之前拒绝
+    # "草稿合法但无 BGM"的无效恢复,返回结构化 409/503 + 目标草稿身份。
+    # checkpoint 以服务端 pending gates 为准;路径只取当前 Thread 的 state。
+    # 节点内的最终磁盘复检继续保留,此处通过不代表关卡已放行。
+    if not retry_mode and is_bgm_checkpoint(resolved_checkpoint):
+        from web.bgm_gate_resume import validate_bgm_gate_resume
+
+        bgm_error = validate_bgm_gate_resume(
+            thread_id=thread_id,
+            checkpoint=resolved_checkpoint,
+            values=None if _gate_fetch_failed else _gate_values,
+        )
+        if bgm_error is not None:
+            return JSONResponse(
+                status_code=bgm_error["status"],
+                content={
+                    "ok": False,
+                    "error": bgm_error,
+                    # 兼容既有前端错误解析(postJson 读 data.detail)
+                    "detail": bgm_error["message"],
+                },
+            )
 
     try:
         record = console_service.resume_run(

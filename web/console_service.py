@@ -2140,6 +2140,20 @@ def resume_run(
     validate_thread_id(thread_id)
     record, task_dir = _load_record_and_dir(thread_id)
 
+    # 第15期 §6.1:服务层关卡② 内容预检(覆盖 Agent Gate/legacy 两条分派分支,
+    # 也覆盖非 API 调用方);节点最终磁盘复检不受影响,仍由 node_12 负责。
+    from web.bgm_gate_resume import is_bgm_checkpoint, validate_bgm_gate_resume
+
+    if is_bgm_checkpoint(checkpoint):
+        bgm_error = validate_bgm_gate_resume(
+            thread_id=thread_id, checkpoint=checkpoint
+        )
+        if bgm_error is not None:
+            raise ConsoleLaunchError(
+                f"{bgm_error['code']}: {bgm_error['message']}",
+                status_code=bgm_error["status"],
+            )
+
     if record.get("controller") == "agent_gate":
         from agent_gate.web_controller import GateControlError
         from agent_gate.web_controller import qa_recheck_active

@@ -520,6 +520,26 @@ async def _resume_async_impl(args: argparse.Namespace) -> int:
             )
             return EXIT_OK
 
+        # 第15期 §6.1:入口 A(CLI)关卡② 内容预检 —— 与 Web/Agent Gate 共用
+        # 同一 helper 与节点同口径计数,避免 CLI 恢复绕过服务端 BGM 预检。
+        from web.bgm_gate_resume import inspect_bgm_draft, is_bgm_checkpoint
+
+        if is_bgm_checkpoint(matched.get("checkpoint")):
+            bgm = inspect_bgm_draft(dict(snapshot.values or {}), thread_id=thread_id)
+            for name, sha in (
+                ("draft_content.json", bgm["draft_sha256"]),
+                ("draft_info.json", bgm["draft_info_sha256"]),
+            ):
+                if sha:
+                    print(f"[resume] sha256[{name}]={sha}", file=sys.stderr)
+            if not bgm["ok"]:
+                print(
+                    f"[resume] ✗ 关卡② BGM 预检未通过({bgm['code']},退出码 "
+                    f"{EXIT_RESUME_GUARD}): {bgm['message']}",
+                    file=sys.stderr,
+                )
+                return EXIT_RESUME_GUARD
+
         # 阶段 3(人工关卡与剪映草稿导入):恢复前文件安全门禁。
         # dry-run 不受影响(只读);真实恢复前要求剪映已关闭 + 草稿可解析,
         # 通过时把人工修改后草稿的 SHA-256 打到 stderr 供审计留档。

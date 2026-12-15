@@ -35,8 +35,10 @@ GATE_META: dict[str, dict[str, str]] = {
         "title": "② 添加 BGM",
         "node": "node_12_human_add_bgm",
         "action_hint": (
-            "只需在中文主草稿添加一次 BGM;确认恢复后工作流会自动把音轨镜像到"
-            "英文分支草稿(人工不必在两份草稿里重复添加)。"
+            "本关卡唯一检测对象是当前 Thread 的中文主草稿 AutoVideo_<thread_id>,"
+            "只需在其中添加一次 BGM 并保存;en_branch_* 是英文输出分支、其他 Thread "
+            "草稿都不是本关卡输入。放行后节点会尝试把音轨镜像到英文分支草稿"
+            "(人工不必在两份草稿里重复添加),英文镜像结果需单独验收。"
         ),
     },
     # 第14期 Phase 4:登录人工关卡(独立 checkpoint,不是已下线的③)。
