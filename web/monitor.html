@@ -625,36 +625,95 @@
       } catch (e) { /* gates 不可用不阻断面板 */ }
     }
 
-    // 登录关卡:隐藏通用恢复输入,只给出创建台入口(不在监控页构造 login_gate 载荷)
+    // 第16期:登录关卡「确认恢复」= 提交结构化 confirm(gate_id + gate_nonce + action),
+    // 绝不提交通用 value=true。是否放行由服务端在同一浏览器会话逐平台复核决定:
+    // 未全部已登录时流程继续停在本节点。按钮只在服务端白名单含 confirm 时可点。
+    let monitorLoginGate = null;
+    function setGenericResumeInputsVisible(visible) {
+      [resumeCheckpoint, resumeValue].forEach((el) => {
+        const label = el.closest("label");
+        if (label) label.style.display = visible ? "" : "none";
+        el.setAttribute("aria-hidden", visible ? "false" : "true");
+      });
+    }
     function applyLoginGateBlock(tid, gate) {
-      resumeText.textContent =
-        "该任务停在登录关卡:监控页不提供通用放行(禁止 value=true 绕过),请到创建台处理。";
-      resumeErr.textContent = gate.phase
+      monitorLoginGate = gate;
+      resumeCheckpoint.value = "login_gate";
+      setGenericResumeInputsVisible(false);
+      const allow = Array.isArray(gate.available_actions) ? gate.available_actions : [];
+      const legacyV1 = Number(gate.checklist_schema_version || 1) < 2;
+      const canConfirm = allow.includes("confirm") && !legacyV1;
+      const phaseLine = gate.phase
         ? `当前阶段:${gate.phase}${gate.reason_code ? " · 原因:" + gate.reason_code : ""}`
         : "";
-      [...resumeBox.querySelectorAll("input,button")].forEach((el) => {
-        if (el.id === "btnGoConsole") return;
-        el.disabled = true;
-      });
+      if (canConfirm) {
+        resumeText.textContent =
+          "该任务停在「登录态人工确认」:请在任务专用浏览器窗口完成登录后点击「确认恢复」。" +
+          "服务端会在同一浏览器会话逐平台复核,全部已登录才继续下一步;否则继续停在本节点等待。";
+      } else {
+        resumeText.textContent = legacyV1
+          ? "该任务是旧版登录关卡(需逐项勾选),请到创建台处理。"
+          : "当前阶段不能确认恢复(服务端未开放 confirm):" +
+            "如登录会话不可用,请到创建台点「重启登录会话」,窗口恢复后再回来确认。";
+      }
+      resumeErr.textContent = phaseLine;
+      btnResume.disabled = !canConfirm;
+      btnResume.title = canConfirm ? "提交确认,由服务端同会话复核登录状态" : "当前阶段不可确认";
       const link = $("btnGoConsole");
       if (link) {
         link.style.display = "";
+        link.disabled = false;
         link.onclick = () => { window.location.href = `/console?thread_id=${encodeURIComponent(tid)}`; };
       }
     }
 
     function resetLoginGateBlock() {
+      monitorLoginGate = null;
+      setGenericResumeInputsVisible(true);
       [...resumeBox.querySelectorAll("input,button")].forEach((el) => { el.disabled = false; });
+      btnResume.title = "";
       const link = $("btnGoConsole");
       if (link) { link.style.display = "none"; link.onclick = null; }
+    }
+
+    async function submitMonitorLoginConfirm(tid) {
+      const gate = monitorLoginGate;
+      if (!gate || !gate.gate_nonce) {
+        resumeErr.textContent = "登录关卡状态未就绪:请刷新恢复面板后再确认(不会提交通用放行值)。";
+        return;
+      }
+      btnResume.disabled = true;
+      resumeErr.textContent = "已提交,等待服务端受理…";
+      try {
+        await postJson(CONSOLE_API_PATHS.resumeRun(tid), {
+          checkpoint: "login_gate",
+          value: {
+            checkpoint: "login_gate",
+            gate_id: gate.gate_id || "login_gate",
+            gate_nonce: gate.gate_nonce,
+            action: "confirm",
+          },
+        });
+        resumeBox.classList.remove("active");
+        resumeGuidanceShown = false;
+        renderMeta("已提交确认(202 只代表受理):服务端正在同一浏览器会话复核登录状态;未全部通过会继续停在本节点。");
+        loadHistory();
+      } catch (err) {
+        const code = Number(err?.code || err?.status || 0);
+        resumeErr.textContent = (err && err.message ? err.message : "确认提交失败") +
+          (code === 409 ? "(关卡状态或 nonce 已变化,已重新读取,请看最新状态后再确认)" : "");
+        // 409 只刷新关卡,不自动重放用户动作
+        if (code === 409) await showResumePanel();
+        else btnResume.disabled = false;
+      }
     }
 
     btnResume.addEventListener("click", async () => {
       const tid = (threadInput.value || "").trim();
       if (!tid) { resumeErr.textContent = "请先订阅一个任务"; return; }
-      // P1-03:登录关卡不得从监控页用通用 true 恢复(服务端也会 422,这里提前拦)
-      if (resumeCheckpoint.value.trim() === "login_gate") {
-        resumeErr.textContent = "登录关卡请到创建台处理(监控页不提供通用放行值)。";
+      // P1-03:登录关卡不得从监控页用通用 true 恢复;第16期改为提交结构化 confirm
+      if (resumeCheckpoint.value.trim() === "login_gate" || monitorLoginGate) {
+        await submitMonitorLoginConfirm(tid);
         return;
       }
       const parsed = parseResumeValue(resumeValue.value);

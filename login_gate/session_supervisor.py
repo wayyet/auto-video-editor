@@ -794,21 +794,47 @@ class SessionSupervisor:
             )
         return rec, None
 
+    @staticmethod
+    def _page_key(platform: str, url: str) -> str:
+        """登录页去重键:平台 + 规整后的 URL(去首尾空白与末尾斜杠)。"""
+        return f"{platform}|{str(url or '').strip().rstrip('/')}"
+
     def open_platform_tabs(self, *, thread_id, gate_id, session_id,
                            identity_token, platforms,
                            urls: Optional[dict[str, str]] = None) -> dict[str, Any]:
-        _, err = self._resolve(thread_id=thread_id, gate_id=gate_id,
-                               session_id=session_id, identity_token=identity_token)
+        rec, err = self._resolve(thread_id=thread_id, gate_id=gate_id,
+                                 session_id=session_id, identity_token=identity_token)
         if err is not None:
             return err
-        # urls 由调用方给(平台登录页事实源在节点侧);旧测试替身不认识该参数,缺省不传
-        extra = {"urls": dict(urls)} if urls else {}
-        result = self.backend.open_tabs(
-            session_id=session_id, platforms=list(platforms), **extra
-        )
-        if not result.get("ok", True):
-            return self._err(ERR_BACKEND_FAILED, message=str(result.get("error", "")))
-        return {"ok": True, "platforms": result.get("platforms", {})}
+        # 第16期:按"会话 × 页面"去重 —— 同一会话里已成功打开的登录页不再新开标签,
+        # 节点重放/复核失败回到关卡/状态检查都不会重复弹窗。记录挂在会话注册项上,
+        # 会话重建(create_or_get 生成新注册项)即开始新的去重周期。
+        url_map = dict(urls or {})
+        opened_pages = rec.get("opened_pages") if isinstance(rec.get("opened_pages"), dict) else {}
+        merged: dict[str, Any] = {}
+        todo: list[str] = []
+        for p in platforms:
+            if self._page_key(p, url_map.get(p, "")) in opened_pages:
+                merged[p] = {"ready": True, "deduped": True}
+            else:
+                todo.append(p)
+        if todo:
+            # urls 由调用方给(平台登录页事实源在节点侧);旧测试替身不认识该参数,缺省不传
+            todo_urls = {p: url_map[p] for p in todo if p in url_map}
+            extra = {"urls": todo_urls} if todo_urls else {}
+            result = self.backend.open_tabs(
+                session_id=session_id, platforms=list(todo), **extra
+            )
+            if not result.get("ok", True):
+                return self._err(ERR_BACKEND_FAILED, message=str(result.get("error", "")))
+            for p in todo:
+                row = (result.get("platforms") or {}).get(p)
+                merged[p] = row if isinstance(row, dict) else {"ready": False}
+                if isinstance(row, dict) and row.get("ready"):
+                    opened_pages[self._page_key(p, url_map.get(p, ""))] = _utc_now()
+            rec["opened_pages"] = opened_pages
+            self._persist()
+        return {"ok": True, "platforms": merged}
 
     def health(self, *, thread_id, gate_id, session_id,
                identity_token) -> dict[str, Any]:

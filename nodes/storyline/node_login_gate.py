@@ -1024,6 +1024,163 @@ def _close_gate_session(
 
 
 # ---------------------------------------------------------------------------
+# 第16期:阻塞放行 + 登录页按"会话 × 页面"去重
+# ---------------------------------------------------------------------------
+#: supervisor 对"同 thread+gate 会话已被关卡自己 close(CLOSED)"的拒绝码。
+#: 上一轮关卡通过/取消时会主动关闭会话;新一轮关卡必须能重新打开登录窗口,
+#: 否则直接落入 session_unavailable(第16期现场 QA 第2轮 GATE_SESSION_UNAVAILABLE 的成因之一)。
+_ERR_SESSION_CLOSED = "PROFILE_OWNER_CONFLICT"
+
+
+def _create_or_get_gate_session(
+    client: Any, *, thread_id: str, platform_chain: tuple[str, ...], save_root: str,
+    allow_rebuild: bool = False,
+) -> dict:
+    """取回/新建关卡浏览器会话;仅当旧会话已被关卡自己关闭时才显式重建一次。"""
+    payload = {
+        "thread_id": thread_id, "gate_id": GATE_ID,
+        "platform_chain": list(platform_chain),
+        "headless": False, "cdp_port": 9222,
+        "save_root": save_root,
+    }
+    if allow_rebuild:
+        payload["allow_rebuild"] = True
+    session = _safe_call(client, "create_or_get", payload)
+    if (
+        not allow_rebuild
+        and not session.get("ok")
+        and str(session.get("error") or "") == _ERR_SESSION_CLOSED
+    ):
+        _emit(STATUS_TAG_PREFIX + "_session_rebuild_after_close")
+        session = _safe_call(client, "create_or_get", {**payload, "allow_rebuild": True})
+    return session
+
+
+def _open_login_pages(
+    client: Any, *, thread_id: str, session_id: str, identity_token: str,
+    gate_platforms: tuple[str, ...], gate_urls: dict, manifest: dict,
+    force: bool = False,
+) -> dict:
+    """把登录页开进任务专用浏览器窗口,按"会话 × 页面"去重(每个页面每会话最多一次)。
+
+    去重依据是 manifest 已持久化的 ``session_ref`` + ``pages_opened``:同一会话里
+    已成功打开(ready=True)的页面不再调用 open_platform_tabs,节点重放、复核失败
+    回到关卡、retry_check 都不会重复弹窗;会话重建(session_id 变化)后重新打开一次。
+    ``force=True`` 仅用于 retry_session(刚重建的新会话)。supervisor 侧另有同口径去重。
+    返回与 open_platform_tabs 同构的结果,platforms 覆盖全部关卡平台。
+    """
+    prev = manifest.get("pages_opened") if isinstance(manifest.get("pages_opened"), dict) else {}
+    same_session = bool(session_id) and str(manifest.get("session_ref") or "") == str(session_id)
+    todo = [
+        p for p in gate_platforms
+        if force or not (same_session and prev.get(p) is True)
+    ]
+    if not todo:
+        return {
+            "ok": True, "deduped": True,
+            "platforms": {p: {"ready": True, "deduped": True} for p in gate_platforms},
+        }
+    opened = _safe_call(client, "open_platform_tabs", {
+        "thread_id": thread_id, "gate_id": GATE_ID,
+        "session_id": session_id, "identity_token": identity_token,
+        "platforms": list(todo), "urls": {p: gate_urls[p] for p in todo if p in gate_urls},
+    })
+    got = opened.get("platforms") if isinstance(opened.get("platforms"), dict) else {}
+    merged: dict = {}
+    for p in gate_platforms:
+        if p in todo:
+            merged[p] = got.get(p) if isinstance(got.get(p), dict) else {"ready": False}
+        else:
+            merged[p] = {"ready": True, "deduped": True}
+    _emit(STATUS_TAG_PREFIX + "_pages_opened", detail={
+        "opened": [p for p in todo if bool(merged[p].get("ready"))],
+        "skipped": [p for p in gate_platforms if p not in todo],
+    })
+    return {**opened, "platforms": merged}
+
+
+def _pages_opened_map(opened: dict, gate_platforms: tuple[str, ...]) -> dict:
+    return {
+        p: bool((opened.get("platforms") or {}).get(p, {}).get("ready"))
+        for p in gate_platforms
+    }
+
+
+def _parse_stamp(value: str) -> Optional[float]:
+    import datetime as _dt
+
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        stamp = _dt.datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if stamp.tzinfo is None:
+        stamp = stamp.replace(tzinfo=_dt.timezone.utc)
+    return stamp.timestamp()
+
+
+def _terminal_pass_reusable(state: WorkflowState, manifest: dict) -> tuple[bool, str]:
+    """终态 pass 清单能否直接复用(不再 interrupt)。
+
+    只有"人工确认并复核通过后、state 尚未提交前进程崩溃"的重放才可复用:
+      - state.login_gate 已是同 nonce 的 pass → 这次通过已被下游消费过,本次是
+        **重新到达**节点(QA 重试轮次 / 检索回关卡),必须重新阻塞等人工确认;
+      - 通过时刻超过 STORYLINE_LOGIN_GATE_FRESH_MIN(或无时间戳的旧清单)→ 过期,
+        同样重新阻塞。旧实现在这里用"当前时间"重写 checked_at,会让陈旧通过永远显得新鲜。
+    """
+    import config
+
+    prev = state.get("login_gate") if isinstance(state.get("login_gate"), dict) else {}
+    if (
+        str(prev.get("verdict") or "") == VERDICT_PASS
+        and str(prev.get("gate_nonce") or "") == str(manifest.get("gate_nonce") or "")
+    ):
+        return False, "GATE_PASS_CONSUMED"
+    passed_at = _parse_stamp(str(manifest.get("checked_at") or ""))
+    if passed_at is None:
+        return False, "GATE_PASS_STALE"
+    age_min = (time.time() - passed_at) / 60.0
+    fresh_min = int(getattr(config, "STORYLINE_LOGIN_GATE_FRESH_MIN", 15))
+    if age_min < 0 or age_min > fresh_min:
+        return False, "GATE_PASS_STALE"
+    return True, ""
+
+
+def _reopen_passed_manifest(
+    client: Any, *, thread_id: str, workflow_attempt_id: str, manifest: dict, reason: str,
+) -> dict:
+    """把已消费/过期的 pass 清单重开为新一轮人工确认(phase=new,清空预检与页面记录)。
+
+    重开后节点走首次执行分支:建会话 → 打开登录页 → 预检 → interrupt 阻塞。
+    CAS 失败也不放行(铁律:不在 interrupt 前抛错),仅用本地重开副本继续阻塞。
+    """
+    patch = {
+        "phase": PHASE_NEW, "verdict": VERDICT_PENDING, "reason_code": "",
+        "attempt_no": 0, "preflight": {}, "session_ref": "", "pages_opened": {},
+        "failure_detail": "", "blocker_platforms": [],
+    }
+    reopened = {**manifest, **patch}
+    persisted = _persist_manifest_patch(
+        client, thread_id=thread_id, gate_id=GATE_ID,
+        workflow_attempt_id=workflow_attempt_id,
+        nonce=str(manifest.get("gate_nonce") or ""), patch=patch,
+    )
+    if persisted:
+        rotated = _safe_call(client, "rotate_gate_nonce", {
+            "thread_id": thread_id, "gate_id": GATE_ID,
+            "workflow_attempt_id": workflow_attempt_id,
+            "expected_nonce": str(manifest.get("gate_nonce") or ""), "attempt_no": 0,
+        })
+        if rotated.get("ok"):
+            reopened["gate_nonce"] = rotated.get("gate_nonce", reopened["gate_nonce"])
+    _emit(STATUS_TAG_PREFIX + "_reopened", detail={"reason": reason, "persisted": persisted})
+    return reopened
+
+
+
+# ---------------------------------------------------------------------------
 # 节点主函数(manifest 驱动的可重放状态机)
 # ---------------------------------------------------------------------------
 def storyline_login_gate_node(state: WorkflowState) -> dict:
@@ -1141,12 +1298,23 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
             [] if _schema_version >= 2 else list(CHECKLIST_ITEMS)
         )
 
-    # 终态重放:直接复用已落盘的终态记录,绝不重新 interrupt
+    # 终态重放:cancelled / configuration_error 直接复用,绝不重新 interrupt。
+    # 第16期:pass 终态只在"崩溃重放"时复用;已被下游消费或已过期的 pass 视为
+    # **重新到达**节点 —— 重开为新一轮人工确认,必须再次点击「确认恢复」且复核通过。
     if manifest.get("phase") in PHASE_TERMINAL:
-        rec = _state_record_from_manifest(manifest)
-        if manifest.get("verdict") == VERDICT_PASS:
+        if manifest.get("verdict") != VERDICT_PASS:
+            rec = _state_record_from_manifest(manifest)
+            return {"status_log": append_status_tag(state, *tags), "login_gate": rec}
+        reusable, why = _terminal_pass_reusable(state, manifest)
+        if reusable:
+            rec = _state_record_from_manifest(manifest)
+            rec["checked_at"] = str(manifest.get("checked_at") or rec["checked_at"])
             tags.append(f"{STATUS_TAG_PREFIX}_recheck_passed")
-        return {"status_log": append_status_tag(state, *tags), "login_gate": rec}
+            return {"status_log": append_status_tag(state, *tags), "login_gate": rec}
+        manifest = _reopen_passed_manifest(
+            client, thread_id=thread_id, workflow_attempt_id=workflow_attempt_id,
+            manifest=manifest, reason=why,
+        )
 
     session_id = ""
     profile_id = ""
@@ -1158,14 +1326,10 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
         # 看得到节点在做什么,而不是只显示"执行中"。
         _emit(STATUS_TAG_PREFIX + "_session_starting")
         session_started = time.monotonic()
-        session = _safe_call(client, "create_or_get", {
-            "thread_id": thread_id,
-            "gate_id": GATE_ID,
-            "platform_chain": list(platform_chain),
-            "headless": False,
-            "cdp_port": 9222,
-            "save_root": str(state.get("storyline_outputs_root") or "outputs"),
-        })
+        session = _create_or_get_gate_session(
+            client, thread_id=thread_id, platform_chain=platform_chain,
+            save_root=str(state.get("storyline_outputs_root") or "outputs"),
+        )
         session_ok = bool(session.get("ok"))
         if not session_ok:
             # F1 修复:会话创建失败不再直接 return 非终态(会被路由送回自己形成无上限空转)。
@@ -1217,17 +1381,18 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
             session_id = session.get("session_id", "")
             identity_token = session.get("identity_token", "")
             profile_id = session.get("profile_id", "")
-            manifest["session_ref"] = session_id
             _emit(STATUS_TAG_PREFIX + "_session_ready", detail={
                 "elapsed_s": round(time.monotonic() - session_started, 1)})
 
             # 先把登录页开进任务专用窗口(人工登录入口),再在同一个浏览器里逐平台
             # 复核 —— 窗口里看到的状态、人工登录的位置、确认后的复核三者同源。
-            opened = _safe_call(client, "open_platform_tabs", {
-                "thread_id": thread_id, "gate_id": GATE_ID,
-                "session_id": session_id, "identity_token": identity_token,
-                "platforms": list(gate_platforms), "urls": gate_urls,
-            })
+            # 第16期:按"会话 × 页面"去重,同一会话每个登录页最多弹出一次。
+            opened = _open_login_pages(
+                client, thread_id=thread_id, session_id=session_id,
+                identity_token=identity_token, gate_platforms=gate_platforms,
+                gate_urls=gate_urls, manifest=manifest,
+            )
+            manifest["session_ref"] = session_id
             try:
                 evidence = _run_session_preflight(
                     gate_platforms, client=client, thread_id=thread_id,
@@ -1298,10 +1463,7 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
                 manifest["failure_detail"] = _failure_detail(opened, "OPEN_TABS_FAILED")
             else:
                 manifest["phase"] = PHASE_WAITING_HUMAN
-            manifest["pages_opened"] = {
-                p: bool((opened.get("platforms") or {}).get(p, {}).get("ready"))
-                for p in gate_platforms
-            }
+            manifest["pages_opened"] = _pages_opened_map(opened, gate_platforms)
             manifest["verdict"] = VERDICT_PENDING
 
             _safe_call(client, "update_gate_manifest", {
@@ -1336,16 +1498,37 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
         # 重放:复用 manifest 已持久化的 preflight/nonce/session_ref
         session_id = str(manifest.get("session_ref") or "")
         # create_or_get 幂等取回同一 session(worker 重启后 identity token 由 supervisor 复用)
-        session = _safe_call(client, "create_or_get", {
-            "thread_id": thread_id, "gate_id": GATE_ID,
-            "platform_chain": list(platform_chain),
-            "headless": False, "cdp_port": 9222,
-            "save_root": str(state.get("storyline_outputs_root") or "outputs"),
-        })
+        session = _create_or_get_gate_session(
+            client, thread_id=thread_id, platform_chain=platform_chain,
+            save_root=str(state.get("storyline_outputs_root") or "outputs"),
+        )
         if session.get("ok"):
             session_id = str(session.get("session_id") or session_id)
             identity_token = str(session.get("identity_token") or "")
             profile_id = str(session.get("profile_id") or profile_id)
+            # 第16期:关卡未放行(未点确认 / 复核仍未通过)时,登录页必须开着等人工。
+            # 同一会话已打开过的页面去重跳过,不会因重放/复核失败重复弹出;会话被
+            # supervisor 重建(超时过期/进程丢失)后 session_id 变化,在新会话里补开一次。
+            if str(manifest.get("phase") or "") in (
+                PHASE_NEW, PHASE_WAITING_HUMAN, PHASE_BLOCKED_RETRYABLE, PHASE_RECHECKING,
+            ):
+                opened = _open_login_pages(
+                    client, thread_id=thread_id, session_id=session_id,
+                    identity_token=identity_token, gate_platforms=gate_platforms,
+                    gate_urls=gate_urls, manifest=manifest,
+                )
+                pages = _pages_opened_map(opened, gate_platforms)
+                if (
+                    pages != manifest.get("pages_opened")
+                    or str(manifest.get("session_ref") or "") != session_id
+                ):
+                    page_patch = {"session_ref": session_id, "pages_opened": pages}
+                    if _persist_manifest_patch(
+                        client, thread_id=thread_id, gate_id=GATE_ID,
+                        workflow_attempt_id=workflow_attempt_id,
+                        nonce=manifest["gate_nonce"], patch=page_patch,
+                    ):
+                        manifest.update(page_patch)
 
     # 展示字段(服务端从 manifest 派生,前端不可篡改)
     manifest["max_attempts"] = int(manifest.get("max_attempts", max_attempts))
@@ -1380,6 +1563,10 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
 
     # ---- resume 后:按 action 分支处理 ----
     action, err = validate_action_resume(resume_value, manifest=manifest)
+    # 第16期:动作必须在本轮服务端下发的白名单内(API 层已 422 拦截,节点再兜底一次)。
+    # 例如 session_unavailable / blocked_retryable 下的 confirm 一律不得进入复核放行。
+    if err is None and action not in set(manifest.get("available_actions") or []):
+        err = "ACTION_NOT_ALLOWED"
 
     if action == ACTION_CANCEL and err is None:
         _safe_call(client, "mark_gate_terminal", {
@@ -1521,11 +1708,13 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
                 detail = str(failure["failure_code"])
         if healthy:
             # ok=False 只代表会话层不可用;新会话里把登录页重新开出来供人工登录
-            opened = _safe_call(client, "open_platform_tabs", {
-                "thread_id": thread_id, "gate_id": GATE_ID,
-                "session_id": session_id, "identity_token": identity_token,
-                "platforms": list(gate_platforms), "urls": gate_urls,
-            })
+            # (新会话 = 新的去重周期:每个登录页在新会话里弹出一次)
+            opened = _open_login_pages(
+                client, thread_id=thread_id, session_id=session_id,
+                identity_token=identity_token, gate_platforms=gate_platforms,
+                gate_urls=gate_urls, manifest=manifest, force=True,
+            )
+            preflight_patch["pages_opened"] = _pages_opened_map(opened, gate_platforms)
             if not opened.get("ok"):
                 healthy = False
                 failure = {
@@ -1672,7 +1861,8 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
     attempt_no = int(manifest.get("attempt_no", 0)) + 1
     manifest["attempt_no"] = attempt_no
     manifest["phase"] = PHASE_RECHECKING
-    required = [str(p) for p in (manifest.get("required_platforms") or [])]
+    # 第16期:平台集合为空时 "not failed_platforms" 恒为真 —— 绝不允许零平台放行
+    required = [str(p) for p in (manifest.get("required_platforms") or [])] or list(gate_platforms)
     recheck_rows = [
         _verify_in_session(
             platform, client=client, thread_id=thread_id,
@@ -1687,6 +1877,12 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
 
     if all_ok:
         rec = _verified_record(manifest, session_id=session_id, profile_id=profile_id)
+        # 第16期:通过时刻落盘(崩溃重放据此判断新鲜度,不再用"当前时间"刷新)
+        _persist_manifest_patch(
+            client, thread_id=thread_id, gate_id=GATE_ID,
+            workflow_attempt_id=workflow_attempt_id,
+            nonce=manifest["gate_nonce"], patch={"checked_at": rec["checked_at"]},
+        )
         _safe_call(client, "mark_gate_terminal", {
             "thread_id": thread_id, "gate_id": GATE_ID,
             "workflow_attempt_id": workflow_attempt_id,
