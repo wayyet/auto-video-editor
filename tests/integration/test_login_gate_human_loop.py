@@ -663,3 +663,99 @@ def test_node_drives_real_supervisor_state_machine(monkeypatch, tmp_path):
     assert out["login_gate"]["verdict"] == "pass"
     assert sup._manifests[key]["phase"] == "passed"
     assert sup._registry[session_key]["state"] == "closed"
+
+
+# ---- 第16期 §7.5/§7.7:retry_session 独立计数与审计事件 --------------------
+def _capture_emits(monkeypatch) -> list[tuple[str, dict]]:
+    events: list[tuple[str, dict]] = []
+    monkeypatch.setattr(
+        ng, "_emit",
+        lambda event, *, detail=None: events.append((event, dict(detail or {}))),
+    )
+    return events
+
+
+def test_retry_session_counts_independently_of_confirm_attempts(monkeypatch):
+    """session_retry_count 与确认轮次 attempt_no 互不占用预算。"""
+    sup = FakeSupervisor()
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "interrupt", lambda p: _retry_action("retry_session")(p))
+    ng.storyline_login_gate_node(_state())
+    manifest = _manifest(sup)
+    assert manifest["session_retry_count"] == 1
+    assert int(manifest.get("attempt_no", 0)) == 0   # 不占用确认轮次预算
+    # 再次受理 retry_session:累计 2,attempt_no 仍为 0
+    ng.storyline_login_gate_node(_state())
+    manifest = _manifest(sup)
+    assert manifest["session_retry_count"] == 2
+    assert int(manifest.get("attempt_no", 0)) == 0
+
+
+def test_retry_session_failure_still_counts_and_stays_unavailable(monkeypatch):
+    sup = FakeSupervisor()
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+
+    def retry(payload):
+        sup.create_ok = False  # 首次建会话成功后,重建失败
+        return _retry_action("retry_session")(payload)
+
+    monkeypatch.setattr(ng, "interrupt", retry)
+    out = ng.storyline_login_gate_node(_state())
+    assert out["login_gate"]["phase"] == "session_unavailable"
+    manifest = _manifest(sup)
+    assert manifest["phase"] == "session_unavailable"
+    assert manifest["session_retry_count"] == 1       # 失败的重启同样计数
+    assert int(manifest.get("attempt_no", 0)) == 0
+
+
+def test_retry_session_audit_event_has_before_after_and_counts(monkeypatch):
+    sup = FakeSupervisor()
+    events = _capture_emits(monkeypatch)
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
+    monkeypatch.setattr(ng, "_run_session_preflight",
+                        lambda chain, **kw: {"preflight": dict(CHECK_ERROR_PF), "verdict": "failed"})
+    monkeypatch.setattr(ng, "interrupt", lambda p: _retry_action("retry_session")(p))
+    ng.storyline_login_gate_node(_state())
+    done = [
+        d for e, d in events
+        if e == ng.STATUS_TAG_PREFIX + "_retry_session" and d.get("stage") == "done"
+    ]
+    assert len(done) == 1
+    d = done[0]
+    assert d["action"] == "retry_session"
+    assert d["phase_before"] == "waiting_human" and d["phase_after"] == "waiting_human"
+    assert d["session_retry_count"] == 1
+    assert d["attempt_no"] == 0 and d["max_attempts"] == 3
+    assert d["persisted"] is True
+    assert d["failure_code"] == ""
+    # 审计字段不携带凭据类内容
+    assert "cookie" not in str(d).lower() and "tok-1" not in str(d)
+
+
+def test_synthetic_manifest_retry_session_is_not_reported_as_session_rebuild(monkeypatch):
+    """manifest 拿不到(synthetic)时的 retry_session 只是重新尝试拉管家/取清单。"""
+    class ManifestFailSupervisor(FakeSupervisor):
+        def call(self, command, payload):
+            if command == "get_or_create_gate_manifest":
+                return {"ok": False, "error": "IPC_TIMEOUT"}
+            return super().call(command, payload)
+
+    sup = ManifestFailSupervisor()
+    events = _capture_emits(monkeypatch)
+    monkeypatch.setattr(ng, "_get_supervisor_client", lambda: sup)
+    monkeypatch.setattr(ng, "interrupt", lambda p: _retry_action("retry_session")(p))
+    ng.storyline_login_gate_node(_state())
+    synth = [
+        d for e, d in events
+        if e == ng.STATUS_TAG_PREFIX + "_retry_session"
+        and d.get("stage") == "synthetic_manifest_retry"
+    ]
+    assert len(synth) == 1
+    assert synth[0]["browser_session_rebuilt"] is False
+    assert synth[0]["phase_before"] == "session_unavailable"
+    assert synth[0]["phase_after"] == "session_unavailable"
+    assert synth[0]["manifest_fail_streak"] == 1

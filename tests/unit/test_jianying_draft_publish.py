@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -390,6 +392,24 @@ class TestPublishDraft:
             "首次发布不得调用 os.remove 删除临时占位文件"
         )
         assert official_draft_dir(jy_root, "t1").is_dir()
+
+    @pytest.mark.skipif(sys.platform != "win32", reason="ACL 继承仅 Windows 适用")
+    def test_default_tmp_dir_inherits_parent_acl(self, tmp_path: Path) -> None:
+        """回归 console-850f922f297f:临时目录必须继承父目录 ACL。
+
+        mkdtemp(0o700) 会切断继承,剪映(普通权限)读不了目录,草稿被当作外部丢失。
+        icacls 输出里继承项带 ``(I)`` 标记(与系统语言无关)。
+        """
+        import draft_ops.draft_publisher as dp
+
+        d = dp._default_tmp_dir_factory(tmp_path, ".AutoVideo_acl.tmp_")
+        try:
+            out = subprocess.run(
+                ["icacls", str(d)], capture_output=True, text=True, check=True
+            ).stdout
+            assert "(I)" in out, f"临时目录未继承父目录 ACL:\n{out}"
+        finally:
+            d.rmdir()
 
     def test_copy_failure_preserves_main_exception_and_staging(
         self, tmp_path: Path, jy_root: Path, monkeypatch: pytest.MonkeyPatch

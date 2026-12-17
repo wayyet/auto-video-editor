@@ -265,6 +265,8 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
         gate["phase"] = str(payload.get("phase") or "")[:40]
         gate["attempt_no"] = _as_nonneg_int(payload.get("attempt_no"))
         gate["max_attempts"] = _as_nonneg_int(payload.get("max_attempts"))
+        # 第16期 §7.5:会话重启次数(与确认轮次独立;缺字段按 0)
+        gate["session_retry_count"] = _as_nonneg_int(payload.get("session_retry_count"))
         # P0-07:动作白名单是**服务端授权**。payload 缺字段(极老 checkpoint)时
         # 由节点侧同一函数按 phase 派生,绝不由前端或空列表推导。
         available = payload.get("available_actions")

@@ -529,6 +529,8 @@ class SessionSupervisor:
             "failure_detail", "pages_opened",
             # P0-09:checklist schema 版本与勾选项(新任务 v2 写空数组)
             "checklist_schema_version", "checklist_items",
+            # 第16期 §7.5:retry_session 独立计数(仅审计/展示;旧 manifest 缺字段按 0)
+            "session_retry_count",
         }
         for k, v in dict(patch or {}).items():
             if k in allowed:

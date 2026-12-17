@@ -149,20 +149,26 @@
       </div>
     </div>
     <div id="nodes">
-      <div id="resumeBox">
-        <div id="resumeText"></div>
-        <div class="params" style="margin-top:8px">
+      <div id="resumeBox" data-mode="pending">
+        <div id="resumeText" role="status" aria-live="polite"></div>
+        <!-- 普通关卡的通用恢复表单:仅当 /gates 成功返回且不含登录关卡时才显示(第16期 §8 阶段 4) -->
+        <div class="params" id="genericResumeForm" style="margin-top:8px;display:none" aria-hidden="true">
           <label>关卡(留空=唯一挂起时自动匹配)<input id="resumeCheckpoint" spellcheck="false" placeholder="① / ②" /></label>
           <label>放行值(JSON,默认 true)<input id="resumeValue" spellcheck="false" value="true" /></label>
           <button class="btn primary" id="btnResume">确认恢复</button>
-          <button class="btn" id="btnGoConsole" type="button" style="display:none">前往创建台处理登录关卡</button>
+        </div>
+        <!-- 登录关卡 / 关卡类型未知:监控页不提供任何放行,只导航 -->
+        <div class="params" id="gateGuideRow" style="margin-top:8px;display:none">
+          <button class="btn primary" id="btnGoConsole" type="button">前往创建台处理登录关卡</button>
+          <button class="btn" id="btnReloadGates" type="button" style="display:none">重新读取关卡</button>
         </div>
         <div class="hint" id="resumeErr"></div>
       </div>
       <h2>节点状态</h2>
+      <div class="hint" id="projectionNote">当前状态是按 node_id 聚合的「最新事件投影」:同一节点只保留最近一次事件。QA 重试或恢复后,本轮尚未重新执行的节点会继续显示上一轮的「已完成」,不代表本轮已执行;「拓扑号」只是依赖深度排序,不是执行顺序;「节点执行 attempt」不是登录确认轮次。</div>
       <div id="nodeEmpty">—(订阅后显示)</div>
       <table id="ndTable" style="display:none">
-        <thead><tr><th style="width:32px">#</th><th>node</th><th style="width:90px">状态</th><th style="width:56px">attempt</th></tr></thead>
+        <thead><tr><th style="width:56px" title="按依赖深度和节点名称排序,仅用于在节点图中定位;不代表实际执行时序(同深度节点是并行超步)">拓扑号</th><th>node</th><th style="width:90px">状态</th><th style="width:110px" title="LangGraph 节点被启动/重跑的次数(节点执行 attempt);不是登录确认轮次 attempt_no,也不是 QA 重试轮次">节点执行 attempt</th></tr></thead>
         <tbody id="ndBody"></tbody>
       </table>
     </div>
@@ -201,19 +207,23 @@
     const resumeBox = $("resumeBox"), resumeText = $("resumeText");
     const resumeCheckpoint = $("resumeCheckpoint"), resumeValue = $("resumeValue");
     const btnResume = $("btnResume"), resumeErr = $("resumeErr");
+    const genericResumeForm = $("genericResumeForm"), gateGuideRow = $("gateGuideRow");
+    const btnGoConsole = $("btnGoConsole"), btnReloadGates = $("btnReloadGates");
 
     let monitor = createMonitorState();
     let source = null;
     let liveThreadId = null;  // 当前 SSE 订阅的 thread;行内订阅/断开按钮与取消/删除联动以此为准
     let csrfToken = null;
     let resumeGuidanceShown = false;
+    let monitorLoginGate = null;  // 仅用于状态展示与防御性拦截;监控页不再提交登录关卡动作
+    let resumePanelSeq = 0;       // 防止并发读取关卡时旧响应覆盖新响应
     let historyRows = [];
     let historyState = "loading";   // loading | empty | loaded | error
     let historyError = "";
     let historyCursor = null;
     let historyHasMore = false;
     let NODE_NAMES = {};  // node_id -> 中文显示名(与节点图视图同一事实源;未收录回退英文 id)
-    let NODE_ORDER = new Map();  // node_id -> 执行顺序序号(1-based;由主图 schema 计算,与节点图视图同规则)
+    let NODE_ORDER = new Map();  // node_id -> 拓扑号(1-based;依赖深度排序,非执行顺序;由主图 schema 计算,与节点图视图同规则)
 
     try { threadInput.value = localStorage.getItem("wf_monitor_thread") || ""; } catch (e) {}
 
@@ -242,7 +252,7 @@
       } catch (e) { /* 映射不可用时保持英文 id */ }
     })();
 
-    // 节点执行顺序序号:非阻塞拉取主图 schema(首次调用后端构图可能稍慢),
+    // 节点拓扑号(依赖深度排序,不是执行顺序):非阻塞拉取主图 schema(首次调用后端构图可能稍慢),
     // 按节点图视图同规则计算序号,拿到后重渲染一次。失败静默 —— 面板回退
     // 英文 id 字典序,序号列显示 —。
     (async () => {
@@ -264,9 +274,13 @@
     }
     function renderCounts() {
       const c = computeCounts(monitor);
-      counts.textContent = Object.keys(monitor.nodes).length
-        ? `完成 ${c.done} · 执行中 ${c.running} · 等待 ${c.waiting} · 失败 ${c.failed}`
+      // 第16期 §8 阶段 4:execution_cycle_id 上线前,计数只是「按 node_id 聚合的投影」,
+      // 「已完成」含上一轮遗留,不得命名为「本轮完成」。
+      const total = Object.keys(monitor.nodes).length;
+      counts.textContent = total
+        ? `投影节点 ${total} · 已完成(含历史轮次) ${c.done} · 执行中 ${c.running} · 等待 ${c.waiting} · 失败 ${c.failed}`
           + (c.interrupted ? ` · 本轮中断 ${c.interrupted}` : "") : "";
+      counts.title = "按 node_id 聚合的最新事件投影;「已完成」可能包含上一轮 QA/恢复遗留的完成状态,不等于本轮已执行";
     }
     function renderNodes() {
       const ids = Object.keys(monitor.nodes);
@@ -289,7 +303,7 @@
         const detail = n.businessDetail || {};
         const title = [detail.error_code, detail.message].filter(Boolean).join(" · ");
         ndBody.insertAdjacentHTML("beforeend",
-          `<tr><td>${seq != null ? seq : "—"}</td><td>${escapeHtml(name)}</td><td><span class="st ${n.status || ""}${present.warning ? " business-warning" : ""}" title="${escapeHtml(title)}">${escapeHtml(label)}</span></td><td>${n.attempt || 1}</td></tr>`);
+          `<tr><td title="拓扑号:按依赖深度和节点名称排序,不代表执行时序">${seq != null ? seq : "—"}</td><td>${escapeHtml(name)}</td><td><span class="st ${n.status || ""}${present.warning ? " business-warning" : ""}" title="${escapeHtml(title)}">${escapeHtml(label)}</span></td><td title="节点执行 attempt(LangGraph),不是登录确认轮次 attempt_no">${n.attempt || 1}</td></tr>`);
       }
     }
     function handleEvent(esEvent) {
@@ -490,7 +504,8 @@
           }));
         }
         if (canResume(row.state)) {
-          actions.push(mkBtn("恢复", () => {
+          // 仅订阅并打开恢复面板,不提交任何恢复;文案避免被理解成「已提交恢复」
+          actions.push(mkBtn("打开恢复面板", () => {
             threadInput.value = row.thread_id;
             subscribe();
             resumeCheckpoint.value = "";
@@ -596,124 +611,115 @@
 
     // ------------------------------------------------------------------
     // 人工关卡恢复面板(waiting_human 是正常状态;确认后由服务端恢复)
+    // 第16期 §8 阶段 4:监控页只做只读观察与导航;登录关卡的动作只在创建台按服务端
+    // available_actions 提交。面板三态:
+    //   generic    — /gates 成功返回且不含登录关卡:显示原通用恢复表单(普通关卡行为不变);
+    //   login_gate — 识别到登录关卡:隐藏通用输入与「确认恢复」,只给状态说明与创建台入口;
+    //   unknown    — /gates 读取失败或为空:无法确认关卡类型,保守不放行,只给重新读取/创建台入口。
+    // 读取关卡期间(pending)同样不显示任何放行控件,避免「先显示通用表单再被隐藏」的窗口期。
     // ------------------------------------------------------------------
+    const LOGIN_ACTION_TEXT = {
+      confirm: "确认恢复", retry_check: "重新检测登录态", retry_session: "重启登录会话",
+      retry_gate: "重新开始登录确认", cancel: "终止任务",
+    };
+    function setResumeMode(mode) {
+      const showGeneric = mode === "generic";
+      const showGuide = mode === "login_gate" || mode === "unknown";
+      genericResumeForm.style.display = showGeneric ? "" : "none";
+      genericResumeForm.setAttribute("aria-hidden", showGeneric ? "false" : "true");
+      gateGuideRow.style.display = showGuide ? "" : "none";
+      btnReloadGates.style.display = mode === "unknown" ? "" : "none";
+      resumeBox.dataset.mode = mode;
+    }
+    function gotoConsole(tid) {
+      window.location.href = `/console?thread_id=${encodeURIComponent(tid)}`;
+    }
+    function applyLoginGateBlock(tid, gate) {
+      monitorLoginGate = gate;
+      setResumeMode("login_gate");
+      const phase = String(gate.phase || "");
+      const allow = Array.isArray(gate.available_actions) ? gate.available_actions : [];
+      const allowText = allow.length ? allow.map((a) => LOGIN_ACTION_TEXT[a] || a).join(" / ") : "无";
+      resumeText.textContent =
+        "该任务停在「登录态人工确认」:监控页不能恢复登录关卡(不提供通用放行,禁止提交 value=true)。" +
+        "请前往创建台,只使用服务端授权的动作处理。" +
+        (phase === "session_unavailable"
+          ? "当前登录浏览器会话不可用:服务端此时只开放「重启登录会话」和「终止任务」,不会开放「确认恢复」。"
+          : "");
+      resumeErr.textContent =
+        `当前阶段:${phase || "未知"}` +
+        (gate.reason_code ? ` · 原因:${gate.reason_code}` : "") +
+        (gate.failure_detail ? ` · 详情:${gate.failure_detail}` : "") +
+        ` · 服务端当前授权动作:${allowText}`;
+      btnGoConsole.textContent = "前往创建台处理登录关卡";
+      btnGoConsole.onclick = () => gotoConsole(tid);
+    }
+    function applyUnknownGateBlock(tid, reason) {
+      monitorLoginGate = null;
+      setResumeMode("unknown");
+      resumeText.textContent =
+        "无法确认当前人工关卡的类型(读取挂起关卡失败或结果为空):为避免误用通用放行,监控页暂不提供恢复入口。" +
+        "请点「重新读取关卡」,或前往创建台查看;若持续失败请检查服务与数据库状态。";
+      resumeErr.textContent = reason ? `读取关卡失败:${reason}` : "挂起关卡列表为空";
+      btnGoConsole.textContent = "前往创建台查看关卡";
+      btnGoConsole.onclick = () => gotoConsole(tid);
+      btnReloadGates.onclick = () => showResumePanel();
+    }
     async function showResumePanel() {
       const tid = (threadInput.value || "").trim();
       if (!tid) return;
-      resumeText.textContent = "工作流已暂停在人工关卡,等待人工处理(正常状态,不是失败)。";
+      const seq = ++resumePanelSeq;
+      monitorLoginGate = null;
+      resumeText.textContent = "工作流已暂停在人工关卡,正在读取关卡类型…(正常状态,不是失败)。";
       resumeErr.textContent = "";
       resumeBox.classList.add("active");
-      resetLoginGateBlock();
+      setResumeMode("pending");
+      let guidance = "工作流已暂停在人工关卡,等待人工处理(正常状态,不是失败)。";
       try {
         const r = await fetch(CONSOLE_API_PATHS.resumeStatus(tid), { headers: { Accept: "application/json" } });
         if (r.ok) {
           const data = await r.json();
           const node = data.last_event && data.last_event.node_id ? `(${data.last_event.node_id})` : "";
-          resumeText.textContent =
+          guidance =
             `工作流已暂停在人工关卡${node},等待人工处理(正常状态,不是失败)。` +
             `确认后由服务端以 scripts/resume_workflow.py 恢复(入口 A 同款语义)。`;
         }
-      } catch (e) { /* 指引获取失败不影响面板可用性 */ }
-      // P1-03:登录关卡不接受通用 value=true —— 识别后屏蔽通用表单,引导去创建台
+      } catch (e) { /* 指引获取失败不影响关卡类型判定 */ }
+      // 关卡类型只信服务端 /gates:登录关卡 → 只导航;读取失败/为空 → 保守不放行
+      let gates = null;
+      let gatesErr = "";
       try {
         const rg = await fetch(CONSOLE_API_PATHS.gates(tid), { headers: { Accept: "application/json" } });
         if (rg.ok) {
           const gd = await rg.json();
-          const loginGate = (gd.gates || []).find((g) => g && g.gate_kind === "login_gate");
-          if (loginGate) applyLoginGateBlock(tid, loginGate);
+          gates = Array.isArray(gd.gates) ? gd.gates : null;
+          if (gates === null) gatesErr = "响应格式异常";
+        } else {
+          const body = await rg.json().catch(() => ({}));
+          gatesErr = `HTTP ${rg.status}` + (body && body.detail ? `:${String(body.detail).slice(0, 120)}` : "");
         }
-      } catch (e) { /* gates 不可用不阻断面板 */ }
-    }
-
-    // 第16期:登录关卡「确认恢复」= 提交结构化 confirm(gate_id + gate_nonce + action),
-    // 绝不提交通用 value=true。是否放行由服务端在同一浏览器会话逐平台复核决定:
-    // 未全部已登录时流程继续停在本节点。按钮只在服务端白名单含 confirm 时可点。
-    let monitorLoginGate = null;
-    function setGenericResumeInputsVisible(visible) {
-      [resumeCheckpoint, resumeValue].forEach((el) => {
-        const label = el.closest("label");
-        if (label) label.style.display = visible ? "" : "none";
-        el.setAttribute("aria-hidden", visible ? "false" : "true");
-      });
-    }
-    function applyLoginGateBlock(tid, gate) {
-      monitorLoginGate = gate;
-      resumeCheckpoint.value = "login_gate";
-      setGenericResumeInputsVisible(false);
-      const allow = Array.isArray(gate.available_actions) ? gate.available_actions : [];
-      const legacyV1 = Number(gate.checklist_schema_version || 1) < 2;
-      const canConfirm = allow.includes("confirm") && !legacyV1;
-      const phaseLine = gate.phase
-        ? `当前阶段:${gate.phase}${gate.reason_code ? " · 原因:" + gate.reason_code : ""}`
-        : "";
-      if (canConfirm) {
-        resumeText.textContent =
-          "该任务停在「登录态人工确认」:请在任务专用浏览器窗口完成登录后点击「确认恢复」。" +
-          "服务端会在同一浏览器会话逐平台复核,全部已登录才继续下一步;否则继续停在本节点等待。";
-      } else {
-        resumeText.textContent = legacyV1
-          ? "该任务是旧版登录关卡(需逐项勾选),请到创建台处理。"
-          : "当前阶段不能确认恢复(服务端未开放 confirm):" +
-            "如登录会话不可用,请到创建台点「重启登录会话」,窗口恢复后再回来确认。";
+      } catch (e) {
+        gatesErr = `网络错误:${e && e.message ? e.message : e}`;
       }
-      resumeErr.textContent = phaseLine;
-      btnResume.disabled = !canConfirm;
-      btnResume.title = canConfirm ? "提交确认,由服务端同会话复核登录状态" : "当前阶段不可确认";
-      const link = $("btnGoConsole");
-      if (link) {
-        link.style.display = "";
-        link.disabled = false;
-        link.onclick = () => { window.location.href = `/console?thread_id=${encodeURIComponent(tid)}`; };
-      }
-    }
-
-    function resetLoginGateBlock() {
-      monitorLoginGate = null;
-      setGenericResumeInputsVisible(true);
-      [...resumeBox.querySelectorAll("input,button")].forEach((el) => { el.disabled = false; });
-      btnResume.title = "";
-      const link = $("btnGoConsole");
-      if (link) { link.style.display = "none"; link.onclick = null; }
-    }
-
-    async function submitMonitorLoginConfirm(tid) {
-      const gate = monitorLoginGate;
-      if (!gate || !gate.gate_nonce) {
-        resumeErr.textContent = "登录关卡状态未就绪:请刷新恢复面板后再确认(不会提交通用放行值)。";
+      if (seq !== resumePanelSeq) return;  // 已有更新的读取,丢弃本次结果
+      const loginGate = (gates || []).find((g) => g && g.gate_kind === "login_gate");
+      if (loginGate) { applyLoginGateBlock(tid, loginGate); return; }
+      if (gates && gates.length) {
+        resumeText.textContent = guidance;
+        setResumeMode("generic");
+        btnResume.disabled = false;
         return;
       }
-      btnResume.disabled = true;
-      resumeErr.textContent = "已提交,等待服务端受理…";
-      try {
-        await postJson(CONSOLE_API_PATHS.resumeRun(tid), {
-          checkpoint: "login_gate",
-          value: {
-            checkpoint: "login_gate",
-            gate_id: gate.gate_id || "login_gate",
-            gate_nonce: gate.gate_nonce,
-            action: "confirm",
-          },
-        });
-        resumeBox.classList.remove("active");
-        resumeGuidanceShown = false;
-        renderMeta("已提交确认(202 只代表受理):服务端正在同一浏览器会话复核登录状态;未全部通过会继续停在本节点。");
-        loadHistory();
-      } catch (err) {
-        const code = Number(err?.code || err?.status || 0);
-        resumeErr.textContent = (err && err.message ? err.message : "确认提交失败") +
-          (code === 409 ? "(关卡状态或 nonce 已变化,已重新读取,请看最新状态后再确认)" : "");
-        // 409 只刷新关卡,不自动重放用户动作
-        if (code === 409) await showResumePanel();
-        else btnResume.disabled = false;
-      }
+      applyUnknownGateBlock(tid, gatesErr);
     }
 
     btnResume.addEventListener("click", async () => {
       const tid = (threadInput.value || "").trim();
       if (!tid) { resumeErr.textContent = "请先订阅一个任务"; return; }
-      // P1-03:登录关卡不得从监控页用通用 true 恢复;第16期改为提交结构化 confirm
-      if (resumeCheckpoint.value.trim() === "login_gate" || monitorLoginGate) {
-        await submitMonitorLoginConfirm(tid);
+      // 防御性拦截:通用表单在登录关卡/类型未知时本就隐藏,这里再兜一层,绝不从监控页提交登录关卡放行。
+      if (resumeBox.dataset.mode !== "generic" || monitorLoginGate
+        || resumeCheckpoint.value.trim() === "login_gate") {
+        resumeErr.textContent = "登录关卡不能在监控页恢复(也不提交通用放行值):请前往创建台处理。";
         return;
       }
       const parsed = parseResumeValue(resumeValue.value);

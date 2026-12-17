@@ -129,7 +129,25 @@ CHECKLIST_ITEMS: tuple[str, ...] = (
 
 STATUS_TAG_PREFIX = "storyline_login_gate"
 
-#: manifest 连续获取失败上限:超过则显式失败,避免"挂起→人工重试→仍失败"无限循环。
+# ---------------------------------------------------------------------------
+# 计数器语义表(第16期 §7.5 / §8 阶段 6):下列计数互相独立,禁止复用同一字段、禁止互相比较。
+#   node.attempt(事件 envelope 外层 ``attempt``)  LangGraph 节点被启动/重跑的次数;仅观测,不是预算。
+#   attempt_no(manifest / progress.detail)        人工「确认」后服务端同会话复核的轮次;
+#                                                  与同一条 manifest 的 max_attempts 比较;
+#                                                  retry_gate 归零;retry_session / retry_check 不递增。
+#   manifest_fail_streak(login_gate.json)         连续拿不到 manifest 的次数(跨 interrupt 重放靠产物文件累计);
+#                                                  累计达到(>=)_MANIFEST_FAIL_LIMIT 即显式 RuntimeError。
+#   session_retry_count(manifest,第16期新增)     retry_session 被受理并执行的次数;当前仅审计 + 展示,
+#                                                  **未设上限**(上限与 session_retry_exhausted 语义待项目评审确认)。
+#   reentry_count / reentry_max(manifest)         中文检索异常回到 gate 的次数与上限
+#                                                  (STORYLINE_LOGIN_GATE_REENTRY_MAX)。
+#   resume attempt_id(Web 层 AUTO_VIDEO_RESUME_ATTEMPT_ID)  每次 API/worker 恢复尝试的审计标识;
+#                                                  不作为 gate manifest 的主身份(见 session_supervisor 采纳逻辑)。
+# ---------------------------------------------------------------------------
+
+#: manifest 连续获取失败上限:累计达到(>=)该次数即显式失败,避免"挂起→人工重试→仍失败"无限循环。
+#: 当前值 3 = 前 2 次连续失败仍挂起等人,第 3 次连续失败抛 RuntimeError。
+#: 注意:这是 manifest 获取失败计数,**不是** attempt_no(确认复核轮次),二者不可互相比较。
 _MANIFEST_FAIL_LIMIT = 3
 
 
@@ -635,6 +653,8 @@ def build_login_gate_payload(manifest: dict) -> dict:
         "available_actions", "blocker_platforms",
         # 失败原因一句话(会话管家拉不起来/会话启动失败等)与登录页是否已自动打开
         "failure_detail", "pages_opened",
+        # 第16期 §7.5:会话重启次数(retry_session 独立计数,仅展示/审计)
+        "session_retry_count",
     ):
         if key in manifest:
             payload[key] = manifest[key]
@@ -912,6 +932,14 @@ def _supervisor_error_record(reason: str) -> dict:
         "reason": reason[:200],
         "checked_at": _utc_stamp(),
     }
+
+
+def _as_count(value: Any) -> int:
+    """计数字段归一:缺失/非法/负数 → 0(旧 manifest 无新字段时按 0 兼容)。"""
+    try:
+        return max(0, int(value))
+    except (TypeError, ValueError):
+        return 0
 
 
 def _manifest_fail_artifact(state: WorkflowState) -> Path:
@@ -1233,7 +1261,7 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
         # F1 修复(清单分支):manifest 也拿不到时同样挂起等人,不再 return 非终态空转。
         # 用确定性 nonce 合成最小 manifest(无 supervisor 也能 resume 校验),phase 强制
         # session_unavailable;失败轮次落 login_gate.json 跨 interrupt 重放累计,
-        # 超过 _MANIFEST_FAIL_LIMIT 轮则显式 RuntimeError,避免永久卡死。
+        # 累计达到(>=)_MANIFEST_FAIL_LIMIT 轮(第 3 次连续失败)即显式 RuntimeError,避免永久卡死。
         err = str(mres.get("error") or "MANIFEST_UNAVAILABLE")
         # 管家/清单失败的原始原因(如 "RuntimeError: supervisor 启动后 ping 超时"),
         # 展示到确认窗口,避免只看到一个错误码
@@ -1273,6 +1301,21 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
                     {**synth, "verdict": VERDICT_CANCELLED, "phase": PHASE_CANCELLED}
                 ),
             }
+        # 第16期 §8 阶段 3/6:synthetic manifest 下的 retry_session 只意味着「下一轮重新尝试
+        # 拉起会话管家 / 获取 manifest」,并不是一次真实的浏览器会话重建 —— 事件里明示,
+        # 避免被误读为「已重建会话」。
+        if verr is None and action in (ACTION_RETRY_SESSION, ACTION_RETRY_GATE):
+            _emit(
+                STATUS_TAG_PREFIX + "_retry_session",
+                detail={
+                    "stage": "synthetic_manifest_retry",
+                    "action": action,
+                    "phase_before": PHASE_SESSION_UNAVAILABLE,
+                    "phase_after": PHASE_SESSION_UNAVAILABLE,
+                    "manifest_fail_streak": streak,
+                    "browser_session_rebuilt": False,
+                },
+            )
         # retry_session / retry_gate / 非法值:继续等待,由下一轮重新取 manifest
         return {
             "status_log": append_status_tag(state, *tags),
@@ -1632,7 +1675,15 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
         # P0-05:会话重建是一次**原子状态迁移** —— 只有新会话健康、预检有效、
         # 平台页打开成功,才允许进入 waiting_human;任一步失败都留在
         # session_unavailable 并写入结构化原因(本地变量与 manifest 同步)。
-        _emit(STATUS_TAG_PREFIX + "_retry_session", detail={"stage": "start"})
+        phase_before = str(manifest.get("phase") or "")
+        session_retry_count = _as_count(manifest.get("session_retry_count")) + 1
+        _emit(STATUS_TAG_PREFIX + "_retry_session", detail={
+            "stage": "start", "action": ACTION_RETRY_SESSION,
+            "phase_before": phase_before,
+            "attempt_no": _as_count(manifest.get("attempt_no")),
+            "max_attempts": _as_count(manifest.get("max_attempts")),
+            "session_retry_count": session_retry_count,
+        })
         # 旧 session 可能已不可用;close 幂等,失败不阻断重建(诊断由新会话给出)
         _safe_call(client, "close", {
             "thread_id": thread_id, "gate_id": GATE_ID,
@@ -1743,6 +1794,8 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
             "reason_code": reason_code,
             "session_ref": session_id if healthy else "",
             "failure_detail": "" if healthy else detail,
+            # 第16期 §7.5:会话重启次数独立计数(不占用确认轮次 attempt_no)
+            "session_retry_count": session_retry_count,
             **preflight_patch,
         }
         if not healthy:
@@ -1771,9 +1824,25 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
             manifest["failure"] = failure
             _emit(
                 STATUS_TAG_PREFIX + "_retry_session_failed",
-                detail={"failure_code": str(failure.get("failure_code") or "")},
+                detail={
+                    "failure_code": str(failure.get("failure_code") or ""),
+                    "failure_phase": str(failure.get("phase") or ""),
+                    "session_retry_count": session_retry_count,
+                },
             )
-        _emit(STATUS_TAG_PREFIX + "_retry_session", detail={"phase": new_phase})
+        # 第16期 §7.7:retry_session 前后状态 + 独立计数 + 失败码(不含 Cookie/token/路径)
+        _emit(STATUS_TAG_PREFIX + "_retry_session", detail={
+            "stage": "done", "action": ACTION_RETRY_SESSION,
+            "phase": new_phase,
+            "phase_before": phase_before,
+            "phase_after": str(manifest.get("phase") or ""),
+            "attempt_no": _as_count(manifest.get("attempt_no")),
+            "max_attempts": _as_count(manifest.get("max_attempts")),
+            "session_retry_count": session_retry_count,
+            "persisted": bool(persisted),
+            "reason_code": str(manifest.get("reason_code") or ""),
+            "failure_code": str(failure.get("failure_code") or ""),
+        })
         return {
             "status_log": append_status_tag(state, *tags),
             "login_gate": _state_record_from_manifest(manifest),

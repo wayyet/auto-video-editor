@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import secrets
 import shutil
 import subprocess
 import tempfile
@@ -74,8 +75,22 @@ class DraftPublishError(Exception):
 
 
 def _default_tmp_dir_factory(parent: Path, prefix: str) -> Path:
-    """生产默认:在正式目录同卷父目录下直接创建唯一空目录(不创建再删除占位文件)。"""
-    return Path(tempfile.mkdtemp(dir=parent, prefix=prefix))
+    """生产默认:在正式目录同卷父目录下直接创建唯一空目录(不创建再删除占位文件)。
+
+    不用 ``tempfile.mkdtemp``:Windows 上 Python 3.12.4+ 的 mkdtemp 以 0o700 建目录,
+    会切断 ACL 继承、只授权 SYSTEM/Administrators/OWNER RIGHTS,剪映(普通权限)
+    访问不了该目录,启动校验失败后会按"外部草稿丢失"把它从首页索引剔除
+    (console-850f922f297f 事故,2026-12-18 排查)。``os.mkdir`` 用默认模式,继承
+    父目录 ACL;同样不涉及 ``os.remove``,不会触发外部删除护栏。
+    """
+    for _ in range(100):
+        candidate = Path(parent) / f"{prefix}{secrets.token_hex(4)}"
+        try:
+            os.mkdir(candidate)
+        except FileExistsError:
+            continue
+        return candidate
+    raise DraftPublishError(f"无法在 {parent} 下创建唯一临时目录: {prefix}")
 
 
 def _register_residue(
@@ -289,7 +304,7 @@ def publish_draft(
             ``config.JY_PUBLISH_FAIL_ON_JIANYING_RUNNING``。
         root: 草稿库根目录(可注入;缺省 ``config.JIANYING_DRAFT_ROOT``)。
         tmp_dir_factory: 首次发布的同盘临时目录创建点(可注入;缺省
-            ``tempfile.mkdtemp(dir=target.parent, prefix=...)``)。
+            ``os.mkdir`` + 随机后缀,继承父目录 ACL)。
 
     Returns:
         ``{"ok": True, "published_dir": str, "draft_content_path": str,
