@@ -481,8 +481,14 @@ if not 1 <= _raw_reach_max_per_source <= 20:
     )
 STORYLINE_WEB_TOPIC_REACH_MAX_PER_SOURCE: int = _raw_reach_max_per_source
 
+# 2026-12-18 第16期:默认 30 → 366。reach-mcp web 源把 days 映射成 SearXNG 的
+# time_range(<=31 → month,<=365 → year),而 bing 不支持 time_range,带该参数时被
+# SearXNG 直接跳过;days > 365 时 reach 不传 time_range,bing 才参与搜索。
+# 取 366(刚越过阈值)而非 3650:reach 排序的时间衰减 = 1 - age/days,366 仍保留
+# 约一年尺度的新旧区分。youtube 源不使用 days,不受影响。改值会改变英文 request_hash,
+# 旧英文缓存随之失效(预期行为)。
 _raw_reach_days = int(
-    os.environ.get("STORYLINE_WEB_TOPIC_REACH_DAYS", "30").strip() or "30"
+    os.environ.get("STORYLINE_WEB_TOPIC_REACH_DAYS", "366").strip() or "366"
 )
 if not 1 <= _raw_reach_days <= 3650:
     raise ValueError(

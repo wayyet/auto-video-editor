@@ -14,6 +14,8 @@ from typing import Any, Callable
 
 import nodes.storyline.node_search_web_topic_en as node_mod
 from nodes.storyline.node_search_web_topic_en import (
+    converge_query_zh,
+    core_query_zh,
     storyline_search_web_topic_en_node,
 )
 from state import _last_wins
@@ -448,3 +450,365 @@ def test_last_wins_tombstone_semantics() -> None:
     assert _last_wins("old_path", "") == "", "空字符串 tombstone 清除旧值"
     assert _last_wins("old_path", "new_path") == "new_path"
     assert _last_wins(None, "new_path") == "new_path"
+
+
+# ---------------------------------------------------------------------------
+# 检索词收敛 + NO_RESULTS 短词重试(2026-12-18 第16期,console-850f922f297f)
+# ---------------------------------------------------------------------------
+
+_ZH_FULL = (
+    "马来西亚马六甲海上清真寺旅游攻略、开放时间、参观注意事项、适合拍摄亮点、"
+    "这段素材记录了一次阴天里对海畔白色清真寺的探访过程。、海上景观"
+)
+_ZH_CONVERGED = "马来西亚马六甲海上清真寺旅游攻略、开放时间、参观注意事项"
+_ZH_CORE = "马来西亚马六甲海上清真寺旅游攻略"
+_EN_CONVERGED = "Malacca Floating Mosque travel guide, opening hours, visiting notes"
+_EN_CORE = "Malacca Floating Mosque travel guide"
+
+
+def _map_translate(mapping: dict[str, str]) -> Callable:
+    def fake(segments):
+        zh = segments[0]["text_zh"]
+        return [
+            {"index": 0, "start_ms": 0, "end_ms": 0, "text_en": mapping.get(zh, "")}
+        ]
+
+    return fake
+
+
+def _seq_cap(calls: list, results: list[dict]) -> Callable:
+    """按调用顺序依次返回 results;被多调用一次会 StopIteration → 节点转 failed,测试失败。"""
+    it = iter(results)
+
+    def fake(**kwargs: Any) -> dict:
+        calls.append(kwargs)
+        return next(it)
+
+    return fake
+
+
+def _no_results_cap_result(query_en: str) -> dict:
+    return {
+        "status": "no_results",
+        "schema_version": 2,
+        "engine": "ReachMCP(海外检索)",
+        "provider": "reach_mcp",
+        "query": query_en,
+        "search_web_topic": [],
+        "preview_urls": [],
+        "error_code": "NO_RESULTS",
+        "message": "reach-mcp returned no items",
+        "query_hash": hashlib.sha256(query_en.encode("utf-8")).hexdigest(),
+        "searched_at": "2026-12-17T15:18:24+00:00",
+        "diagnostics": {"primary": {"source_summary": "EMPTY: reddit, web, youtube"}},
+    }
+
+
+def _hash_of(query_en: str) -> str:
+    return build_request_hash(
+        query=query_en,
+        provider=reach_request_provider(
+            sources=list(_REACH_ENV["STORYLINE_WEB_TOPIC_REACH_SOURCES"]),
+            max_per_source=5,
+            days=30,
+            max_chars_per_item=500,
+        ),
+        max_results=10,
+    )
+
+
+def test_converge_drops_description_and_limits_segments() -> None:
+    assert converge_query_zh(_ZH_FULL) == _ZH_CONVERGED
+    assert core_query_zh(_ZH_FULL) == _ZH_CORE
+
+
+def test_converge_keeps_simple_query_and_never_returns_empty_for_nonempty() -> None:
+    assert converge_query_zh("夏季防晒") == "夏季防晒"
+    assert converge_query_zh("portable power station review") == "portable power station review"
+    assert converge_query_zh("") == ""
+    # 全部是描述段:退回原词截断,不得返回空串(否则节点会误判为无可检索输入)
+    only_desc = "这段素材记录了一次探访"
+    assert converge_query_zh(only_desc) == only_desc
+    assert core_query_zh(only_desc) == ""
+
+
+def test_converge_total_length_capped() -> None:
+    long_seg = "甲" * 50
+    out = converge_query_zh(f"{long_seg}、{long_seg}、{long_seg}")
+    assert out == long_seg, "第二段会让总长超过上限,应只保留第一段"
+    assert len(converge_query_zh("乙" * 200)) == 60
+
+
+def test_node_en_translates_converged_query_not_full_sentence(tmp_path, monkeypatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(
+        node_mod, "translate_segments", _map_translate({_ZH_CONVERGED: _EN_CONVERGED})
+    )
+    monkeypatch.setattr(
+        node_mod, "cap_topic", _seq_cap(calls, [_ok_cap_result(_EN_CONVERGED)])
+    )
+    _patch_en_config(monkeypatch)
+
+    storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_targets={"query": _ZH_FULL})
+    )
+
+    assert [c["query"] for c in calls] == [_EN_CONVERGED]
+    doc = _read_artifact(tmp_path)
+    assert doc["status"] == "ok"
+    assert doc["query_translation"]["query_zh"] == _ZH_FULL, "审计保留原始中文词"
+    assert doc["query_translation"]["query_zh_converged"] == _ZH_CONVERGED
+
+
+def test_node_en_no_results_retries_with_core_query_and_succeeds(tmp_path, monkeypatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(
+        node_mod,
+        "translate_segments",
+        _map_translate({_ZH_CONVERGED: _EN_CONVERGED, _ZH_CORE: _EN_CORE}),
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "cap_topic",
+        _seq_cap(calls, [_no_results_cap_result(_EN_CONVERGED), _ok_cap_result(_EN_CORE)]),
+    )
+    _patch_en_config(monkeypatch)
+
+    out = storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_targets={"query": _ZH_FULL})
+    )
+
+    assert [c["query"] for c in calls] == [_EN_CONVERGED, _EN_CORE]
+    doc = _read_artifact(tmp_path)
+    assert doc["status"] == "ok" and doc["query"] == _EN_CORE
+    assert doc["diagnostics"]["query_retry"]["outcome"] == "ok"
+    assert doc["diagnostics"]["query_retry"]["primary_query"] == _EN_CONVERGED
+    # 哈希必须是**首次**检索词的值,否则下次同输入无法命中缓存
+    assert doc["query_hash"] == hashlib.sha256(_EN_CONVERGED.encode("utf-8")).hexdigest()
+    assert doc["request_hash"] == _hash_of(_EN_CONVERGED)
+    assert out["status_log"][-1] == "storyline_search_web_topic_en_done"
+
+
+def test_node_en_retry_result_is_reused_by_cache_on_rerun(tmp_path, monkeypatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(
+        node_mod,
+        "translate_segments",
+        _map_translate({_ZH_CONVERGED: _EN_CONVERGED, _ZH_CORE: _EN_CORE}),
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "cap_topic",
+        _seq_cap(calls, [_no_results_cap_result(_EN_CONVERGED), _ok_cap_result(_EN_CORE)]),
+    )
+    _patch_en_config(monkeypatch)
+    state = _state(tmp_path, storyline_targets={"query": _ZH_FULL})
+    state["storyline_web_topic_en_artifact"] = str(
+        tmp_path / "out" / "storyline" / "search_web_topic_en.json"
+    )
+
+    storyline_search_web_topic_en_node(state)
+    assert len(calls) == 2
+    out = storyline_search_web_topic_en_node(state)
+
+    assert len(calls) == 2, "第二次应命中缓存,不再请求 reach-mcp"
+    assert _read_artifact(tmp_path)["status"] == "cache_hit"
+    assert out["status_log"][-1] == "storyline_search_web_topic_en_done"
+
+
+def test_node_en_retry_also_empty_keeps_no_results_with_note(tmp_path, monkeypatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(
+        node_mod,
+        "translate_segments",
+        _map_translate({_ZH_CONVERGED: _EN_CONVERGED, _ZH_CORE: _EN_CORE}),
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "cap_topic",
+        _seq_cap(
+            calls,
+            [_no_results_cap_result(_EN_CONVERGED), _no_results_cap_result(_EN_CORE)],
+        ),
+    )
+    _patch_en_config(monkeypatch)
+
+    out = storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_targets={"query": _ZH_FULL})
+    )
+
+    doc = _read_artifact(tmp_path)
+    assert doc["status"] == "no_results" and doc["error_code"] == "NO_RESULTS"
+    assert doc["query"] == _EN_CONVERGED
+    assert doc["diagnostics"]["query_retry"]["outcome"] == "no_results:NO_RESULTS"
+    assert out["status_log"][-1] == "storyline_search_web_topic_en_no_results"
+
+
+def test_node_en_retry_failure_does_not_escalate_no_results(tmp_path, monkeypatch) -> None:
+    def fake_cap(**kwargs: Any) -> dict:
+        if kwargs["query"] == _EN_CORE:
+            raise RuntimeError("boom")
+        return _no_results_cap_result(_EN_CONVERGED)
+
+    monkeypatch.setattr(
+        node_mod,
+        "translate_segments",
+        _map_translate({_ZH_CONVERGED: _EN_CONVERGED, _ZH_CORE: _EN_CORE}),
+    )
+    monkeypatch.setattr(node_mod, "cap_topic", fake_cap)
+    _patch_en_config(monkeypatch)
+
+    out = storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_targets={"query": _ZH_FULL})
+    )
+
+    doc = _read_artifact(tmp_path)
+    assert doc["status"] == "no_results", "重试异常不能把正常无命中升级为 failed"
+    assert doc["diagnostics"]["query_retry"]["outcome"] == "exception:RuntimeError"
+    assert out["status_log"][-1] == "storyline_search_web_topic_en_no_results"
+
+
+def test_node_en_no_retry_on_failed_error(tmp_path, monkeypatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(
+        node_mod,
+        "translate_segments",
+        _map_translate({_ZH_CONVERGED: _EN_CONVERGED, _ZH_CORE: _EN_CORE}),
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "cap_topic",
+        _seq_cap(
+            calls,
+            [{"status": "failed", "error_code": "NETWORK_ERROR", "message": "down", "search_web_topic": []}],
+        ),
+    )
+    _patch_en_config(monkeypatch)
+
+    storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_targets={"query": _ZH_FULL})
+    )
+
+    assert len(calls) == 1, "失败类错误不重试"
+    assert _read_artifact(tmp_path)["status"] == "failed"
+
+
+def test_node_en_single_segment_query_does_not_retry(tmp_path, monkeypatch) -> None:
+    calls: list = []
+    monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(_EN_QUERY))
+    monkeypatch.setattr(
+        node_mod, "cap_topic", _seq_cap(calls, [_no_results_cap_result(_EN_QUERY)])
+    )
+    _patch_en_config(monkeypatch)
+
+    storyline_search_web_topic_en_node(_state(tmp_path))
+
+    assert len(calls) == 1, "首次词已是核心短词,重试没有意义"
+    doc = _read_artifact(tmp_path)
+    assert doc["status"] == "no_results"
+    assert doc["diagnostics"]["query_retry"]["outcome"] == "skipped:same_as_primary"
+
+
+# ---------------------------------------------------------------------------
+# no_results 缓存有效期(2026-12-18 第16期)
+# ---------------------------------------------------------------------------
+
+_NOW = "2026-12-18T10:00:00+00:00"
+
+
+def _seed_empty_cache(tmp_path: Path, *, searched_at: str | None, status: str = "no_results") -> Path:
+    out_dir = tmp_path / "out" / "storyline"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / "search_web_topic_en.json"
+    doc = {
+        "status": status,
+        "query_hash": hashlib.sha256(_EN_QUERY.encode("utf-8")).hexdigest(),
+        "request_hash": _expected_request_hash(),
+        "search_web_topic": [],
+        "error_code": "NO_RESULTS",
+        "message": "reach-mcp returned no items",
+    }
+    if searched_at is not None:
+        doc["searched_at"] = searched_at
+    path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+def _run_with_empty_cache(tmp_path, monkeypatch, *, searched_at, status="no_results"):
+    import datetime as dt
+
+    path = _seed_empty_cache(tmp_path, searched_at=searched_at, status=status)
+    calls: list = []
+    monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(_EN_QUERY))
+    monkeypatch.setattr(node_mod, "cap_topic", _seq_cap(calls, [_ok_cap_result(_EN_QUERY)]))
+    monkeypatch.setattr(node_mod, "_utc_now", lambda: dt.datetime.fromisoformat(_NOW))
+    _patch_en_config(monkeypatch)
+    out = storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_web_topic_en_artifact=str(path))
+    )
+    return calls, out
+
+
+def test_no_results_cache_within_ttl_is_reused(tmp_path, monkeypatch) -> None:
+    calls, out = _run_with_empty_cache(
+        tmp_path, monkeypatch, searched_at="2026-12-18T09:55:00+00:00"  # 5 分钟前
+    )
+    assert calls == [], "有效期内的空结果仍应复用,避免短时间重复打源"
+    assert _read_artifact(tmp_path)["status"] == "cache_hit"
+    assert out["status_log"][-1] == "storyline_search_web_topic_en_no_results"
+
+
+def test_no_results_cache_expired_is_refetched(tmp_path, monkeypatch) -> None:
+    calls, _ = _run_with_empty_cache(
+        tmp_path, monkeypatch, searched_at="2026-12-17T15:18:24+00:00"  # 昨天
+    )
+    assert len(calls) == 1, "过期的空结果必须重新检索"
+    assert _read_artifact(tmp_path)["status"] == "ok"
+
+
+def test_no_results_cache_boundary_is_expired(tmp_path, monkeypatch) -> None:
+    calls, _ = _run_with_empty_cache(
+        tmp_path, monkeypatch, searched_at="2026-12-18T09:50:00+00:00"  # 恰好 600s
+    )
+    assert len(calls) == 1
+
+
+def test_no_results_cache_without_searched_at_is_refetched(tmp_path, monkeypatch) -> None:
+    calls, _ = _run_with_empty_cache(tmp_path, monkeypatch, searched_at=None)
+    assert len(calls) == 1, "缺 searched_at 无法判断新鲜度 → 视为过期"
+
+
+def test_no_results_cache_bad_or_future_searched_at_is_refetched(tmp_path, monkeypatch) -> None:
+    calls, _ = _run_with_empty_cache(tmp_path, monkeypatch, searched_at="not-a-time")
+    assert len(calls) == 1
+    calls2, _ = _run_with_empty_cache(
+        tmp_path, monkeypatch, searched_at="2026-12-18T11:00:00+00:00"  # 未来时间
+    )
+    assert len(calls2) == 1
+
+
+def test_expired_cache_hit_rewrite_does_not_extend_ttl(tmp_path, monkeypatch) -> None:
+    """窗口内 cache_hit 回写后 status=cache_hit、error_code 仍 NO_RESULTS:
+    过期判断必须仍按首次 searched_at,不能被回写续期。"""
+    calls, _ = _run_with_empty_cache(
+        tmp_path,
+        monkeypatch,
+        searched_at="2026-12-17T15:18:24+00:00",
+        status="cache_hit",
+    )
+    assert len(calls) == 1
+
+
+def test_ok_cache_is_not_affected_by_ttl(tmp_path, monkeypatch) -> None:
+    import datetime as dt
+
+    path = _seed_ok_cache(tmp_path)  # 无 searched_at 的 ok 缓存
+    captured: dict = {}
+    monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(_EN_QUERY))
+    monkeypatch.setattr(node_mod, "cap_topic", _fake_cap(captured, _ok_cap_result(_EN_QUERY)))
+    monkeypatch.setattr(node_mod, "_utc_now", lambda: dt.datetime.fromisoformat(_NOW))
+    _patch_en_config(monkeypatch)
+    storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_web_topic_en_artifact=str(path))
+    )
+    assert captured == {}, "ok 缓存不受空结果有效期影响"

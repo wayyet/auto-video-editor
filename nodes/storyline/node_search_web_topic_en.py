@@ -20,8 +20,10 @@
 
 from __future__ import annotations
 
+import datetime as _dt
 import hashlib
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -109,10 +111,48 @@ def _put_artifact(out_path: Path, doc: dict) -> bool:
         return False
 
 
+#: 「无结果」产物的缓存有效期(秒)。reach-mcp 的源会临时返回空(限流/反爬被服务端
+#: 吞成 0 条,客户端分不出),空结果长期复用会让重跑同一线程反复拿到旧的空结果
+#: (2026-12-18 console-850f922f297f)。窗口内仍复用,避免短时间内重复打源。
+#: ok / failed 产物不受影响。
+NO_RESULTS_CACHE_TTL_SECONDS: int = 600
+
+
+def _utc_now() -> _dt.datetime:
+    return _dt.datetime.now(_dt.timezone.utc)
+
+
+def _is_empty_result_doc(doc: dict) -> bool:
+    # cache_hit 回写后 status 会变成 cache_hit,但 error_code 仍是 NO_RESULTS
+    return doc.get("status") == "no_results" or doc.get("error_code") == "NO_RESULTS"
+
+
+def _empty_cache_fresh(doc: dict) -> bool:
+    """空结果缓存是否仍在有效期内。searched_at 缺失/无法解析/在未来 → 视为过期。
+
+    cache_hit 回写不刷新 searched_at,所以有效期始终从**真实检索时间**起算,
+    不会因为反复命中缓存而被无限续期。
+    """
+    raw = doc.get("searched_at")
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    try:
+        searched_at = _dt.datetime.fromisoformat(raw.strip())
+    except ValueError:
+        return False
+    if searched_at.tzinfo is None:
+        searched_at = searched_at.replace(tzinfo=_dt.timezone.utc)
+    age = (_utc_now() - searched_at).total_seconds()
+    return 0 <= age < NO_RESULTS_CACHE_TTL_SECONDS
+
+
 def _load_reusable_cache(
     state: WorkflowState, query_hash: str, request_hash: str
 ) -> dict | None:
-    """英文线独立缓存(结构与语义同中文节点):hash 一致且结构有效才命中。"""
+    """英文线独立缓存(结构与语义同中文节点):hash 一致且结构有效才命中。
+
+    「无结果」产物额外要求仍在 ``NO_RESULTS_CACHE_TTL_SECONDS`` 有效期内。
+    """
     doc = _read_json_artifact(state, "storyline_web_topic_en_artifact")
     if not isinstance(doc, dict):
         return None
@@ -123,6 +163,8 @@ def _load_reusable_cache(
     if doc.get("status") not in _KNOWN_STATUSES:
         return None
     if not isinstance(doc.get("search_web_topic"), list):
+        return None
+    if _is_empty_result_doc(doc) and not _empty_cache_fresh(doc):
         return None
     return doc
 
@@ -150,6 +192,156 @@ def _translate_query_en(query_zh: str) -> tuple[str, str | None]:
     if query_en == query_zh:
         return "", "QUERY_TRANSLATION_ECHO"
     return query_en, None
+
+
+# ---------------------------------------------------------------------------
+# 检索词收敛 + NO_RESULTS 短词重试(2026-12-18 第16期,console-850f922f297f 排障)
+#
+# 背景:中文检索词由「【检索】+ 画面概述首句 + 分组主题」拼成,里面混有写给
+# 文案模型的素材描述句(如「这段素材记录了一次阴天里…的探访过程」)。整句翻译后
+# 变成 "This clip captures a cloudy-day visit…" 这类对搜索源是噪音的长句,
+# youtube 等源对长句命中率明显下降。
+#
+# 只改英文线:``build_web_topic_query`` 与中文线(MediaCrawler)共用,中文线
+# 实测正常,故不动它,只在本节点内对其输出做收敛。
+#   1) 收敛:丢弃素材描述段,最多保留前 N 段、总长不超过上限;
+#   2) 重试:首次检索为 NO_RESULTS 时,用第一段(地点+主题)的短词再查一次;
+#      重试只在 NO_RESULTS(正常无命中)上触发,失败类错误不重试。
+# ---------------------------------------------------------------------------
+EN_QUERY_MAX_SEGMENTS: int = 3
+EN_QUERY_MAX_ZH_CHARS: int = 60
+EN_QUERY_CORE_MAX_ZH_CHARS: int = 40
+
+# 段分隔:项目内部用「、」拼接各来源;句号/问号等一并作为分隔。
+_QUERY_SEGMENT_SPLIT = re.compile(r"[、。！？!?；;\n]+")
+# 命中任一标记的段视为「素材描述」,不属于检索关键词。
+_DESCRIPTION_MARKERS: tuple[str, ...] = (
+    "素材", "这段", "这组", "这条", "这批", "本段", "该段", "记录了", "镜头",
+)
+
+
+def _query_segments(query_zh: str) -> list[str]:
+    segments = [s.strip(" ,，:：") for s in _QUERY_SEGMENT_SPLIT.split(str(query_zh or ""))]
+    return [s for s in segments if s]
+
+
+def _is_description_segment(segment: str) -> bool:
+    return any(marker in segment for marker in _DESCRIPTION_MARKERS)
+
+
+def converge_query_zh(query_zh: str) -> str:
+    """中文检索词 → 收敛后的短检索词(纯函数)。
+
+    丢弃素材描述段,保留前 ``EN_QUERY_MAX_SEGMENTS`` 段且总长不超过
+    ``EN_QUERY_MAX_ZH_CHARS``。全部段都被判为描述时退回原词截断(不返回空串,
+    否则节点会把本该检索的输入当成"无可检索输入"而 skipped)。
+    """
+    original = " ".join(str(query_zh or "").split())
+    if not original:
+        return ""
+    kept: list[str] = []
+    total = 0
+    for segment in _query_segments(original):
+        if _is_description_segment(segment):
+            continue
+        if len(kept) >= EN_QUERY_MAX_SEGMENTS:
+            break
+        extra = len(segment) + (1 if kept else 0)
+        if kept and total + extra > EN_QUERY_MAX_ZH_CHARS:
+            break
+        kept.append(segment)
+        total += extra
+    if not kept:
+        return original[:EN_QUERY_MAX_ZH_CHARS].strip()
+    return "、".join(kept)[:EN_QUERY_MAX_ZH_CHARS].strip()
+
+
+def core_query_zh(query_zh: str) -> str:
+    """重试用的核心短词:第一个非描述段(通常是「地点+主题」);没有则返回空串。"""
+    for segment in _query_segments(query_zh):
+        if not _is_description_segment(segment):
+            return segment[:EN_QUERY_CORE_MAX_ZH_CHARS].strip()
+    return ""
+
+
+def _attach_retry_note(result: Any, note: dict) -> None:
+    if not isinstance(result, dict):
+        return
+    diagnostics = result.get("diagnostics")
+    diagnostics = dict(diagnostics) if isinstance(diagnostics, dict) else {}
+    diagnostics["query_retry"] = note
+    result["diagnostics"] = diagnostics
+
+
+def _retry_with_core_query(
+    result: Any,
+    *,
+    query_en: str,
+    query_hash: str,
+    request_hash: str,
+    converged_zh: str,
+    core_zh: str,
+    max_results: int,
+    provider_options: dict,
+) -> Any:
+    """首次检索 NO_RESULTS 时用核心短词再查一次;永不抛异常。
+
+    - 重试拿到有效条目 → 返回重试结果(``query`` 为实际检索词),
+      ``query_hash``/``request_hash`` 仍写**首次**检索词的值,这样下次同输入能命中
+      缓存(缓存按首次检索词比对);
+    - 重试无结果/失败/跳过 → 保留首次的 no_results 结果,只在
+      ``diagnostics.query_retry`` 留痕(重试故障不能把正常无命中升级成失败)。
+    """
+    if not isinstance(result, dict) or result.get("error_code") != "NO_RESULTS":
+        return result
+    note: dict[str, Any] = {
+        "trigger": "NO_RESULTS",
+        "primary_query": query_en,
+        "core_query_zh": core_zh,
+        "core_query": "",
+        "outcome": "",
+    }
+    if not core_zh or core_zh == converged_zh:
+        note["outcome"] = "skipped:same_as_primary"
+        _attach_retry_note(result, note)
+        return result
+    core_en, translate_error = _translate_query_en(core_zh)
+    if translate_error:
+        note["outcome"] = f"skipped:{translate_error.split(':', 1)[0]}"
+        _attach_retry_note(result, note)
+        return result
+    note["core_query"] = core_en
+    if core_en.strip().lower() == query_en.strip().lower():
+        note["outcome"] = "skipped:same_as_primary"
+        _attach_retry_note(result, note)
+        return result
+    try:
+        retry = cap_topic(
+            query=core_en,
+            max_results=max_results,
+            provider=_PROVIDER,
+            provider_options=provider_options,
+        )
+    except Exception as exc:  # noqa: BLE001 - 重试故障不得穿透
+        note["outcome"] = f"exception:{type(exc).__name__}"
+        _attach_retry_note(result, note)
+        return result
+    if (
+        isinstance(retry, dict)
+        and not retry.get("error_code")
+        and retry.get("search_web_topic")
+    ):
+        note["outcome"] = "ok"
+        _attach_retry_note(retry, note)
+        retry["query_hash"] = query_hash
+        retry["request_hash"] = request_hash
+        return retry
+    if isinstance(retry, dict):
+        note["outcome"] = f"{retry.get('status')}:{retry.get('error_code')}"
+    else:
+        note["outcome"] = "invalid_result"
+    _attach_retry_note(result, note)
+    return result
 
 
 def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
@@ -212,7 +404,9 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
         return _finish(SKIPPED_STATUS_TAG, doc)
 
     # ---- 2) 英文检索词(守卫失败 → skipped 产物) ----
-    query_en, translate_error = _translate_query_en(query_zh)
+    # 收敛:丢弃素材描述段后再翻译(英文检索词 = 收敛后的短词,不是整句)
+    query_zh_converged = converge_query_zh(query_zh)
+    query_en, translate_error = _translate_query_en(query_zh_converged)
     if translate_error:
         if translate_error.startswith("QUERY_TRANSLATION_FAILED"):
             doc = _base_doc("", query_zh=query_zh)
@@ -292,6 +486,18 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
             business_message=type(e).__name__,
         )
 
+    # NO_RESULTS → 核心短词重试一次(永不抛异常;失败保留首次 no_results)
+    result = _retry_with_core_query(
+        result,
+        query_en=query_en,
+        query_hash=query_hash,
+        request_hash=request_hash,
+        converged_zh=query_zh_converged,
+        core_zh=core_query_zh(query_zh),
+        max_results=max_results,
+        provider_options=provider_options,
+    )
+
     if isinstance(result, dict):
         result.setdefault("request_hash", request_hash)
         # 英文检索词审计(审查 §6.2):翻译器身份与中文源词随产物落盘
@@ -299,6 +505,7 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
             "query_translation",
             {
                 "query_zh": query_zh,
+                "query_zh_converged": query_zh_converged,
                 "translator": type(get_default_client()).__name__,
             },
         )
