@@ -87,3 +87,35 @@ zstandard==0.25.0
 fastapi==0.162.0
 uvicorn[standard]==0.54.0
 python-multipart==0.0.32
+
+# ---------------------------------------------------------------------------
+# MediaCrawler 依赖并入(2026-12-19 §10 统一 venv):MC 从原独立 3.11 venv 迁入
+# 本统一 venv(Python 3.13),不再保留 vendor/MediaCrawler/.venv。以下为 MC 子进程
+# (main.py / check_login.py / web_topic_session.py)运行所需,版本收敛规则:
+#   - 与 AVE 同包冲突的(fastapi/uvicorn/tenacity/requests/opencv/pydantic/httpx/
+#     jieba/pillow/python-dotenv/cryptography/aiofiles/aiosqlite/websockets)一律沿用
+#     上方 AVE 钉版,不重复声明;opencv 保留 headless 发行版,MC 图像处理路径已在
+#     统一 venv 冒烟通过;
+#   - MC 独有依赖按 MC 原钉版声明,已在 Python 3.13 逐项验证可安装可导入;
+#   - 禁令(ADR-001):禁止 torch / torchaudio / moviepy,均不在清单内。
+# 导入名提醒:pyexecjs 的导入名是 execjs,pyhumps 的导入名是 humps(MC 源码实测)。
+aiofiles~=23.2.1
+aiomysql==0.2.0
+aiosqlite>=0.21.0
+alembic>=1.16.5
+asyncmy>=0.2.10
+asyncpg>=0.31.0
+motor>=3.3.0
+openpyxl>=3.1.2
+pandas==2.2.3
+parsel==1.9.1
+pyexecjs==1.5.1
+pyhumps==3.8.0
+# python-dotenv:MC 原钉 ==1.0.1,AVE 已装 1.2.4;1.x 内 API 兼容,沿用 AVE 版本不降级。
+redis~=4.6.0
+sqlalchemy>=2.0.43
+typer>=0.12.3
+wordcloud>=1.9.6
+xhshow>=0.2.0
+matplotlib>=3.11.0
+playwright>=1.61.0

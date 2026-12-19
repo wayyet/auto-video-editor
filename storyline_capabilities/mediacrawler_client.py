@@ -11,17 +11,22 @@
 
 调用形态(单一检索词,搜索模式,关评论/关二级评论/关媒体下载):
 
-    <project_root>/.venv/Scripts/python.exe main.py \\
+    <sys.executable> main.py \\
         --platform xhs --lt qrcode --type search --keywords <query> \\
         --crawler_max_notes_count 10 --get_comment false \\
         --get_sub_comment false --get_media false --headless 0 \\
         --save_data_option json --save_data_path <每次运行独立时间戳目录>
 
+    2026-12-19 §10 统一 venv:不再探测 MC 自带 .venv,统一用运行 AVE 的
+    sys.executable(Python 3.13)。cwd=MC 根,故 main.py 的 ``import config``
+    仍解析到 MC 的 config/(sys.path[0] 是脚本目录),sys.path 隔离不变。
+
 审查修订版加固项(2026-11-20,对应审查文档 §7 阶段2):
 - project_root/save_root 在父进程统一 ``expanduser().resolve()``(P2-03:
   子进程 ``cwd=project_root``,相对路径父子进程会按不同工作目录解释);
-- ``preflight()`` 区分三类缺失(根目录/main.py/venv python),消息可读
-  (P2-02 启动预检);只影响 MC 路径,不禁用 Bing 主流程;
+- ``preflight()`` 区分三类缺失(根目录/main.py/统一解释器冒烟),消息可读
+  (P2-02 启动预检;2026-12-19 §10 起不再探测独立 venv);只影响 MC 路径,
+  不禁用 Bing 主流程;
 - ``detect_revision()`` 读本地 .git 固定上游版本,进 diagnostics 与
   request_hash(P2-01:上游漂移即缓存失效);``MEDIACRAWLER_ADAPTER_VERSION``
   随适配器语义变化手动 bump;
@@ -73,6 +78,7 @@ import queue
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -219,6 +225,9 @@ MC_FAILURE_CATEGORIES: tuple[str, ...] = (
 
 MC_FAILURE_ROOT_NOT_FOUND: str = "ROOT_NOT_FOUND"
 MC_FAILURE_MAIN_SCRIPT_MISSING: str = "MAIN_SCRIPT_MISSING"
+# 2026-12-19 §10 统一 venv:以下 VENV_* 失败码字符串值保留以兼容既有 diagnostics
+# 契约(前端/历史产物按字符串识别),但统一解释器(sys.executable)恒存在,MISSING
+# 分支不再触发;VERSION_MISMATCH 不再校验 MC .python-version(统一 3.13)。
 MC_FAILURE_VENV_PYTHON_MISSING: str = "VENV_PYTHON_MISSING"
 MC_FAILURE_LOGIN_SCRIPT_MISSING: str = "LOGIN_SCRIPT_MISSING"
 MC_FAILURE_SESSION_SCRIPT_MISSING: str = "SESSION_SCRIPT_MISSING"
@@ -269,7 +278,11 @@ MC_RUNTIME_SESSION_FAILURE_CODES: frozenset[str] = frozenset(
 # 不一致只**告警不阻断** —— 安装副本常是压缩包/pip 形态,.git 缺失时 detect_revision
 # 返回 "unknown",把它当致命错误会让合法安装无法使用。核对动作放在启动诊断
 # (start_production.ps1)与真机验收(阶段6),运行期只记录事实。
-MC_EXPECTED_REVISION: str = "09ed1ec62d885dab422a53de999f52ac0bd4966b"
+# 2026-12-19 合并方案A:MC 以 vendor/MediaCrawler 内嵌,复制时排除 .git,
+# 版本基线改由根目录 MC_REVISION 文件记录;期望值从 09ed1ec6 更新为内嵌副本 HEAD
+# 72bf11f。detect_revision 优先读 .git(兼容外部安装),无 .git 回退读标记文件。
+MC_EXPECTED_REVISION: str = "72bf11f131ae6314441c7f24b615774d715f2d01"
+MC_REVISION_FILE: str = "MC_REVISION"
 
 # 平台代码全集(展示/校验参考;生产白名单以 config._MC_PLATFORM_WHITELIST 为准,
 # 首期仅 xhs —— 审查 P2-04:字段映射假定小红书记录结构。不 import config,
@@ -303,12 +316,13 @@ def resolve_root(project_root: str) -> Path:
 
 
 def _resolve_python_exe(project_root: Path) -> Optional[Path]:
-    """MediaCrawler 自带 .venv(uv 管理,Python 3.11);找不到返回 None。"""
-    for rel in (".venv/Scripts/python.exe", ".venv/bin/python"):
-        cand = project_root / rel
-        if cand.is_file():
-            return cand
-    return None
+    """统一解释器(2026-12-19 §10):返回运行 AVE 的 sys.executable。
+
+    不再探测 MC 自带 .venv —— 该独立环境已整体移除,MC 依赖并入统一 venv。
+    保留 ``project_root`` 入参与 ``Optional[Path]`` 返回类型以兼容既有调用方与
+    测试 monkeypatch;统一解释器恒存在,正常不会返回 None。
+    """
+    return Path(sys.executable)
 
 
 def public_path_label(path: "str | Path") -> str:
@@ -345,17 +359,10 @@ _PY_SMOKE_CODE: str = (
 MC_PYTHON_SMOKE_TIMEOUT_SECONDS: int = 5
 
 
-def _expected_python_version(root: Path) -> Optional[tuple[int, int]]:
-    """读 .python-version 的 X.Y;缺失/无法解析时返回 None(回落最低 3.11)。"""
-    version_file = root / ".python-version"
-    if not version_file.is_file():
-        return None
-    try:
-        text = version_file.read_text(encoding="utf-8", errors="replace").strip()
-    except OSError:
-        return None
-    match = re.match(r"^(\d+)\.(\d+)", text)
-    return (int(match.group(1)), int(match.group(2))) if match else None
+# 统一解释器最低版本(2026-12-19 §10):MC 声明 requires-python>=3.11,统一 venv
+# 基线 3.13 满足。不再读 MC 的 .python-version 做精确匹配 —— 统一后解释器与
+# MC 子目录的版本标记必然不同(3.13 vs 3.11),精确匹配会让预检永远失败。
+MC_MIN_UNIFIED_PYTHON: tuple[int, int] = (3, 11)
 
 
 def _scrub_paths(text: str, root: Path) -> str:
@@ -371,10 +378,12 @@ def _smoke_python_interpreter(
     python_exe: Path,
     timeout_seconds: int = MC_PYTHON_SMOKE_TIMEOUT_SECONDS,
 ) -> tuple[bool, str, str]:
-    """解释器可执行性冒烟(第13期 §7.4.1),返回 (ok, failure_code, 可读消息)。
+    """统一解释器可执行性冒烟(第13期 §7.4.1 / 2026-12-19 §10 改口径)。
 
-    ``python.exe`` 文件仍在但其基础 CPython 已被清理时,uv trampoline 会非零
-    退出;必须在预检阶段拦截,不能拖到会话握手才暴露成 CHECK_ERROR。
+    在 MC 根目录下用统一解释器(sys.executable)跑 ``_PY_SMOKE_CODE``:cwd=MC 根,
+    故 ``import config`` 解析到 MC 的 config/(sys.path[0]=脚本目录),依赖从统一
+    venv 读。检查三件事:解释器可启动、版本 >= MC 下限、关键依赖可导入。
+    失败码字符串沿用 VENV_* 契约(前端/历史诊断按字符串识别),消息不再含 .venv 路径。
     """
     label = public_path_label(root)
     try:
@@ -390,20 +399,20 @@ def _smoke_python_interpreter(
         )
     except subprocess.TimeoutExpired:
         return False, MC_FAILURE_VENV_PYTHON_TIMEOUT, (
-            f"MediaCrawler venv python smoke test timed out "
-            f"after {timeout_seconds}s ({label}/.venv)"
+            f"MediaCrawler unified python smoke test timed out "
+            f"after {timeout_seconds}s ({label})"
         )
     except OSError as exc:
         return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
-            f"MediaCrawler venv python cannot start "
-            f"({type(exc).__name__}, {label}/.venv)"
+            f"MediaCrawler unified python cannot start "
+            f"({type(exc).__name__}, {label})"
         )
 
     if proc.returncode != 0:
         stderr = _scrub_paths(_redact(_tail(proc.stderr or "", 500)), root)
         return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
-            f"MediaCrawler venv python cannot start (exit {proc.returncode}, "
-            f"{label}/.venv): {stderr}"
+            f"MediaCrawler unified python cannot start (exit {proc.returncode}, "
+            f"{label}): {stderr}"
         )
 
     info: Any = None
@@ -415,39 +424,33 @@ def _smoke_python_interpreter(
         info = None
     if not isinstance(info, dict):
         return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
-            f"MediaCrawler venv python smoke test produced no valid output "
-            f"({label}/.venv)"
+            f"MediaCrawler unified python smoke test produced no valid output "
+            f"({label})"
         )
 
     version = info.get("version")
     if not isinstance(version, list) or len(version) < 2:
         return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
-            f"MediaCrawler venv python smoke test returned no version "
-            f"({label}/.venv)"
+            f"MediaCrawler unified python smoke test returned no version "
+            f"({label})"
         )
     try:
         actual = (int(version[0]), int(version[1]))
     except (TypeError, ValueError):
         return False, MC_FAILURE_VENV_PYTHON_BROKEN, (
-            f"MediaCrawler venv python smoke test returned an invalid version "
-            f"({label}/.venv)"
+            f"MediaCrawler unified python smoke test returned an invalid version "
+            f"({label})"
         )
 
-    expected = _expected_python_version(root)
-    if expected is not None and actual != expected:
+    if actual < MC_MIN_UNIFIED_PYTHON:
         return False, MC_FAILURE_VENV_PYTHON_VERSION_MISMATCH, (
-            f"MediaCrawler venv python version {actual[0]}.{actual[1]} does not match "
-            f".python-version {expected[0]}.{expected[1]} ({label}/.venv)"
-        )
-    if expected is None and actual < (3, 11):
-        return False, MC_FAILURE_VENV_PYTHON_VERSION_MISMATCH, (
-            f"MediaCrawler venv python version {actual[0]}.{actual[1]} is below "
-            f"minimum 3.11 ({label}/.venv)"
+            f"MediaCrawler unified python version {actual[0]}.{actual[1]} is below "
+            f"minimum {MC_MIN_UNIFIED_PYTHON[0]}.{MC_MIN_UNIFIED_PYTHON[1]} ({label})"
         )
     if info.get("deps_ok") is not True:
         detail = _scrub_paths(_redact(str(info.get("deps_error") or "")[:200]), root)
         return False, MC_FAILURE_VENV_DEPENDENCY_BROKEN, (
-            f"MediaCrawler venv key dependency import failed ({label}/.venv): {detail}"
+            f"MediaCrawler unified python key dependency import failed ({label}): {detail}"
         )
     return True, "", ""
 
@@ -458,15 +461,16 @@ def preflight_install(
     require_login_script: bool = False,
     require_session_script: bool = False,
 ) -> tuple[bool, str, str]:
-    """完整安装预检(第13期 P1-03):返回 ``(ok, failure_code, 可读原因)``。
+    """完整安装预检(第13期 P1-03 / 2026-12-19 §10 统一 venv):返回 ``(ok, failure_code, 可读原因)``。
 
-    原 ``preflight()`` 只验根目录/main.py/venv python。但当前运行模式真正依赖的还有:
+    检查项:根目录/main.py/按需脚本(check_login.py / web_topic_session.py)/
+    统一解释器可执行性 + 关键依赖可导入。当前运行模式真正依赖的脚本:
 
     - ``check_login.py``:登录闸门 ``verify_login()`` 的子进程探针;
     - ``web_topic_session.py``:单浏览器会话 ``MCWebTopicSession._start()`` 的子进程。
 
-    只查前三项就返回 (True, "") 会造成"预检通过,闸门/会话却必然失败"的错觉。
-    本函数把按需脚本检查纳入同一入口;失败时调用方**不得**启动浏览器或 MC 子进程。
+    失败时调用方**不得**启动浏览器或 MC 子进程。统一解释器(sys.executable)恒存在,
+    不再探测 MC 自带 .venv;解释器健康由 ``_smoke_python_interpreter`` 冒烟保证。
     """
     root = resolve_root(project_root)
     label = public_path_label(root)
@@ -484,10 +488,11 @@ def preflight_install(
         )
     python_exe = _resolve_python_exe(root)
     if python_exe is None:
+        # 统一解释器恒存在;保留该防御分支仅为兼容历史调用方,正常不可达。
         return (
             False,
             MC_FAILURE_VENV_PYTHON_MISSING,
-            f"MediaCrawler venv python 不存在(预期 {label}/.venv/Scripts/python.exe)",
+            f"MediaCrawler 统一解释器不可用(运行 AVE 的 sys.executable,{label})",
         )
     if require_login_script and not (root / MC_CHECK_LOGIN_SCRIPT).is_file():
         return (
@@ -503,8 +508,9 @@ def preflight_install(
             f"{MC_WEB_TOPIC_SESSION_SCRIPT} 不存在({label});本地 MC 检出版本过旧,"
             "需同步单浏览器会话脚本",
         )
-    # 解释器可执行性冒烟(第13期 §7.4.1):文件存在 ≠ 解释器可启动。uv trampoline
-    # 断链等故障在这里被归类为 configuration,不再拖到会话握手才暴露成 CHECK_ERROR。
+    # 统一解释器冒烟(第13期 §7.4.1 / 2026-12-19 §10):解释器可启动 + 版本达下限 +
+    # 关键依赖(config/httpx/playwright)可导入。故障归类为 configuration,不再拖到
+    # 会话握手才暴露成 CHECK_ERROR;不再探测 MC 自带 .venv。
     smoke_ok, smoke_code, smoke_message = _smoke_python_interpreter(root, python_exe)
     if not smoke_ok:
         return False, smoke_code, smoke_message
@@ -522,10 +528,16 @@ def preflight(project_root: str) -> tuple[bool, str]:
 
 
 def detect_revision(project_root: str) -> str:
-    """读本地 .git 固定上游版本(P2-01);失败返回 "unknown"。
+    """读本地 .git 固定上游版本(P2-01);无 .git 时回退内嵌标记文件;失败返回 "unknown"。
 
     只读文件不起 git 子进程(.git/HEAD → ref → refs 文件,或 packed-refs,
     或 detached HEAD 直接是 hash);返回 12 位短 hash,足够作缓存失效依据。
+
+    2026-12-19 合并方案A:内嵌副本复制到 vendor/MediaCrawler 时排除了 .git,
+    故 .git 缺失时回退读根目录 ``MC_REVISION`` 标记文件(内嵌版本基线完整 40 位
+    commit),消除 "unknown" 引发的误告警;标记文件也缺失才返回 "unknown"(兼容
+    空目录/非法安装的既有语义,单测 test_detect_revision_missing_git_returns_unknown
+    依赖此行为)。
     """
     try:
         git_dir = resolve_root(project_root) / ".git"
@@ -542,9 +554,18 @@ def detect_revision(project_root: str) -> str:
                 parts = line.split()
                 if len(parts) == 2 and parts[1] == ref:
                     return parts[0][:12]
-        return "unknown"
     except (OSError, ValueError):
-        return "unknown"
+        pass
+    # 无 .git:回退读内嵌版本标记文件(完整 40 位 commit → 取 12 位短 hash)。
+    try:
+        marker = (resolve_root(project_root) / MC_REVISION_FILE).read_text(
+            encoding="utf-8"
+        ).strip()
+        if len(marker) >= 12:
+            return marker[:12]
+    except (OSError, ValueError):
+        pass
+    return "unknown"
 
 
 def _redact(text: str) -> str:

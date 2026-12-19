@@ -47,9 +47,9 @@ def _resolve_root(env_value: str | None) -> str:
 
 
 def test_default_derived_from_config_location() -> None:
-    """未设置环境变量 → 同级 MediaCrawler 目录(与 git clone 位置无关)。"""
+    """未设置环境变量 → 内嵌 vendor/MediaCrawler 目录(与 git clone 位置无关)。"""
     resolved = _resolve_root(None)
-    expected = (REPO_ROOT.parent / "MediaCrawler").resolve()
+    expected = (REPO_ROOT / "vendor" / "MediaCrawler").resolve()
     assert Path(resolved) == expected
     assert Path(resolved).is_absolute()
     assert resolved.endswith("MediaCrawler")
@@ -57,7 +57,7 @@ def test_default_derived_from_config_location() -> None:
 
 def test_blank_env_falls_back_to_default() -> None:
     """仅空白的环境变量等同未设置(与平台链空串语义区分)。"""
-    assert Path(_resolve_root("   ")) == (REPO_ROOT.parent / "MediaCrawler").resolve()
+    assert Path(_resolve_root("   ")) == (REPO_ROOT / "vendor" / "MediaCrawler").resolve()
 
 
 def test_explicit_env_overrides_default(tmp_path: Path) -> None:
@@ -73,7 +73,7 @@ def test_explicit_missing_dir_is_kept_not_silently_replaced(tmp_path: Path) -> N
     resolved = Path(_resolve_root(str(missing)))
     assert resolved == missing.resolve()
     assert not resolved.exists()
-    assert resolved != (REPO_ROOT.parent / "MediaCrawler").resolve()
+    assert resolved != (REPO_ROOT / "vendor" / "MediaCrawler").resolve()
 
 
 def test_path_with_spaces_and_cjk(tmp_path: Path) -> None:

@@ -362,26 +362,30 @@ if (-not (Test-Path -LiteralPath $VenvPy26 -PathType Leaf)) {
     Write-PhaseWarn '  主 .venv 不存在,跳过 MediaCrawler Profile 清理'
 } else {
     $mcRoot26 = $null
-    # 路径同源:AVE config 的默认值是"仓库同级 MediaCrawler",可用环境变量显式覆盖。
+    # 路径同源:AVE config 的默认值是"内嵌 vendor/MediaCrawler",可用环境变量显式覆盖。
+    # 2026-12-19 合并方案A:由原"仓库同级 MediaCrawler"改为仓库内嵌目录,
+    # 与 config.py / start_production.ps1 默认推导保持一致(否则停机清理 Edge Profile 会指向旧外置目录)。
+    # 2026-12-19 §10:清理脚本统一用主 .venv 解释器,不再依赖 MC 内嵌 .venv。
     if ($env:STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT) {
         $mcRootCandidate = $env:STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT
     } else {
-        $mcRootCandidate = Join-Path (Split-Path -Parent $RepoRoot) 'MediaCrawler'
+        $mcRootCandidate = Join-Path $RepoRoot 'vendor\MediaCrawler'
     }
     if ($mcRootCandidate -and (Test-Path -LiteralPath $mcRootCandidate -PathType Container)) {
         $mcRoot26 = (Resolve-Path -LiteralPath $mcRootCandidate).Path
     }
 
-    $mcPy26 = if ($mcRoot26) { Join-Path $mcRoot26 '.venv\Scripts\python.exe' } else { $null }
-    if (-not $mcRoot26 -or -not (Test-Path -LiteralPath $mcPy26 -PathType Leaf)) {
-        Write-PhaseWarn '  MediaCrawler 根目录/.venv 未就绪,跳过(不影响主服务停止)'
+    # 2026-12-19 §10 统一 venv:清理脚本改用主 .venv($VenvPy26,sys.executable),
+    # 不再探测 MC 内嵌 .venv。cwd=MC 根,故脚本 import config 仍解析到 MC 的 config/。
+    if (-not $mcRoot26) {
+        Write-PhaseWarn '  MediaCrawler 根目录未就绪,跳过(不影响主服务停止)'
     } else {
         try {
             $prevEA26 = $ErrorActionPreference
             $PSNativeCommandUseErrorActionPreference = $false
             Push-Location -LiteralPath $mcRoot26
             try {
-                & $mcPy26 'web_topic_session.py' '--cleanup-profile' 2>&1 |
+                & $VenvPy26 'web_topic_session.py' '--cleanup-profile' 2>&1 |
                     ForEach-Object { Write-Phase ("  [mc-cleanup] {0}" -f $_) }
                 $mcExit26 = $LASTEXITCODE
             } finally {

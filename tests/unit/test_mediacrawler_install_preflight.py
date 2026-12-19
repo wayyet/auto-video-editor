@@ -46,10 +46,10 @@ def _stub_interpreter_smoke(monkeypatch: Any) -> None:
 
 
 def _make_mc_root(base: Path, *, name: str = "MediaCrawler") -> Path:
+    # 2026-12-19 §10 统一 venv:不再创建 .venv,冒烟由 _stub_interpreter_smoke 桩接管。
     root = base / name
-    (root / ".venv" / "Scripts").mkdir(parents=True)
+    root.mkdir(parents=True)
     (root / "main.py").write_text("# main\n", encoding="utf-8")
-    (root / ".venv" / "Scripts" / "python.exe").write_text("", encoding="utf-8")
     (root / ".python-version").write_text("3.11\n", encoding="utf-8")
     return root
 
@@ -88,11 +88,13 @@ def test_preflight_install_failure_codes(tmp_path: Path) -> None:
     ok, code, _ = mc.preflight_install(str(root))
     assert not ok and code == mc.MC_FAILURE_MAIN_SCRIPT_MISSING
 
+    # 2026-12-19 §10:无独立 .venv 不再是失败项(统一解释器 sys.executable)。
+    # 这里验证有 main.py 但缺按需脚本时,按需检查仍能正确报错。
     root = tmp_path / "no-venv"
     root.mkdir()
     (root / "main.py").write_text("# main\n", encoding="utf-8")
-    ok, code, _ = mc.preflight_install(str(root))
-    assert not ok and code == mc.MC_FAILURE_VENV_PYTHON_MISSING
+    ok, code, _ = mc.preflight_install(str(root), require_login_script=True)
+    assert not ok and code == mc.MC_FAILURE_LOGIN_SCRIPT_MISSING
 
 
 def test_preflight_backward_compatible_signature(tmp_path: Path) -> None:
@@ -199,8 +201,12 @@ def test_session_missing_session_script_is_configuration_error(
 
 
 def test_expected_revision_is_locked_commit() -> None:
-    """固定版本必须是第九期/第十期准入核查的完整 commit(前 8 位 09ed1ec6)。"""
-    assert mc.MC_EXPECTED_REVISION.startswith("09ed1ec6")
+    """固定版本必须是准入核查的完整 commit。
+
+    第九/十期为 09ed1ec6;2026-12-19 合并方案A 内嵌副本基线更新为 72bf11f,
+    与 vendor/MediaCrawler/MC_REVISION 标记文件一致。
+    """
+    assert mc.MC_EXPECTED_REVISION.startswith("72bf11f")
     assert len(mc.MC_EXPECTED_REVISION) == 40
 
 
@@ -245,8 +251,10 @@ def test_preflight_python_smoke_timeout_is_configuration_error(
     assert "timed out" in message
 
 
-def test_preflight_python_version_mismatch(tmp_path: Path, monkeypatch: Any) -> None:
-    """项目 .python-version=3.11,解释器返回 3.13 → 版本不匹配。"""
+def test_preflight_unified_python_3_13_passes(tmp_path: Path, monkeypatch: Any) -> None:
+    """2026-12-19 §10:统一解释器 3.13 达 MC 下限(3.11),不再按 .python-version
+    精确匹配 —— 旧契约会把 3.13 vs 3.11 判为 mismatch,统一后必须通过。
+    """
     root = _make_mc_root(tmp_path)
 
     def py313_run(*args: Any, **kwargs: Any) -> Any:
@@ -256,9 +264,22 @@ def test_preflight_python_version_mismatch(tmp_path: Path, monkeypatch: Any) -> 
 
     monkeypatch.setattr(mc.subprocess, "run", py313_run)
     ok, code, message = mc.preflight_install(str(root))
+    assert ok and code == "" and message == ""
 
+
+def test_preflight_python_below_minimum_fails(tmp_path: Path, monkeypatch: Any) -> None:
+    """统一解释器低于 MC 下限(3.11)才判 VERSION_MISMATCH,消息带版本号。"""
+    root = _make_mc_root(tmp_path)
+
+    def py310_run(*args: Any, **kwargs: Any) -> Any:
+        return subprocess.CompletedProcess(
+            args[0], 0, json.dumps({"version": [3, 10], "deps_ok": True}), ""
+        )
+
+    monkeypatch.setattr(mc.subprocess, "run", py310_run)
+    ok, code, message = mc.preflight_install(str(root))
     assert not ok and code == mc.MC_FAILURE_VENV_PYTHON_VERSION_MISMATCH
-    assert "3.13" in message and "3.11" in message
+    assert "3.10" in message and "3.11" in message
 
 
 def test_preflight_dependency_broken_message_is_diagnosable_and_redacted(

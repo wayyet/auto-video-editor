@@ -105,14 +105,31 @@ def test_detect_revision_missing_git_returns_unknown(tmp_path: Path) -> None:
     assert mc.detect_revision(str(tmp_path)) == "unknown"
 
 
+def test_detect_revision_falls_back_to_embedded_marker(tmp_path: Path) -> None:
+    """2026-12-19 合并方案A:内嵌副本无 .git,回退读 MC_REVISION 标记文件。"""
+    (tmp_path / mc.MC_REVISION_FILE).write_text(_sha("e") + "\n", encoding="utf-8")
+    assert mc.detect_revision(str(tmp_path)) == "e" * 12
+
+
+def test_embedded_revision_marker_matches_expected(tmp_path: Path) -> None:
+    """内嵌标记文件内容即 MC_EXPECTED_REVISION,启动诊断 startswith 命中 match。"""
+    marker = mc.MC_EXPECTED_REVISION
+    (tmp_path / mc.MC_REVISION_FILE).write_text(marker + "\n", encoding="utf-8")
+    detected = mc.detect_revision(str(tmp_path))
+    assert detected == marker[:12]
+    assert mc.MC_EXPECTED_REVISION.startswith(detected)
+
+
 # ---------------------------------------------------------------------------
 # preflight(审查 P2-02:三类缺失区分)
 # ---------------------------------------------------------------------------
 def _make_mc_root(tmp_path: Path) -> Path:
+    # 2026-12-19 §10 统一 venv:不再创建 .venv —— 子进程用 sys.executable,
+    # 冒烟由 _stub_interpreter_smoke 桩接管。保留 .python-version 仅为兼容旧断言。
     root = tmp_path / "MediaCrawler"
-    (root / ".venv" / "Scripts").mkdir(parents=True)
+    root.mkdir(parents=True)
     (root / "main.py").write_text("# main\n", encoding="utf-8")
-    (root / ".venv" / "Scripts" / "python.exe").write_text("", encoding="utf-8")
+    (root / ".python-version").write_text("3.11\n", encoding="utf-8")
     return root
 
 
@@ -134,12 +151,29 @@ def test_preflight_missing_main_py(tmp_path: Path) -> None:
     assert not ok and "main.py" in reason
 
 
-def test_preflight_missing_venv(tmp_path: Path) -> None:
+def test_preflight_without_embedded_venv_passes(tmp_path: Path) -> None:
+    """2026-12-19 §10:无内嵌 .venv 也能通过预检(统一解释器 sys.executable)。
+
+    旧契约要求根目录下必须有 .venv/Scripts/python.exe;统一 venv 后 MC 依赖并入
+    主 venv,子进程改用 sys.executable,独立 venv 不再是安装完整性的一部分。
+    """
     root = tmp_path / "MediaCrawler"
     root.mkdir()
     (root / "main.py").write_text("# main\n", encoding="utf-8")
+    assert not (root / ".venv").exists()  # 确实没有独立 venv
     ok, reason = mc.preflight(str(root))
-    assert not ok and "venv" in reason
+    assert ok and reason == ""
+
+
+def test_resolve_python_exe_uses_unified_interpreter(tmp_path: Path) -> None:
+    """新增契约:子进程解释器恒为 sys.executable,与 MC 根目录内容无关。"""
+    import sys as _sys
+
+    root = tmp_path / "MediaCrawler"
+    root.mkdir()
+    resolved = mc._resolve_python_exe(root)
+    assert resolved is not None
+    assert str(resolved) == str(_sys.executable)
 
 
 # ---------------------------------------------------------------------------

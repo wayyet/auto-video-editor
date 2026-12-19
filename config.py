@@ -99,9 +99,11 @@ if _raw_web_topic_engine not in _WEB_TOPIC_ENGINE_WHITELIST:
 STORYLINE_WEB_TOPIC_ENGINE: str = _raw_web_topic_engine
 
 # 1.2) MediaCrawler 子进程适配(2026-11-19 用户拍板;2026-11-20 按审查修订版加固):
-#   能力层经子进程调用本地 MediaCrawler 安装副本(revision 09ed1ec6 固定,
-#   https://github.com/NanmiCoder/MediaCrawler,非商业学习许可,外部安装、
-#   代码不入库)做社交平台关键词搜索;主平台失败/0 条先按**平台回退链**依序
+#   能力层经子进程调用内嵌的 MediaCrawler 副本(vendor/MediaCrawler,
+#   revision 72bf11f 固定,https://github.com/NanmiCoder/MediaCrawler,
+#   非商业学习许可;2026-12-19 合并方案A 由仓库同级外置安装改为 vendor 内嵌,
+#   后经 §10 改为统一 venv:MC 依赖并入仓库根 .venv,子进程用 sys.executable,
+#   sys.path 隔离仍由 vendor 子目录保证)做社交平台关键词搜索;主平台失败/0 条先按**平台回退链**依序
 #   换平台,全部失败才回退 bing_html(2026-11-21 审查修订版 §4.3)。
 #   同样是进程启动时读取的模块常量,修改后须重启。
 #   - 用途门禁 P0-01:已确认检索数据仅用于个人非商业学习/研究(2026-11-20
@@ -186,17 +188,18 @@ STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS: tuple[str, ...] = _parse_mc_platform_
     _raw_mc_fallback_platforms, _MC_PLATFORM_WHITELIST, _raw_mc_platform
 )
 
-#   - 安装根路径(第13期 P1-01,2026-12-07):默认值不再硬编码任何用户目录/盘符。
-#     MediaCrawler 与 auto-video-editor 约定同级(<kuaishou-workspace>/MediaCrawler),
-#     这里按本文件位置(Path(__file__))动态推导 —— 仓库整体搬迁后无需改源码,
-#     且不依赖启动时的 cwd。优先级:
-#       1) 有效的 STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT(显式配置,可指向任意安装位置);
-#       2) 未设置/仅空白 → 同级 MediaCrawler 默认目录;
+#   - 安装根路径(第13期 P1-01,2026-12-07;2026-12-19 合并方案A 改为 vendor 内嵌):
+#     默认值不再硬编码任何用户目录/盘符。MediaCrawler 已内嵌为仓库内子目录
+#     (<repo>/vendor/MediaCrawler),这里按本文件位置(Path(__file__))动态推导 ——
+#     仓库整体搬迁后无需改源码,且不依赖启动时的 cwd。优先级:
+#       1) 有效的 STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT(显式配置,可指向任意安装位置,
+#          保留外部安装的向后兼容能力);
+#       2) 未设置/仅空白 → vendor/MediaCrawler 内嵌默认目录;
 #       3) 显式配置了错误目录 → 保留该错误路径,由安装预检明确报错,
 #          **不静默回退默认目录**(否则会掩盖配置错误)。
 #     统一规范化为绝对路径,保证父子进程/日志/诊断口径一致。
 _MC_CONFIG_DIR = Path(__file__).resolve().parent
-_MC_DEFAULT_PROJECT_ROOT = (_MC_CONFIG_DIR.parent / "MediaCrawler").resolve()
+_MC_DEFAULT_PROJECT_ROOT = (_MC_CONFIG_DIR / "vendor" / "MediaCrawler").resolve()
 _raw_mc_project_root = os.environ.get(
     "STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT", ""
 ).strip()

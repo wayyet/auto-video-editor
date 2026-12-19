@@ -18,6 +18,7 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 PS1 = REPO / "start_production.ps1"
+STOP_PS1 = REPO / "stop_production.ps1"
 ENV_EXAMPLE = REPO / ".env.example"
 _ENV_NAME = "STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT"
 
@@ -82,3 +83,14 @@ def test_env_example_documents_override_as_comment_only() -> None:
         assert not stripped.startswith(f"{_ENV_NAME}="), (
             "占位路径一旦被复制为 .env 会覆盖 config.py 的默认推导"
         )
+
+
+def test_stop_script_uses_embedded_mc_root_as_default() -> None:
+    """2026-12-19 合并方案A:停止脚本默认路径必须与 config.py 同源(内嵌 vendor)。
+
+    停机 Phase 2.6 要清理 MC 的 Edge Profile;若这里仍按旧"仓库同级"推导,
+    会指向已外置的旧目录,清理失效。禁止再出现 Split-Path -Parent 的旧规则。
+    """
+    text = STOP_PS1.read_text(encoding="utf-8")
+    assert "Join-Path $RepoRoot 'vendor\\MediaCrawler'" in text
+    assert "Split-Path -Parent $RepoRoot) 'MediaCrawler'" not in text

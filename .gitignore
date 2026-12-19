@@ -105,3 +105,16 @@ reports/
 
 # 根目录一次性诊断脚本(排查 mcode 启动阻塞用,临时产物不入库)
 /_diag_*.py
+
+# 内嵌 MediaCrawler 子系统(2026-12-19 合并)
+# 源码/配置/资源/LICENSE 入库;本机运行时产物不入库。
+# 2026-12-19 §10 统一 venv:MC 依赖已并入仓库根 .venv,内嵌 .venv 已移除,
+# 该规则不再需要(根 .venv/ 规则已在文件首部统一覆盖)。
+vendor/MediaCrawler/browser_data/
+vendor/MediaCrawler/data/
+vendor/MediaCrawler/__pycache__/
+vendor/MediaCrawler/.pytest_cache/
+vendor/MediaCrawler/.ruff_cache/
+vendor/MediaCrawler/**/__pycache__/
+vendor/MediaCrawler/*.log
+vendor/MediaCrawler/logs/

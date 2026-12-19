@@ -47,7 +47,13 @@ auto-video-editor/
 │   ├── run_workflow.py                 入口 A:直接 CLI(--production)
 │   ├── resume_workflow.py              [阶段3前置] 入口 A 的 checkpoint 恢复(--checkpoint ①/②/③)
 │   ├── preflight.ps1                   6 步预检(Postgres 拉起 + schema)
+│   ├── install_unified_dependencies.ps1 统一 venv 依赖安装/校验(AVE + MC,含 pip check + 冒烟)
+│   ├── install_mc_dependencies.ps1      [已废弃/兼容转发] 转发到 install_unified_dependencies.ps1
 │   └── migrate_db.py                   应用层迁移(幂等)
+├── vendor/
+│   ├── pyJianYingDraft/ / transnetv2/   既有内嵌子系统
+│   └── MediaCrawler/                    [2026-12-19 合并] 内嵌 MC 子系统(源码;依赖已并入根 .venv)
+│                                        ;config.py 默认根指向此处;非商业学习许可见其 LICENSE
 ├── start_production.ps1                一键启动(工作流 + 监控服务;auto-only)
 ├── stop_production.ps1                 一键停止(只停本项目 PID 记录的进程)
 ├── draft_ops/ / jy_common/ / templates/ / mcp_clients/   剪映草稿底层库 + 共享模块
@@ -95,6 +101,33 @@ python -c "from graph import build_graph; from config import make_checkpointer; 
 # 应输出:CompiledStateGraph
 # 注意:build_graph() 必须显式注入 checkpointer,不再自动兜底(方案 §4.2)。
 ```
+
+### 2.3b 内嵌 MediaCrawler（网页话题检索软依赖）
+
+中文网页话题检索默认引擎 `mediacrawler` 通过子进程调用**内嵌**在
+`vendor/MediaCrawler/` 的 MediaCrawler（2026-12-19 由仓库同级外置安装合并而来）。
+
+> **2026-12-19 §10 统一虚拟环境**：MC 原先的独立 3.11 venv 已整体移除，MC 依赖并入
+> 仓库根 `.venv`（Python 3.13，即运行 AVE 的统一解释器）。子进程统一用 `sys.executable`，
+> 不再定位独立 venv；`sys.path` 隔离仍由 `vendor/` 子目录保证（cwd=MC 根时 `import config`
+> 解析到 MC 的 `config/`）。原来的"依赖互斥、不可装进主 venv"口径已被版本收敛取代。
+
+- 默认路径由 `config.py` 按自身位置推导为 `<repo>/vendor/MediaCrawler`，仓库搬迁免改配置；
+  如仍使用外置安装，可显式设 `STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT`（优先级最高）。
+- 首次拉取或依赖缺失时，向统一 venv 安装（单一真相 `requirements.txt`，含 pip check + 导入冒烟）：
+
+```powershell
+pwsh -File scripts/install_unified_dependencies.ps1           # 安装/校验统一 venv 依赖
+pwsh -File scripts/install_unified_dependencies.ps1 -ForceReinstall  # 强制重装全部依赖
+```
+
+  旧脚本 `scripts/install_mc_dependencies.ps1` 已废弃为兼容转发（不再重建独立 venv）。
+
+- 该子系统含 1.4 GB 登录态 `browser_data/`（gitignore 排除、随目录本地迁移，不入库），
+  首次使用需操作员扫码登录一次；版本基线记在 `vendor/MediaCrawler/MC_REVISION`。
+- **许可**：MC 采用 NON-COMMERCIAL LEARNING LICENSE 1.1，检索数据仅限个人非商业学习/研究；
+  商用前须先取得版权方授权（见 `vendor/MediaCrawler/LICENSE` 与 config.py 用途门禁说明）。
+- 此为软依赖：MC 不可用时网页话题检索 fail-closed 并回退 `bing_html`，主视频工作流不受影响。
 
 ### 2.4 本地启动 EDB Postgres 16.11（Docker 版，推荐）
 
