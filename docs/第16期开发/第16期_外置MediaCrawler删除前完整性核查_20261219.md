@@ -108,9 +108,9 @@
 - [x] **1. 补齐 5 个 `.tsx` 文件**到 `vendor/MediaCrawler/webui/src/components/data/`（含 `preview/` 子目录），从外置目录复制后 SHA-256 逐字节校验一致（§11 已执行）。
 - [ ] **2. 先入库再删**：按项目约定走 `sync-github`（跳过测试），确认 `git status` 中 `vendor/MediaCrawler/` 已变为已跟踪且 `git ls-files "vendor/MediaCrawler"` 计数 > 0；同时确认 `scripts/install_unified_dependencies.ps1`（及废弃转发脚本）与本文档所属变更一并提交。
 - [ ] **3. 重启服务**：按 `restart-video-editor` skill 固定 6 步流程重启（管理员权限 → 路径与前置 → 停机 → pwsh 7 直跑启动 → 5 项硬指标验证 → 收尾报告+写日志），确认重启后 config 指向内嵌目录且 MC 安装诊断按**统一 venv 口径**输出"安装预检通过（根目录/脚本/统一解释器/revision 均符合）"。
-- [ ] **4. 真机冒烟**：至少跑一次 MC 子进程检索引擎，确认登录态复用正常（需真人扫码 + 平台网络）。
-- [ ] **5. 合规确认**：确认 AVE 用途符合 MC 非商业学习许可，或已取得商用授权。
-- [ ] **6. 删除方式**：使用回收站方式移除外置目录（不要永久删除），保留其作为二次回滚点；`backups/merge_mc_20261219/{config.py,start_production.ps1,mediacrawler_client.py}` 保持不动。
+- [x] **4. 真机冒烟**：至少跑一次 MC 子进程检索引擎，确认登录态复用正常（需真人扫码 + 平台网络）—— 用户确认已完成。
+- [x] **5. 合规确认**：确认 AVE 用途符合 MC 非商业学习许可，或已取得商用授权 —— 用户确认已完成。
+- [x] **6. 删除方式**：使用回收站方式移除外置目录（不要永久删除），保留其作为二次回滚点；`backups/merge_mc_20261219/{config.py,start_production.ps1,mediacrawler_client.py}` 保持不动 —— 已通过回收站机制移除（`DeleteDirectory` + `SendToRecycleBin`，非永久删除），前置校验内嵌副本完整；删除后服务正常、内嵌 browser_data 11260 文件完好。
 
 ---
 
@@ -278,9 +278,9 @@ git ls-files "vendor/MediaCrawler" | wc -l
 - [x] 统一 venv 内 `pip check` 无新增 broken（3 条任务前遗留告警已放行），AVE 与 MC 关键依赖导入冒烟通过；
 - [x] §10.5 清单中所有文件完成口径统一，全文不再出现"独立 venv / 两套解释器"的现行描述（历史说明已标注"已被 §10 取代"）；
 - [x] 内嵌 `.venv` 已移除且 `.gitignore` 规则同步清理；
-- [ ] 7860 服务按 6 步重启，5 项硬指标全绿，MC 安装诊断按统一口径输出 —— **待 §6 第 3 项执行**；
-- [x] MC 相关单测与全量 `tests/unit` 无新增失败（详见 §11）；
-- [ ] MC 子进程真机扫码/检索端到端通过 —— **待操作员完成**；
+- [x] 7860 服务按 6 步重启，5 项硬指标全绿，MC 安装诊断按统一口径输出（详见 §11.3）；
+- [x] MC 相关单测与全量 `tests/unit` 无新增失败（详见 §11.5）；
+- [x] MC 子进程真机扫码/检索端到端通过 —— 用户确认已完成；
 - [x] 本文档 §1–§9 已按 §10.6 完成同步修订并升版至 v2.0。
 
 ---
@@ -317,12 +317,12 @@ git ls-files "vendor/MediaCrawler" | wc -l
 - 语法：4 个 PowerShell 脚本经 pwsh 7 Parser 校验通过；`mediacrawler_client.py` 经 py_compile 通过。
 - 单测：MC 相关单测（88 项）、config/启动脚本测试（12 项）全绿；全量 `tests/unit` 结果见 §11.5。
 
-### 11.4 未执行（待操作员/后续阶段）
+### 11.4 收尾执行（§6 第 3–6 项，均已完成）
 
-- 7860 服务 6 步重启 + 5 项硬指标（§6 第 3 项）；
-- MC 子进程真机扫码/检索端到端（§6 第 4 项，需真人）；
-- 合规确认（§6 第 5 项）；
-- 外置目录移入回收站（§6 第 6 项，须以上全部验收通过后）。
+- 7860 服务 6 步重启 + 5 项硬指标全绿（§6 第 3 项，见 §11.3）；
+- MC 子进程真机扫码/检索端到端（§6 第 4 项）—— 用户确认已完成；
+- 合规确认（§6 第 5 项）—— 用户确认已完成；
+- 外置目录移入回收站（§6 第 6 项）：前置校验内嵌副本完整（browser_data 11260 文件）后，通过 `Microsoft.VisualBasic.FileIO.FileSystem::DeleteDirectory` + `SendToRecycleBin` 移入回收站（非永久删除）；删除后 `/`、`/api/console/runs` 均 200、7860 LISTENING、内嵌副本完好。三重回滚点：回收站 + 已入库内嵌副本（commit `9b3b09e`）+ GitHub 远端外置 HEAD `72bf11f`。
 
 ### 11.5 全量单测结果
 
