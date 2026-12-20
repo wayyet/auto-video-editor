@@ -49,6 +49,34 @@
       "content_sha256": "0bb29c8d4f5c2f1a319254475d2af706555fd42f92bac1c95f089eade570848c",
       "version": 2,
       "enabled": true
+    },
+    {
+      "template_id": "travel_guide_zh_v1",
+      "path": "templates/travel_guide_zh.txt",
+      "language": "zh",
+      "description": "实用旅游攻略,围绕玩法、行程、交通、避坑与出行贴士展开",
+      "tags": [
+        "Travel",
+        "Life"
+      ],
+      "content_sha256": "72efa814be874e938a7230dcd7ad8b7849e512618d0d27cb07f1579ad2bf8126",
+      "version": 1,
+      "enabled": true,
+      "priority_weight": 2.0
+    },
+    {
+      "template_id": "travel_guide_en_v1",
+      "path": "templates/travel_guide_en.txt",
+      "language": "en",
+      "description": "Practical travel guide covering core experiences, itinerary planning, transportation, common pitfalls, and travel tips",
+      "tags": [
+        "Travel",
+        "Life"
+      ],
+      "content_sha256": "3b025358e475bd95de158720aa4ff17cfa1efe1de36404ab3ca718bc2a2ba70d",
+      "version": 1,
+      "enabled": true,
+      "priority_weight": 2.0
     }
   ]
 }

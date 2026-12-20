@@ -48,8 +48,10 @@ logger = logging.getLogger(__name__)
 # 默认 TTS 供应商解析(plan §6.5 阶段 4 开工前定 key 名)
 # ---------------------------------------------------------------------------
 DEFAULT_TTS_PROVIDER: str = os.environ.get(
-    "STORYLINE_TTS_PROVIDER", "minimax"
-).lower().strip() or "minimax"
+# 2026-12-21:默认供应商改为 jianying,使 LLM 推断参数时按剪映朗读的
+# params_schema(voice/speed)走,与实际安装的 jianying 客户端保持一致。
+    "STORYLINE_TTS_PROVIDER", "jianying"
+).lower().strip() or "jianying"
 
 _DEFAULT_TTS_REF_PATH: Path = (
     Path(__file__).resolve().parent / "resource" / "tts_ref.yaml"

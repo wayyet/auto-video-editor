@@ -1,7 +1,7 @@
 """P3 TTS 适配器单测 — storyline TTSClient 协议 → jy_common FireRed 转换。
 
 对应《第三期开发/相似功能节点分析与设计执行计划.md》§6-P3 验收要求:
-- ``TTS_BACKEND`` 未设时仍是 ``StubTTSClient``;
+- ``TTS_BACKEND`` 未设时默认走 ``jianying``(剪映朗读 SAMI 云端,2026-12-21 起);
 - 设为 ``firered`` 时用适配器;
 - 适配器把 ``jy_common`` 返回的 dict 转成 ``TTSResult``(duration 按 WAV 头);
 - 失败写 ``error``,不抛异常。
@@ -40,10 +40,11 @@ def _reset_default_tts_client():
 # ---------------------------------------------------------------------------
 # install_tts_client_from_env 装配
 # ---------------------------------------------------------------------------
-def test_install_default_stub_when_env_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_install_default_jianying_when_env_unset(monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-21:默认后端改为 jianying,未设置 TTS_BACKEND 时不再落到 Stub。"""
     monkeypatch.delenv("TTS_BACKEND", raising=False)
-    assert install_tts_client_from_env() == "stub"
-    assert isinstance(get_default_tts_client(), StubTTSClient)
+    assert install_tts_client_from_env() == "jianying"
+    assert isinstance(get_default_tts_client(), StorylineJianYingTTSClient)
 
 
 def test_install_firered_when_env_set(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -24,6 +24,7 @@ script_templates/
 | `content_sha256` | 正文 SHA-256;不匹配的候选会被丢弃并记 warning |
 | `version` | 正整数版本号 |
 | `enabled` | `false` 的模板不参与检索 |
+| `priority_weight` | 可选,默认 `1.0`。检索加权系数,仅在该模板与检索词已有正向 BM25 重叠时生效(不会让零重叠模板入选);数值越大,在同语言候选中排序越靠前(2026-12-20 新增) |
 
 前四个字段与 FireRed-OpenStoryline(b45011d)的 `id/path/description/tags` 语义兼容;后四项是本项目扩展(缓存失效、版本审计、中英文隔离)。
 

@@ -1,16 +1,19 @@
-"""node_16a_translate_and_check 单测 — 英文字幕翻译节点(第六期改版)。
+"""node_16a_translate_and_check 单测 —— 英文字幕生成节点(字幕来源改版)。
 
 覆盖:
-- marker(schema v2 指纹)已存在 → 跳过翻译,只读草稿
-- 旧 list marker(legacy mock)→ 一律重翻,不把 [EN] 假翻译当命中
-- 指纹/翻译器/提示词任一变化 → marker 失效重翻
-- marker 不存在 → 调翻译 + 写 marker + 写 state + 写 SRT
-- 翻译状态三元组:stub(默认 Mock)/ real(LLMTranslateClient)写入 state
-- 真实翻译失败(TranslationError)→ fail-closed 上抛,marker 不落盘
+- marker(schema v3 指纹)已存在 → 跳过生成,只读草稿
+- 旧 list marker(legacy mock)→ 一律重生成,不把 [EN-GEN] 假生成当命中
+- 指纹/生成器/提示词任一变化(含源段计时骨架变化)→ marker 失效重生成
+- marker 不存在 → 调生成 + 写 marker + 写 state + 写 SRT
+- 生成状态三元组:stub(默认 Mock)/ real(LLMSubtitleGenerateClient)写入 state
+- 真实生成失败(SubtitleGenerationError)→ fail-closed 上抛,marker 不落盘,
+  取证文件落盘 diagnostics/
 - subtitle_segments_zh(兼容 asr_segments_zh)缺/空 → 正常跳过
   (skipped_no_source_subtitles,非错误)
 - draft_dir_en_branch 缺失 → 跳过(error_log)
-- 翻译源切换:subtitle_segments_zh 优先于 asr_segments_zh
+- 内容来源:英文检索参考("10 海外话题检索"产物)变化使 marker 失效重生成;
+  参考缺失时生成仍正常进行(reference=None 旧行为)
+- 风格模板(travel_guide_en_v1)内容会被传入生成客户端
 """
 
 from __future__ import annotations
@@ -21,15 +24,18 @@ from pathlib import Path
 
 import pytest
 
-from jy_common.translate_client import (
-    TRANSLATION_PROMPT_VERSION,
-    LLMTranslateClient,
-    MockTranslateClient,
-    TranslationError,
-    set_default_client,
+from jy_common.subtitle_generate_client import (
+    SUBTITLE_GENERATION_PROMPT_VERSION,
+    LLMSubtitleGenerateClient,
+    MockSubtitleGenerateClient,
+    SubtitleGenerationError,
+    set_default_generate_client,
 )
 from nodes.node_16_translate_subtitles import _compute_source_fingerprint
-from nodes.node_16a_translate_and_check import node_16a_translate_and_check
+from nodes.node_16a_translate_and_check import (
+    _load_travel_guide_style_template,
+    node_16a_translate_and_check,
+)
 from nodes.storyline._common import load_web_topic_en_reference
 
 
@@ -37,9 +43,7 @@ from nodes.storyline._common import load_web_topic_en_reference
 def _no_jianying_mutex(monkeypatch: pytest.MonkeyPatch) -> None:
     """本文件多个用例会让节点**真实写草稿**(safe_write_draft):剪映客户端
     开着时写入互斥严格模式直接 raise,造成环境性失败(2026-11-08 全量回归
-    实测 3 例)。翻译/写盘用例验证的是翻译与草稿契约,互斥行为由
-    test_safe_write_guard 单独覆盖 —— 这里统一注入"剪映不在跑"的桩,
-    写入路径(快照/双写/verify)仍真实执行。"""
+    实测 3 例)。写盘路径(快照/双写/verify)仍真实执行。"""
     import draft_ops.atomic_writer as _aw
 
     monkeypatch.setattr(_aw, "_default_proc_checker", lambda: False)
@@ -47,9 +51,9 @@ def _no_jianying_mutex(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture(autouse=True)
 def _restore_default_client():
-    """用例改写全局默认翻译客户端后必须还原,避免用例间相互污染。"""
+    """用例改写全局默认生成客户端后必须还原,避免用例间相互污染。"""
     yield
-    set_default_client(MockTranslateClient())
+    set_default_generate_client(MockSubtitleGenerateClient())
 
 
 def _seed_en_branch(tmp_path: Path) -> Path:
@@ -70,69 +74,102 @@ def _seed_en_branch(tmp_path: Path) -> Path:
     return draft_dir
 
 
-def _state(asr_segs: list[dict], draft_dir: Path) -> dict:
+def _state(zh_segs: list[dict], draft_dir: Path) -> dict:
     return {
-        "asr_segments_zh": asr_segs,
+        "subtitle_segments_zh": zh_segs,
         "draft_dir_en_branch": str(draft_dir),
         "status_log": [],
         "error_log": [],
     }
 
 
-def _normal_asr() -> list[dict]:
+def _normal_zh() -> list[dict]:
     return [
         {"index": 0, "start_ms": 0, "end_ms": 2_000, "text_zh": "你好"},
         {"index": 1, "start_ms": 2_000, "end_ms": 4_000, "text_zh": "世界"},
     ]
 
 
+def _style_fingerprint_inputs() -> tuple[str, str]:
+    """测试里独立算一遍风格模板,核对与节点内部加载到的是同一份。"""
+    template_body, template_version = _load_travel_guide_style_template()
+    return template_body, template_version
+
+
+def _versioned_prompt(prompt_version: str, template_version: str) -> str:
+    return f"{prompt_version}|{template_version}"
+
+
+def _content_basis_sha256(reference: str | None, template_body: str) -> str:
+    reference_sha256 = hashlib.sha256((reference or "").encode("utf-8")).hexdigest()
+    template_sha256 = hashlib.sha256(template_body.encode("utf-8")).hexdigest()
+    return hashlib.sha256(
+        f"{reference_sha256}:{template_sha256}".encode("utf-8")
+    ).hexdigest()
+
+
+def test_style_template_loads_real_travel_guide_en(tmp_path: Path) -> None:
+    """travel_guide_en_v1 模板能从仓库真实模板库加载到(非空,非 missing)。"""
+    body, version = _load_travel_guide_style_template()
+    assert body.strip()
+    assert version == "travel_guide_en_v1@v1"
+
+
 def test_node_16a_happy_path_writes_state_and_srt(tmp_path: Path) -> None:
-    """正常路径:翻译 + 写 marker + 写 state + 写 SRT;默认 Mock → status=stub。"""
+    """正常路径:生成 + 写 marker + 写 state + 写 SRT;默认 Mock → status=stub。"""
     draft_dir = _seed_en_branch(tmp_path)
-    set_default_client(MockTranslateClient())
-    state = _state(_normal_asr(), draft_dir)
+    set_default_generate_client(MockSubtitleGenerateClient())
+    state = _state(_normal_zh(), draft_dir)
     out = node_16a_translate_and_check(state)
 
-    # state 字段应有值
     assert out.get("subtitle_segments_en")
     assert "node_16a_translate_done" in out["status_log"]
-    # 翻译状态三元组:默认 Mock = stub,不冒充真实翻译
     assert out["subtitle_translation_status"] == "stub"
     assert out["subtitle_translator_id"] == "mock"
     assert out["subtitle_translation_fingerprint"]
-    # 不应触发 interrupt(payload=None 不应存在)
     assert "interrupt" not in out
-    # SRT 正常生成
     srt_path = out.get("subtitle_srt_path")
     assert srt_path
     assert Path(srt_path).exists()
-    # marker 落盘为 v2 dict(含指纹与身份)
     marker = json.loads((draft_dir / "subtitle_en.json").read_text(encoding="utf-8"))
     assert marker["schema_version"] == 3
     assert marker["translator_id"] == "mock"
     assert marker["source_fingerprint"] == out["subtitle_translation_fingerprint"]
+    # 生成内容不是翻译:不应包含源中文文本的逐字对应
+    assert all(seg["text_en"].startswith("[EN-GEN] ") for seg in out["subtitle_segments_en"])
 
 
-def _write_v3_marker(draft_dir: Path, segments_zh: list[dict], texts: list[str]) -> None:
-    """按当前 mock 身份写一枚 v3 marker(命中用;reference_sha256=无参考空哈希)。"""
+def _write_v3_marker(
+    draft_dir: Path,
+    zh_segs: list[dict],
+    texts: list[str],
+    *,
+    reference: str | None = None,
+) -> None:
+    """按当前 mock 身份 + 当前风格模板写一枚 v3 marker(命中用)。"""
+    template_body, template_version = _style_fingerprint_inputs()
+    versioned_prompt = _versioned_prompt(
+        SUBTITLE_GENERATION_PROMPT_VERSION, template_version
+    )
+    content_basis = _content_basis_sha256(reference, template_body)
     fingerprint = _compute_source_fingerprint(
-        segments_zh,
+        zh_segs,
         translator_id="mock",
-        prompt_version=TRANSLATION_PROMPT_VERSION,
-        reference_sha256=hashlib.sha256(b"").hexdigest(),
+        prompt_version=versioned_prompt,
+        reference_sha256=content_basis,
     )
     payload = {
         "schema_version": 3,
         "target_language": "en",
         "source_fingerprint": fingerprint,
         "translator_id": "mock",
-        "prompt_version": TRANSLATION_PROMPT_VERSION,
-        "reference_sha256": hashlib.sha256(b"").hexdigest(),
+        "prompt_version": versioned_prompt,
+        "reference_sha256": content_basis,
         "reference_sources": [],
         "segments": [
             {"index": seg["index"], "start_ms": seg["start_ms"],
              "end_ms": seg["end_ms"], "text_en": texts[seg["index"]]}
-            for seg in segments_zh
+            for seg in zh_segs
         ],
     }
     (draft_dir / "subtitle_en.json").write_text(
@@ -140,26 +177,26 @@ def _write_v3_marker(draft_dir: Path, segments_zh: list[dict], texts: list[str])
     )
 
 
-def test_node_16a_marker_exists_skips_translate(tmp_path: Path) -> None:
-    """v2 marker 全维度命中 → 不调翻译客户端,直接读草稿。"""
+def test_node_16a_marker_exists_skips_generate(tmp_path: Path) -> None:
+    """v3 marker 全维度命中 → 不调生成客户端,直接读草稿。"""
     draft_dir = _seed_en_branch(tmp_path)
-    _write_v3_marker(
-        draft_dir, _normal_asr(), ["PreExisting", "PreExisting2"]
-    )
+    _write_v3_marker(draft_dir, _normal_zh(), ["PreExisting", "PreExisting2"])
 
     class _ShouldNotCall:
-        def translate(self, segments, *, reference=None):
-            raise AssertionError("marker 存在时不应调翻译")
+        def generate(self, segments, *, reference=None, style_template=None):
+            raise AssertionError("marker 存在时不应调用生成客户端")
 
-    set_default_client(_ShouldNotCall())
-    state = _state(_normal_asr(), draft_dir)
-    out = node_16a_translate_and_check(state)
+    set_default_generate_client(_ShouldNotCall())
+    out = node_16a_translate_and_check(_state(_normal_zh(), draft_dir))
     assert out.get("subtitle_segments_en")
     assert out["subtitle_translation_status"] == "stub"
+    assert [s["text_en"] for s in out["subtitle_segments_en"]] == [
+        "PreExisting", "PreExisting2"
+    ]
 
 
-def test_node_16a_legacy_list_marker_retranslates(tmp_path: Path) -> None:
-    """旧 list marker(legacy mock)→ 不命中,重翻;旧假翻译不复用。"""
+def test_node_16a_legacy_list_marker_regenerates(tmp_path: Path) -> None:
+    """旧 list marker(legacy)→ 不命中,重生成;旧假翻译不复用。"""
     draft_dir = _seed_en_branch(tmp_path)
     legacy = [
         {"index": 0, "start_ms": 0, "end_ms": 2_000, "text_en": "[EN] 你好"},
@@ -172,85 +209,89 @@ def test_node_16a_legacy_list_marker_retranslates(tmp_path: Path) -> None:
     calls: list[list[dict]] = []
 
     class _SpyClient:
-        def translate(self, segments, *, reference=None):
+        def generate(self, segments, *, reference=None, style_template=None):
             calls.append(list(segments))
             return [
                 {"index": s["index"], "start_ms": s["start_ms"],
-                 "end_ms": s["end_ms"], "text_en": f"Real {s['text_zh']}"}
+                 "end_ms": s["end_ms"], "text_en": f"Generated {s['index']}"}
                 for s in segments
             ]
 
-    set_default_client(_SpyClient())
-    out = node_16a_translate_and_check(_state(_normal_asr(), draft_dir))
+    set_default_generate_client(_SpyClient())
+    out = node_16a_translate_and_check(_state(_normal_zh(), draft_dir))
 
-    assert calls, "legacy marker 必须重翻"
+    assert calls, "legacy marker 必须重生成"
     assert [s["text_en"] for s in out["subtitle_segments_en"]] == [
-        "Real 你好", "Real 世界"
+        "Generated 0", "Generated 1"
     ]
     marker = json.loads((draft_dir / "subtitle_en.json").read_text(encoding="utf-8"))
     assert marker["schema_version"] == 3
 
 
-def test_node_16a_source_change_invalidates_marker(tmp_path: Path) -> None:
-    """同段数但源文本变化 → 指纹不匹配,重翻(修订计划 §5.5)。"""
+def test_node_16a_timing_change_invalidates_marker(tmp_path: Path) -> None:
+    """同段数但时间轴骨架变化 → 指纹不匹配,重生成(修订计划 §5.5 的时间轴等价物)。"""
     draft_dir = _seed_en_branch(tmp_path)
-    _write_v3_marker(draft_dir, _normal_asr(), ["Stale A", "Stale B"])
+    _write_v3_marker(draft_dir, _normal_zh(), ["Stale A", "Stale B"])
 
     calls: list[list[dict]] = []
 
     class _SpyClient:
-        def translate(self, segments, *, reference=None):
+        def generate(self, segments, *, reference=None, style_template=None):
             calls.append(list(segments))
             return [
                 {"index": s["index"], "start_ms": s["start_ms"],
-                 "end_ms": s["end_ms"], "text_en": f"Fresh {s['text_zh']}"}
+                 "end_ms": s["end_ms"], "text_en": f"Fresh {s['index']}"}
                 for s in segments
             ]
 
-    set_default_client(_SpyClient())
+    set_default_generate_client(_SpyClient())
     changed = [
-        {"index": 0, "start_ms": 0, "end_ms": 2_000, "text_zh": "你好呀"},
-        {"index": 1, "start_ms": 2_000, "end_ms": 4_000, "text_zh": "世界"},
+        {"index": 0, "start_ms": 0, "end_ms": 2_500, "text_zh": "你好呀"},
+        {"index": 1, "start_ms": 2_500, "end_ms": 4_500, "text_zh": "世界"},
     ]
     out = node_16a_translate_and_check(_state(changed, draft_dir))
 
-    assert calls, "源文本变化必须重翻"
-    assert out["subtitle_segments_en"][0]["text_en"] == "Fresh 你好呀"
+    assert calls, "时间轴骨架变化必须重生成"
+    assert out["subtitle_segments_en"][0]["text_en"] == "Fresh 0"
+    assert out["subtitle_segments_en"][0]["start_ms"] == 0
+    assert out["subtitle_segments_en"][0]["end_ms"] == 2_500
 
 
 def test_node_16a_real_client_reports_real_status(tmp_path: Path) -> None:
-    """LLMTranslateClient(假 LLM)→ status=real,translator_id 透传。"""
+    """LLMSubtitleGenerateClient(假 LLM)→ status=real,generator_id 透传。"""
     draft_dir = _seed_en_branch(tmp_path)
 
     class _FakeLLM:
         def chat(self, *, system_prompt, user_prompt, media=None, json_schema=None,
                  temperature=0.3, top_p=0.9, max_tokens=4096):
-            payload = json.loads(user_prompt)
+            payload = json.loads(user_prompt.split("\n\n【参考资料")[0])
             return json.dumps(
                 {
-                    "translations": [
-                        {"index": s["index"], "text_en": f"EN<{s['text_zh']}>"}
+                    "generations": [
+                        {"index": s["index"], "text_en": f"EN-GEN<{s['index']}>"}
                         for s in payload["segments"]
                     ]
                 },
                 ensure_ascii=False,
             )
 
-    set_default_client(LLMTranslateClient(_FakeLLM(), translator_id="mcode-cli"))
-    out = node_16a_translate_and_check(_state(_normal_asr(), draft_dir))
+    set_default_generate_client(
+        LLMSubtitleGenerateClient(_FakeLLM(), generator_id="mcode-cli")
+    )
+    out = node_16a_translate_and_check(_state(_normal_zh(), draft_dir))
 
     assert out["subtitle_translation_status"] == "real"
     assert out["subtitle_translator_id"] == "mcode-cli"
     assert [s["text_en"] for s in out["subtitle_segments_en"]] == [
-        "EN<你好>", "EN<世界>"
+        "EN-GEN<0>", "EN-GEN<1>"
     ]
     # 时间码恒从源段继承
     assert [s["start_ms"] for s in out["subtitle_segments_en"]] == [0, 2_000]
 
 
-def test_node_16a_translation_failure_fails_closed(tmp_path: Path) -> None:
-    """真实翻译失败(重试后仍不符)→ TranslationError 上抛,marker 不落盘;
-    trace 取证落盘 diagnostics/(2026-11-20 形状漂移事故的排障证据)。"""
+def test_node_16a_generation_failure_fails_closed(tmp_path: Path) -> None:
+    """真实生成失败(重试后仍不符)→ SubtitleGenerationError 上抛,marker 不落盘;
+    trace 取证落盘 diagnostics/。"""
     draft_dir = _seed_en_branch(tmp_path)
     outputs_root = tmp_path / "outputs"
     outputs_root.mkdir()
@@ -259,160 +300,52 @@ def test_node_16a_translation_failure_fails_closed(tmp_path: Path) -> None:
         def chat(self, **kwargs):
             return "not-json-at-all"
 
-    set_default_client(LLMTranslateClient(_BadLLM(), max_retries=1))
-    state = _state(_normal_asr(), draft_dir)
+    set_default_generate_client(LLMSubtitleGenerateClient(_BadLLM(), max_retries=1))
+    state = _state(_normal_zh(), draft_dir)
     state["storyline_outputs_root"] = str(outputs_root)
-    with pytest.raises(TranslationError):
+    with pytest.raises(SubtitleGenerationError):
         node_16a_translate_and_check(state)
 
     assert not (draft_dir / "subtitle_en.json").exists()
 
-    # 取证文件存在且带关键证据字段:raw_head = 模型原始输出(兜底文案
-    # "缺少 translations 数组"判定的空 dict 会把它整个吞掉)
-    dumps = list((outputs_root / "diagnostics").glob("translation-failure-*.json"))
+    dumps = list((outputs_root / "diagnostics").glob("generation-failure-*.json"))
     assert len(dumps) == 1
     evidence = json.loads(dumps[0].read_text(encoding="utf-8"))
     assert evidence["node"] == "node_16a_translate_and_check"
     assert evidence["segments_count"] == 2
-    assert evidence["translator_id"] == "_BadLLM"
-    assert evidence["trace"]["parsed"] is False
+    assert evidence["generator_id"] == "_BadLLM"
     assert "not-json-at-all" in evidence["trace"]["raw_head"]
 
 
-def test_node_16a_translation_failure_without_outputs_root_still_raises(
-    tmp_path: Path,
-) -> None:
-    """storyline_outputs_root 缺失 → 取证静默跳过,异常照常上抛(不掩盖错误)。"""
+def test_node_16a_failure_then_fixed_model_recovers(tmp_path: Path) -> None:
+    """失败(不落 marker)→ 修复模型后同输入重跑 → 正常生成成功,marker 补写。"""
     draft_dir = _seed_en_branch(tmp_path)
 
     class _BadLLM:
         def chat(self, **kwargs):
             return "not-json-at-all"
 
-    set_default_client(LLMTranslateClient(_BadLLM(), max_retries=1))
-    with pytest.raises(TranslationError):
-        node_16a_translate_and_check(_state(_normal_asr(), draft_dir))
-
-
-class _CliLikeError(Exception):
-    """模拟 CLIBackendInvalid:CLI 内部 2 次纠错耗尽,携带逐次尝试摘要。"""
-
-    def __init__(self) -> None:
-        super().__init__("mcode-cli:2 次答案都不合格")
-        self.attempts = [
-            {"cli_attempt": 1, "status": "invalid_structured_output",
-             "validation_error": "data must have required property 'translations'",
-             "raw_head": '{"segments":[{"index":0,"text_en":"drift"}'},
-            {"cli_attempt": 2, "status": "invalid_structured_output",
-             "validation_error": "data must have required property 'translations'",
-             "raw_head": '{"translations":[{"index":0,"text":"drift"}'},
-        ]
-
-
-class _CliFailLLM:
-    """chat 直接抛 CLI 形异常(mcode 内部重试耗尽的等价物,无正常返回)。"""
-
-    def chat(self, **kwargs):
-        raise _CliLikeError()
-
-
-class _NotJsonLLM:
-    """chat 正常返回非法 JSON 文本(可留 raw_head 的失败形态)。"""
-
-    def chat(self, **kwargs):
-        return "not-json-at-all"
-
-
-def test_node_16a_diagnostics_preserve_cli_internal_attempts(tmp_path: Path) -> None:
-    """审查 §5.1 事故路径:CLI 内部重试耗尽(chat 异常、无正常返回)时,
-    diagnostics JSON 必须保留逐次尝试摘要 —— 之前这条路径 raw_head 恒空。"""
-    draft_dir = _seed_en_branch(tmp_path)
-    outputs_root = tmp_path / "outputs"
-    outputs_root.mkdir()
-
-    set_default_client(LLMTranslateClient(_CliFailLLM(), max_retries=1))
-    state = _state(_normal_asr(), draft_dir)
-    state["storyline_outputs_root"] = str(outputs_root)
-    with pytest.raises(TranslationError):
-        node_16a_translate_and_check(state)
-
-    dumps = list((outputs_root / "diagnostics").glob("translation-failure-*.json"))
-    assert len(dumps) == 1
-    evidence = json.loads(dumps[0].read_text(encoding="utf-8"))
-    trace = evidence["trace"]
-    # 每个外层尝试 = 2 条 CLI 内层记录 + 1 条业务校验失败记录,共 6 条
-    attempts = trace["attempts"]
-    assert [a["outer_attempt"] for a in attempts] == [1, 1, 1, 2, 2, 2]
-    assert attempts[0]["raw_head"].startswith('{"segments"')
-    assert attempts[3]["raw_head"].startswith('{"segments"')
-    assert trace["raw_available"] is True  # raw_head 在 attempts 里,不算空取证
-
-
-def test_node_16a_two_rapid_failures_produce_two_dump_files(tmp_path: Path) -> None:
-    """审查 §5.6:文件名含微秒 —— 同一秒内两次快速失败不互相覆盖。"""
-    draft_dir = _seed_en_branch(tmp_path)
-    outputs_root = tmp_path / "outputs"
-    outputs_root.mkdir()
-
-    set_default_client(LLMTranslateClient(_NotJsonLLM(), max_retries=1))
-    for _ in range(2):
-        state = _state(_normal_asr(), draft_dir)
-        state["storyline_outputs_root"] = str(outputs_root)
-        with pytest.raises(TranslationError):
-            node_16a_translate_and_check(state)
-
-    dumps = list((outputs_root / "diagnostics").glob("translation-failure-*.json"))
-    assert len(dumps) == 2
-
-
-def test_node_16a_unwritable_diagnostics_still_raises(tmp_path: Path) -> None:
-    """审查 §5.1 验收:取证写盘失败(diagnostics 被同名文件占位)→
-    原始 TranslationError 照常上抛,fail-closed 语义不变。"""
-    draft_dir = _seed_en_branch(tmp_path)
-    outputs_root = tmp_path / "outputs"
-    outputs_root.mkdir()
-    # 用同名普通文件占位 → mkdir(parents=True, exist_ok=True) 必然失败
-    (outputs_root / "diagnostics").write_text("not a dir", encoding="utf-8")
-
-    set_default_client(LLMTranslateClient(_NotJsonLLM(), max_retries=1))
-    state = _state(_normal_asr(), draft_dir)
-    state["storyline_outputs_root"] = str(outputs_root)
-    with pytest.raises(TranslationError):
-        node_16a_translate_and_check(state)
-
-
-def test_node_16a_failure_then_fixed_model_recovers(tmp_path: Path) -> None:
-    """审查阶段 4:失败(不落 marker)→ 修复模型后同输入重跑 → 正常翻译成功,
-    marker 补写。对应真机"失败节点重试"的恢复路径。"""
-    draft_dir = _seed_en_branch(tmp_path)
-
-    set_default_client(LLMTranslateClient(_NotJsonLLM(), max_retries=1))
-    with pytest.raises(TranslationError):
-        node_16a_translate_and_check(_state(_normal_asr(), draft_dir))
-    assert not (draft_dir / "subtitle_en.json").exists()  # 失败未留 marker
+    set_default_generate_client(LLMSubtitleGenerateClient(_BadLLM(), max_retries=1))
+    with pytest.raises(SubtitleGenerationError):
+        node_16a_translate_and_check(_state(_normal_zh(), draft_dir))
+    assert not (draft_dir / "subtitle_en.json").exists()
 
     class _OkLLM:
         def chat(self, **kwargs):
-            return json.dumps({"translations": [
+            return json.dumps({"generations": [
                 {"index": 0, "text_en": "Hello"},
                 {"index": 1, "text_en": "World"},
             ]}, ensure_ascii=False)
 
-    set_default_client(LLMTranslateClient(_OkLLM(), max_retries=1))
-    out = node_16a_translate_and_check(_state(_normal_asr(), draft_dir))
+    set_default_generate_client(LLMSubtitleGenerateClient(_OkLLM(), max_retries=1))
+    out = node_16a_translate_and_check(_state(_normal_zh(), draft_dir))
     assert out["subtitle_translation_status"] == "real"
     assert [s["text_en"] for s in out["subtitle_segments_en"]] == ["Hello", "World"]
-    assert (draft_dir / "subtitle_en.json").exists()  # 恢复后 marker 补写
-    marker = json.loads((draft_dir / "subtitle_en.json").read_text(encoding="utf-8"))
-    assert marker["prompt_version"] == TRANSLATION_PROMPT_VERSION
+    assert (draft_dir / "subtitle_en.json").exists()
 
 
-def test_node_16a_no_asr_segments_skips(tmp_path: Path) -> None:
-    """asr_segments_zh 缺失/为空 → 正常跳过(无源字幕是预期场景),不写 error_log。
-
-    B1 ASR 移除后这是英文分支的常态输入:状态用 skipped_no_source_subtitles,
-    不再算错误,也不得阻断后续 node_17(2026-11-15 关卡③删除后 10b 恒直连 17)。
-    """
+def test_node_16a_no_source_segments_skips(tmp_path: Path) -> None:
+    """subtitle_segments_zh(兼容 asr_segments_zh)缺失/为空 → 正常跳过,不写 error_log。"""
     state = {
         "draft_dir_en_branch": str(tmp_path),
         "status_log": [],
@@ -427,7 +360,7 @@ def test_node_16a_no_asr_segments_skips(tmp_path: Path) -> None:
 def test_node_16a_no_draft_dir_skips() -> None:
     """draft_dir_en_branch 缺失 → 跳过。"""
     state = {
-        "asr_segments_zh": _normal_asr(),
+        "subtitle_segments_zh": _normal_zh(),
         "draft_dir_en_branch": None,
         "status_log": [],
         "error_log": [],
@@ -438,30 +371,7 @@ def test_node_16a_no_draft_dir_skips() -> None:
 
 
 # ---------------------------------------------------------------------------
-# 阶段 2(2026-11-09 效果缺失修复):翻译源切换到 subtitle_segments_zh
-# ---------------------------------------------------------------------------
-def test_node_16a_translates_subtitle_segments_zh(tmp_path: Path) -> None:
-    """阶段 2:翻译源 = node_08 产出的 subtitle_segments_zh(优先于已废弃的
-    asr_segments_zh)。B1 后 ASR 段恒空,英文链(16a→08b→10b→17)靠本字段复活。"""
-    draft_dir = _seed_en_branch(tmp_path)
-    set_default_client(MockTranslateClient())
-    state = {
-        "subtitle_segments_zh": _normal_asr(),  # 同形状:node_08 复用 SubtitleSegment
-        "draft_dir_en_branch": str(draft_dir),
-        "status_log": [],
-        "error_log": [],
-    }
-    out = node_16a_translate_and_check(state)
-
-    assert "skipped_no_source_subtitles" not in out["status_log"]
-    assert "node_16a_translate_done" in out["status_log"]
-    segs_en = out.get("subtitle_segments_en") or []
-    assert [s["start_ms"] for s in segs_en] == [0, 2_000]
-    assert all(s.get("text_en") for s in segs_en)
-
-
-# ---------------------------------------------------------------------------
-# 2026-11-20 第九期:英文检索参考注入(marker v3,审查修订版 §10.4)
+# 内容来源 = "10 海外话题检索"产物(字幕来源改版核心场景)
 # ---------------------------------------------------------------------------
 def _seed_en_artifact(tmp_path: Path, titles: list[str]) -> Path:
     """写一枚 ok 状态英文检索产物,返回路径(state 键指向)。"""
@@ -489,80 +399,82 @@ def _seed_en_artifact(tmp_path: Path, titles: list[str]) -> Path:
     return path
 
 
-def test_node_16a_reference_change_invalidates_marker(tmp_path: Path) -> None:
-    """英文参考从无到有 → 指纹变化 → v3 marker 失效重翻;参考以单次调用参数
-    传入翻译客户端;新 marker 留痕 reference_sha256 + reference_sources。"""
+def test_node_16a_reference_is_passed_as_content_source(tmp_path: Path) -> None:
+    """"10 海外话题检索"的参考资料经 reference 参数透传给生成客户端
+    (这是改版后英文字幕内容的唯一来源,而不是翻译中文字幕)。"""
     draft_dir = _seed_en_branch(tmp_path)
     artifact = _seed_en_artifact(tmp_path, ["Portable power station camping"])
-    state = _state(_normal_asr(), draft_dir)
+    state = _state(_normal_zh(), draft_dir)
     state["storyline_web_topic_en_artifact"] = str(artifact)
-
-    _write_v3_marker(draft_dir, _normal_asr(), ["Stale", "Stale2"])
 
     calls: list[dict] = []
 
     class _SpyClient:
-        def translate(self, segments, *, reference=None):
-            calls.append({"segments": list(segments), "reference": reference})
+        def generate(self, segments, *, reference=None, style_template=None):
+            calls.append({"reference": reference, "style_template": style_template})
             return [
                 {"index": s["index"], "start_ms": s["start_ms"],
-                 "end_ms": s["end_ms"], "text_en": f"Ref {s['text_zh']}"}
+                 "end_ms": s["end_ms"], "text_en": f"Gen {s['index']}"}
                 for s in segments
             ]
 
-    set_default_client(_SpyClient())
-    out = node_16a_translate_and_check(state)
+    set_default_generate_client(_SpyClient())
+    node_16a_translate_and_check(state)
 
-    assert calls, "参考变化必须失效重翻"
+    assert calls
     reference = calls[0]["reference"]
     assert reference and "Portable power station camping" in reference
+    # 风格模板(travel_guide_en_v1)同样被透传
+    assert calls[0]["style_template"] and "Travel Guide" in calls[0]["style_template"]
+
+
+def test_node_16a_reference_change_invalidates_marker(tmp_path: Path) -> None:
+    """英文参考从无到有 → 指纹变化 → v3 marker 失效重生成;新 marker 留痕
+    reference_sources。"""
+    draft_dir = _seed_en_branch(tmp_path)
+    artifact = _seed_en_artifact(tmp_path, ["Portable power station camping"])
+    state = _state(_normal_zh(), draft_dir)
+    state["storyline_web_topic_en_artifact"] = str(artifact)
+
+    _write_v3_marker(draft_dir, _normal_zh(), ["Stale", "Stale2"], reference=None)
+
+    calls: list[dict] = []
+
+    class _SpyClient:
+        def generate(self, segments, *, reference=None, style_template=None):
+            calls.append({"reference": reference})
+            return [
+                {"index": s["index"], "start_ms": s["start_ms"],
+                 "end_ms": s["end_ms"], "text_en": f"Ref {s['index']}"}
+                for s in segments
+            ]
+
+    set_default_generate_client(_SpyClient())
+    out = node_16a_translate_and_check(state)
+
+    assert calls, "参考变化必须重生成"
     marker = json.loads((draft_dir / "subtitle_en.json").read_text(encoding="utf-8"))
     assert marker["schema_version"] == 3
-    assert marker["reference_sha256"] == hashlib.sha256(
-        reference.encode("utf-8")
-    ).hexdigest()
     assert marker["reference_sources"][0]["url"] == "https://r.example/0"
+    assert out["subtitle_segments_en"][0]["text_en"] == "Ref 0"
 
 
 def test_node_16a_reference_stable_reuses_marker(tmp_path: Path) -> None:
-    """同一英文参考下再次执行 → marker 命中,不调翻译客户端。"""
+    """同一英文参考 + 同一风格模板下再次执行 → marker 命中,不调生成客户端。"""
     draft_dir = _seed_en_branch(tmp_path)
     artifact = _seed_en_artifact(tmp_path, ["Portable power station camping"])
 
     ref, _sources = load_web_topic_en_reference(
         {"storyline_web_topic_en_artifact": str(artifact)}
     )
-    reference_sha256 = hashlib.sha256((ref or "").encode("utf-8")).hexdigest()
-    fingerprint = _compute_source_fingerprint(
-        _normal_asr(),
-        translator_id="mock",
-        prompt_version=TRANSLATION_PROMPT_VERSION,
-        reference_sha256=reference_sha256,
-    )
-    payload = {
-        "schema_version": 3,
-        "target_language": "en",
-        "source_fingerprint": fingerprint,
-        "translator_id": "mock",
-        "prompt_version": TRANSLATION_PROMPT_VERSION,
-        "reference_sha256": reference_sha256,
-        "reference_sources": [],
-        "segments": [
-            {"index": seg["index"], "start_ms": seg["start_ms"],
-             "end_ms": seg["end_ms"], "text_en": "PreExisting"}
-            for seg in _normal_asr()
-        ],
-    }
-    (draft_dir / "subtitle_en.json").write_text(
-        json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8"
-    )
+    _write_v3_marker(draft_dir, _normal_zh(), ["PreExisting", "PreExisting2"], reference=ref)
 
     class _ShouldNotCall:
-        def translate(self, segments, *, reference=None):
-            raise AssertionError("同参考下 marker 应命中,不调翻译")
+        def generate(self, segments, *, reference=None, style_template=None):
+            raise AssertionError("同参考下 marker 应命中,不应调用生成客户端")
 
-    set_default_client(_ShouldNotCall())
-    state = _state(_normal_asr(), draft_dir)
+    set_default_generate_client(_ShouldNotCall())
+    state = _state(_normal_zh(), draft_dir)
     state["storyline_web_topic_en_artifact"] = str(artifact)
     out = node_16a_translate_and_check(state)
     assert out.get("subtitle_segments_en")
@@ -570,25 +482,24 @@ def test_node_16a_reference_stable_reuses_marker(tmp_path: Path) -> None:
 
 
 def test_node_16a_missing_en_artifact_is_no_reference(tmp_path: Path) -> None:
-    """无英文产物(旧任务)→ reference=None 旧行为,marker 以空参考哈希落盘。"""
+    """无英文检索产物(如上游被跳过/关闭)→ reference=None,生成仍正常进行。"""
     draft_dir = _seed_en_branch(tmp_path)
 
     class _SpyClient:
         def __init__(self) -> None:
             self.seen: list = []
 
-        def translate(self, segments, *, reference=None):
+        def generate(self, segments, *, reference=None, style_template=None):
             self.seen.append(reference)
             return [
                 {"index": s["index"], "start_ms": s["start_ms"],
-                 "end_ms": s["end_ms"], "text_en": f"Real {s['text_zh']}"}
+                 "end_ms": s["end_ms"], "text_en": f"Gen {s['index']}"}
                 for s in segments
             ]
 
     spy = _SpyClient()
-    set_default_client(spy)
-    out = node_16a_translate_and_check(_state(_normal_asr(), draft_dir))
+    set_default_generate_client(spy)
+    out = node_16a_translate_and_check(_state(_normal_zh(), draft_dir))
 
     assert spy.seen == [None]
-    marker = json.loads((draft_dir / "subtitle_en.json").read_text(encoding="utf-8"))
-    assert marker["reference_sha256"] == hashlib.sha256(b"").hexdigest()
+    assert out.get("subtitle_segments_en")

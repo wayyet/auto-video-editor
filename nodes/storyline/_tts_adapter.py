@@ -119,7 +119,9 @@ def install_tts_client_from_env() -> str:
     """
     from storyline_capabilities.tts_runner import set_default_tts_client
 
-    backend = os.environ.get("TTS_BACKEND", "mock").lower().strip()
+    # 2026-12-21:默认后端改为 jianying(剪映朗读 SAMI 云端)——中文配音节点
+    # 不再默认落到 Stub 静音占位,未显式设置 TTS_BACKEND 时走剪映朗读后端。
+    backend = os.environ.get("TTS_BACKEND", "jianying").lower().strip()
     if backend == "firered":
         set_default_tts_client(StorylineFireRedTTSClient())
         return "firered"

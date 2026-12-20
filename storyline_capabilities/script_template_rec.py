@@ -65,6 +65,9 @@ class TemplateEntry:
     version: int
     enabled: bool
     content: str
+    #: 检索加权系数,默认 1.0(不影响原有排序);仅当 BM25 原始分数 > 0 时生效,
+    #: 不会让与检索词零重叠的模板凭空入选(2026-12-20,新增旅游攻略模板需求)。
+    priority_weight: float = 1.0
 
 
 @dataclass
@@ -90,7 +93,7 @@ def _empty_catalog(warnings: list[str]) -> LoadedCatalog:
 
 def _entry_fingerprint(entries: Sequence[TemplateEntry]) -> str:
     joined = "\n".join(
-        f"{e.template_id}:{e.content_sha256}:{e.version}:{e.enabled}"
+        f"{e.template_id}:{e.content_sha256}:{e.version}:{e.enabled}:{e.priority_weight}"
         for e in sorted(entries, key=lambda x: x.template_id)
     )
     return hashlib.sha256(joined.encode("utf-8")).hexdigest()
@@ -160,6 +163,12 @@ def load_template_catalog(root: Optional[Path] = None) -> LoadedCatalog:
         tags = tuple(
             str(t).strip() for t in (tags_raw if isinstance(tags_raw, list) else []) if str(t).strip()
         )
+        try:
+            priority_weight = float(item.get("priority_weight") or 1.0)
+        except (TypeError, ValueError):
+            priority_weight = 1.0
+        if priority_weight <= 0:
+            priority_weight = 1.0
         entries.append(
             TemplateEntry(
                 template_id=template_id,
@@ -171,6 +180,7 @@ def load_template_catalog(root: Optional[Path] = None) -> LoadedCatalog:
                 version=version,
                 enabled=True,
                 content=content,
+                priority_weight=priority_weight,
             )
         )
     return LoadedCatalog(
@@ -213,6 +223,11 @@ class KeywordTemplateRetriever:
 
     评分域 = template_id + description + tags + 正文(模板正文短,直接进索引);
     相同输入必然给出相同排序(平局按 ``template_id`` 升序)。
+
+    ``priority_weight``(meta.json 可选字段,默认 1.0)作为确定性评分的一个
+    乘法因子:只对已有正向 BM25 重叠的候选生效,不改变"零重叠不入候选"的
+    规则,因此不会把毫不相关的模板强行选中;但在存在重叠时可用于把指定模板
+    排到同语言候选的最前面(2026-12-20,新增旅游攻略模板需求)。
 
     零分条目(与检索词没有任何词重叠)**不进入候选**:检索词非空但与全部模板
     都无重叠时返回空列表,由 :func:`recommend_script_template` 判 ``no_match`` ——
@@ -261,7 +276,9 @@ class KeywordTemplateRetriever:
                     freq + self.K1 * (1 - self.B + self.B * dl / avgdl)
                 )
             if score > 0.0:
-                scored.append((entry, score))
+                # priority_weight 只对已有正向 BM25 重叠的候选生效(不会让零重叠模板
+                # 凭空入选,保留"筛选后无候选即 no_match"的降级纪律)。
+                scored.append((entry, score * entry.priority_weight))
         scored.sort(key=lambda pair: (-pair[1], pair[0].template_id))
         return scored[: max(0, int(top_k))]
 

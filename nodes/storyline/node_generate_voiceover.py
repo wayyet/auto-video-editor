@@ -58,7 +58,9 @@ def _production_tts_backend_violation() -> str | None:
     app_env = (os.environ.get("APP_ENV") or "").strip().lower()
     if app_env != "production":
         return None
-    backend = (os.environ.get("TTS_BACKEND") or "mock").strip().lower()
+    # 2026-12-21:生产门禁的兜底默认值同步改为 jianying,与
+    # _tts_adapter.install_tts_client_from_env() 的新默认保持一致。
+    backend = (os.environ.get("TTS_BACKEND") or "jianying").strip().lower()
     if backend in ("firered", "jianying"):
         return None
     return (
