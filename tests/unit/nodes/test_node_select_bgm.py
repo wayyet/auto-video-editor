@@ -208,3 +208,33 @@ def test_node_stub_without_music_id_keeps_legacy_log(
     tags = [s for s in delta["status_log"] if "storyline_select_bgm_done" in s]
     assert tags and tags[0] == "storyline_select_bgm_done:bgm_ref=bgm_calm_lofi"
     assert any("BGM_FALLBACK" in e for e in delta["error_log"])
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-20 第16期(文档 9.3 序号 10/19):prompt 语言跟随运行语言;预留键不参与回退
+# ---------------------------------------------------------------------------
+def test_node_passes_run_language_and_ignores_reserved_keys(
+    base_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _groups_state(base_state, tmp_path)
+    seen: list[dict] = []
+
+    def fake_select_bgm(**kw):
+        seen.append(kw)
+        return {"bgm_ref": "bgm_x", "method": "fake", "stub": False}
+
+    monkeypatch.setattr(nsb, "select_bgm", fake_select_bgm)
+
+    base_state["storyline_targets"] = {"lang": "en", "user_request": "upbeat"}
+    storyline_select_bgm_node(base_state)
+    assert seen[0]["lang"] == "en" and seen[0]["user_request"] == "upbeat"
+
+    # 缺省中文
+    base_state["storyline_targets"] = {}
+    storyline_select_bgm_node(base_state)
+    assert seen[1]["lang"] == "zh" and seen[1]["user_request"] == ""
+
+    # bgm_request / music_request 等专用键无写入方,不再参与回退
+    base_state["storyline_targets"] = {"bgm_request": "欢快", "music_request": "欢快"}
+    storyline_select_bgm_node(base_state)
+    assert seen[2]["lang"] == "zh" and seen[2]["user_request"] == ""

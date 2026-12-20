@@ -81,6 +81,29 @@ def test_node_without_bgm_selection_passes_none(
     assert seen[1]["bgm_selection"] is None
 
 
+def test_node_ignores_reserved_request_keys(
+    base_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-20(文档 9.3 序号 19):transition_request 等专用键无写入方,不再参与
+    用户要求回退;真实写入的 storyline_targets.user_request / lang 照常下传。"""
+    _groups_state(base_state, tmp_path)
+    seen: list[dict] = []
+
+    def fake_recommend_transition(**kw):
+        seen.append(kw)
+        return {"items": [], "default": "fade", "method": "fake"}
+
+    monkeypatch.setattr(nrt, "recommend_transition", fake_recommend_transition)
+
+    base_state["storyline_targets"] = {"transition_request": "甩镜转场"}
+    storyline_recommend_transition_node(base_state)
+    assert seen[0]["user_request"] == "" and seen[0]["lang"] == "zh"
+
+    base_state["storyline_targets"] = {"lang": "en", "user_request": "fast cuts"}
+    storyline_recommend_transition_node(base_state)
+    assert seen[1]["user_request"] == "fast cuts" and seen[1]["lang"] == "en"
+
+
 def test_node_capability_exception_writes_error_log(
     base_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

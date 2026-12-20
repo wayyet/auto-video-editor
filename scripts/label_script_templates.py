@@ -18,8 +18,11 @@
     # 写回 meta.json(默认后端是 stub;标注需要真实后端)
     .venv/Scripts/python.exe scripts/label_script_templates.py --apply --llm-backend mcode-cli
 
-    # 强制重新标注(即使内容未变)
+    # 强制重新标注(即使内容未变;全库生效)
     .venv/Scripts/python.exe scripts/label_script_templates.py --apply --llm-backend mcode-cli --force
+
+    # 只强制重标指定模板(可重复传 --only;其余模板仍按增量复用)
+    .venv/Scripts/python.exe scripts/label_script_templates.py --apply --llm-backend mcode-cli --only travel_story_zh.txt
 
 纪律:只收录原创或已获授权的模板文本;路径全部来自命令行/仓库相对结构,脚本内不嵌绝对路径。
 """
@@ -43,6 +46,10 @@ from storyline_capabilities.vlm_client import (  # noqa: E402
 
 #: meta.json 当前 schema 版本
 META_SCHEMA_VERSION = "1.0"
+
+#: description 字数上限,与标注提示词口径(「不超过30个字」)一致。
+#: (历史:校验曾放宽到 40,导致 31~40 字的描述可通过;2026-12-20 收回。)
+DESCRIPTION_MAX_CHARS = 30
 
 _LABEL_SYSTEM_PROMPT = (
     "你是文案模板标注助手。对给定的短视频文案模板,判断它的写作风格与典型使用场景,"
@@ -71,7 +78,17 @@ def _parse_args() -> argparse.Namespace:
         help="标注所需 LLM 后端;不传 = 当前默认 client(通常是 stub,无法真实标注)",
     )
     p.add_argument(
-        "--force", action="store_true", help="即使内容 hash 未变也重新标注(默认增量复用)"
+        "--force", action="store_true", help="即使内容 hash 未变也重新标注(默认增量复用;全库生效)"
+    )
+    p.add_argument(
+        "--only",
+        action="append",
+        default=[],
+        metavar="FILENAME",
+        help=(
+            "只对指定的模板文件名强制重新标注(可重复;文件名须是 templates/ 下的 .txt 名,"
+            "如 travel_story_zh.txt)。其余模板仍按增量复用。"
+        ),
     )
     return p.parse_args()
 
@@ -113,8 +130,11 @@ def _llm_label(content: str) -> tuple[str, list[str]]:
     description = str(obj.get("description") or "").strip()
     tags_raw = obj.get("tags")
     tags = [str(t).strip() for t in (tags_raw if isinstance(tags_raw, list) else []) if str(t).strip()]
-    if not description or len(description) > 40:
-        raise RuntimeError(f"description 不合规: {description!r}(raw_keys={sorted(obj.keys())})")
+    if not description or len(description) > DESCRIPTION_MAX_CHARS:
+        raise RuntimeError(
+            f"description 不合规(须非空且不超过 {DESCRIPTION_MAX_CHARS} 字): "
+            f"{description!r}(raw_keys={sorted(obj.keys())})"
+        )
     if not tags or len(tags) > 3 or any(t not in TAG_ENUM for t in tags):
         raise RuntimeError(f"tags 不合规(须 1~3 个且在枚举内): {tags!r}(raw_keys={sorted(obj.keys())})")
     return description, tags
@@ -149,6 +169,18 @@ def main() -> int:
         print(f"[错误] templates/ 下没有任何 .txt 模板: {templates_dir}", file=sys.stderr)
         return 1
 
+    # --only:只对点名的模板强制重标(其余仍增量复用)。文件名写错直接报错退出,
+    # 不静默跳过 —— 否则调用方会以为已经重标。
+    only_names = {str(name).strip() for name in (args.only or []) if str(name).strip()}
+    unknown = sorted(only_names - {txt.name for txt in txt_files})
+    if unknown:
+        print(
+            "[错误] --only 指定的模板不存在: "
+            f"{', '.join(unknown)}(可用: {', '.join(txt.name for txt in txt_files)})",
+            file=sys.stderr,
+        )
+        return 1
+
     new_entries: list[dict] = []
     for txt in txt_files:
         rel_path = f"templates/{txt.name}"
@@ -157,8 +189,9 @@ def main() -> int:
         content = data.decode("utf-8")
         stem = txt.stem
         prev = existing.get(rel_path)
+        force_this = bool(args.force) or txt.name in only_names
 
-        if prev and str(prev.get("content_sha256") or "").lower() == sha and not args.force:
+        if prev and str(prev.get("content_sha256") or "").lower() == sha and not force_this:
             # 增量复用:内容未变,保留旧元数据(FireRed MD5 增量思路,hash 换 SHA-256)
             version = int(prev.get("version") or 1)
             new_entries.append(

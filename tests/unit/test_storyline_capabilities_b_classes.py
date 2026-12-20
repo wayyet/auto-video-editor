@@ -27,7 +27,11 @@ from storyline_capabilities.prompts import load_prompt, render_prompt
 from storyline_capabilities.understand_clips import understand_clips
 from storyline_capabilities.filter_clips import filter_clips
 from storyline_capabilities.group_clips import group_clips
-from storyline_capabilities.generate_script import generate_script
+from storyline_capabilities.generate_script import (
+    SCRIPT_CAPTION_MAX_CHARS,
+    build_chars_budget,
+    generate_script,
+)
 from storyline_capabilities.recommend_transition import recommend_transition
 from storyline_capabilities.recommend_text import recommend_text
 
@@ -308,6 +312,31 @@ def test_group_clips_three_clips_per_group(tmp_path: Path) -> None:
     assert res["groups"][-1]["group_id"] == "group_0003"
 
 
+def test_group_clips_output_has_no_voiceover_hint() -> None:
+    """2026-12-20(文档 9.3 序号 2):voiceover_hint 无任何消费方,已从产物与 LLM schema 删除。"""
+    clips = [
+        {
+            "clip_id": f"c{i}",
+            "media_id": "media_0001",
+            "source_in_ms": i * 1000,
+            "source_out_ms": (i + 1) * 1000,
+            "caption": f"clip {i}",
+        }
+        for i in range(3)
+    ]
+    seen: dict = {}
+
+    class _Client:
+        def chat(self, *, system_prompt: str, user_prompt: str, json_schema=None, **_kw) -> str:
+            seen["schema"] = json_schema
+            return json.dumps({"themes": ["城市漫游"], "voiceover_hints": ["无关"]})
+
+    res = group_clips(filtered_clips=clips, group_size=3, client=_Client())
+    assert seen["schema"]["properties"] == {"themes": {"type": "array"}}
+    assert "voiceover_hint" not in json.dumps(res, ensure_ascii=False)
+    assert res["groups"][0]["theme"] == "城市漫游"
+
+
 # ---------------------------------------------------------------------------
 # generate_script / recommend_transition / recommend_text(plan §5 阶段 3)
 # ---------------------------------------------------------------------------
@@ -330,6 +359,91 @@ def test_generate_script_with_three_groups(tmp_path: Path) -> None:
     assert len(res["group_scripts"]) == 3
     for i, s in enumerate(res["group_scripts"]):
         assert s["group_id"] == f"group_{i}"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-20 第16期(文档 9.3 序号 1):{{groups}} 按提示词 [group_infos] 约定渲染
+# group_id / summary / script_chars_budget / clips
+# ---------------------------------------------------------------------------
+class _RecordingClient:
+    """记录 user_prompt 并返回固定 JSON 的非 Stub 客户端。"""
+
+    def __init__(self, payload: dict) -> None:
+        self.payload = payload
+        self.user_prompt = ""
+
+    def chat(self, *, system_prompt: str, user_prompt: str, **_kw) -> str:
+        self.user_prompt = user_prompt
+        return json.dumps(self.payload, ensure_ascii=False)
+
+
+def test_generate_script_groups_block_renders_captions_summary_budget() -> None:
+    groups = [
+        {
+            "group_id": "group_0001",
+            "theme": "海天之间的地标奇观",
+            "captions": ["阴天海岸线上，白色清真寺耸立水中", "游客在桥上走动拍照"],
+            "clips": [{"clip_id": "c1"}, {"clip_id": "c2"}],
+        },
+        {"group_id": "group_0002", "theme": "", "captions": [None], "clips": [{"clip_id": "c3"}]},
+    ]
+    client = _RecordingClient({"group_scripts": [{"raw_text": "一"}, {"raw_text": "二"}]})
+    generate_script(groups=groups, client=client, target_duration_ms=35000)
+
+    block = client.user_prompt
+    assert (
+        "[group_id=group_0001]\n"
+        "summary: 海天之间的地标奇观\n"
+        "script_chars_budget: 42~70\n"
+        "clips:\n"
+        "- 阴天海岸线上，白色清真寺耸立水中\n"
+        "- 游客在桥上走动拍照"
+    ) in block
+    # theme 为空 / 无画面描述 → 显式占位,不留悬空字段
+    assert (
+        "[group_id=group_0002]\nsummary: （无）\nscript_chars_budget: 42~70\n"
+        "clips:\n- （无画面描述）"
+    ) in block
+    # 旧格式(theme= / clips=数量)不再出现
+    assert "theme=" not in block and "clips=" not in block
+
+
+def test_generate_script_groups_block_english_placeholders_and_budget() -> None:
+    groups = [{"group_id": "g1", "theme": "", "captions": [], "clips": []}]
+    client = _RecordingClient({"group_scripts": [{"raw_text": "one"}]})
+    generate_script(groups=groups, client=client, lang="en", target_duration_ms=35000)
+    # 仅 1 组 → 整段 35 秒 × 12 字符/秒
+    assert (
+        "[group_id=g1]\nsummary: (none)\nscript_chars_budget: 252~420\n"
+        "clips:\n- (no visual descriptions)"
+    ) in client.user_prompt
+
+
+def test_generate_script_injected_group_text_is_sanitized() -> None:
+    """theme / captions 压成单行、花括号中和、画面描述按上限截断(与 web_research 同款纪律)。"""
+    caption = "甲{y}\n乙" + "长" * 300
+    groups = [{"group_id": "g1", "theme": "主题{x}", "captions": [caption], "clips": []}]
+    client = _RecordingClient({"group_scripts": [{"raw_text": "一"}]})
+    generate_script(groups=groups, client=client)
+
+    lines = client.user_prompt.splitlines()
+    assert "summary: 主题(x)" in lines
+    expected = "- " + ("甲(y) 乙" + "长" * 300)[:SCRIPT_CAPTION_MAX_CHARS]
+    assert expected in lines
+    assert len(expected) == 2 + SCRIPT_CAPTION_MAX_CHARS
+
+
+def test_generate_script_chars_budget_equal_split_of_target() -> None:
+    """按目标总时长均摊:上限 = 每组秒数 × 语速,下限 = 上限 × 0.6(均向下取整)。"""
+    assert build_chars_budget(35000, 2, "zh") == (42, 70)      # 17.5 秒 × 4 字/秒
+    assert build_chars_budget(35000, 2, "en") == (126, 210)    # 17.5 秒 × 12 字符/秒
+    assert build_chars_budget(60000, 3, "zh") == (48, 80)      # 20 秒 × 4 字/秒
+    # 目标时长缺省 → 回退时间线规划器的 35 秒兜底值
+    assert build_chars_budget(0, 2, "zh") == (42, 70)
+    # 组数非法按 1 组;极短预算不出现 0
+    assert build_chars_budget(35000, 0, "zh") == (84, 140)
+    assert build_chars_budget(25000, 50, "zh") == (1, 2)      # 每组 0.5 秒 × 4 = 2
+    assert build_chars_budget(200, 50, "zh") == (1, 1)        # 每组 4 毫秒 → 下限钳到 1
 
 
 def test_recommend_transition_no_input() -> None:
@@ -530,3 +644,44 @@ def test_recommend_text_for_two_groups(tmp_path: Path) -> None:
     res = recommend_text(groups=groups)
     assert len(res["items"]) == 2
     assert res["items"][0]["font_zh"] == "SourceHanSansCN-Bold.otf"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-20 第16期(文档 9.3 序号 15):method 标签与 recommend_transition 同口径
+# ---------------------------------------------------------------------------
+def test_recommend_text_method_is_stub_under_stub_client() -> None:
+    """StubLLMClient 按 schema 返回 {"items": [], "default": {}}(非空 dict)——
+    旧实现 "llm" if obj else "fallback" 据此误标 llm;现如实标 stub。"""
+    res = recommend_text(groups=[{"group_id": "g1"}], client=StubLLMClient())
+    assert res["method"] == "stub"
+    assert res["items"][0]["font_zh"] == "SourceHanSansCN-Bold.otf"
+    assert res["default"]["font_zh"] == "SourceHanSansCN-Bold.otf"
+
+
+def test_recommend_text_method_llm_and_fallback_for_real_client() -> None:
+    ok = _RecordingClient(
+        {"items": [{"group_id": "g1", "size": 30}], "default": {"size": 28}}
+    )
+    res = recommend_text(groups=[{"group_id": "g1"}], client=ok)
+    assert res["method"] == "llm"
+    assert res["items"][0]["size"] == 30
+    assert res["default"] == {"size": 28}
+
+    class _Garbage:
+        def chat(self, **_kw: object) -> str:
+            return "这不是 JSON"
+
+    res2 = recommend_text(groups=[{"group_id": "g1"}], client=_Garbage())
+    assert res2["method"] == "fallback"
+    assert res2["items"][0]["size"] == 24 and res2["default"]["size"] == 24
+
+    class _Boom:
+        def chat(self, **_kw: object) -> str:
+            raise RuntimeError("boom")
+
+    res3 = recommend_text(groups=[{"group_id": "g1"}], client=_Boom())
+    assert res3["method"] == "fallback"
+
+
+def test_recommend_text_no_input_method_unchanged() -> None:
+    assert recommend_text(groups=[])["method"] == "no_input"

@@ -46,9 +46,7 @@ def storyline_recommend_text_node(state: WorkflowState) -> dict:
             groups=groups,
             group_scripts=group_scripts,
             lang=resolve_lang(state),
-            user_request=extract_user_request(
-                state, "text_request", "font_request", "user_request"
-            ),
+            user_request=extract_user_request(state),
         )
     except Exception as e:  # noqa: BLE001
         return {

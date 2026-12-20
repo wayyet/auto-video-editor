@@ -729,8 +729,9 @@ def _overlay_storyline_style(
     """P4(决定 2 选 A):storyline 推荐(``storyline_text_style_plan``)叠加到基础样式。
 
     优先级(计划 §5.5):storyline 推荐 > 调用方已算好的基础样式(scout 换算结果 /
-    默认)。「用户明确要求」层当前无数据源(``style_request`` 死键:无写者、
-    recommend_text 也不读、console 无样式输入),不实现 —— 见执行记录偏差。
+    默认)。「用户明确要求」层当前无数据源(console 无样式输入;历史上的
+    ``style_request`` 键无写者,已于 2026-12-20 随预留键清理删除),
+    不实现 —— 见执行记录偏差。
 
     只叠加语义明确、且有剪映渲染路径的字段(plan 的 ``default``,node_08/08b
     无 group 上下文,per-group items 无法映射):

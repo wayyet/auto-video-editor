@@ -34,7 +34,8 @@ def _write_script(root):
 def _tts_fails_on_second_call(monkeypatch):
     calls = {"n": 0}
 
-    def fake_generate_voiceover(*, group_scripts, output_dir, user_request):
+    # 2026-12-20 起节点额外下传 lang(prompt 语言跟随 storyline_targets.lang)
+    def fake_generate_voiceover(*, group_scripts, output_dir, user_request, lang="zh", **_kw):
         calls["n"] += 1
         if calls["n"] >= 2:
             raise RuntimeError("TTS 服务不可用(模拟 QA 重试轮失败)")

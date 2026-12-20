@@ -590,6 +590,90 @@ def test_rank_candidates_llm_prompt_projection(tmp_path: Path) -> None:
         assert banned not in prompt
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-20 第16期(文档 9.3 序号 8/9/10/12):③④ 语言跟随运行语言;死配置键已删除
+# ---------------------------------------------------------------------------
+def test_generate_voiceover_prompt_follows_lang(tmp_path: Path) -> None:
+    """序号 8:prompt 语言跟随 ``lang``(此前写死 zh,英文版提示词永不加载)。"""
+    fake = _CapturingLLMClient({"voice": "清亮男声"})
+    kwargs = {
+        "group_scripts": [{"group_id": "g1", "narration": "你好"}],
+        "output_dir": tmp_path,
+        "provider_name": "jianying",
+        "llm_client": fake,
+    }
+    generate_voiceover(lang="en", **kwargs)
+    assert "TTS (text-to-speech) parameter extractor" in fake.captured["system_prompt"]
+    assert "Now you need to extract/select synthesis parameters" in fake.captured["user_prompt"]
+    generate_voiceover(lang="zh", **kwargs)
+    assert "严格的参数提取与填充器" in fake.captured["system_prompt"]
+    assert "现在要为 TTS 提供商" in fake.captured["user_prompt"]
+
+
+def test_select_bgm_prompt_follows_lang(tmp_path: Path) -> None:
+    """序号 10:``select_bgm(lang=…)`` 一路传到提示词,英文运行加载英文版。"""
+    lib = [
+        {"bgm_id": "m1", "name": "旅途的风景", "mood": ["calm"], "tempo": "unknown",
+         "duration_ms": 5000},
+    ]
+    for lang, system_marker, user_marker in (
+        ("en", "You are a music selector", "Candidate music entries"),
+        ("zh", "音乐选择器", "候选音乐条目"),
+    ):
+        fake = _CapturingLLMClient({"bgm_id": "m1", "reason": "ok"})
+        res = select_bgm(
+            user_request="", groups=[], library=lib,
+            default_match={"bgm_id": "m1"}, lang=lang, client=fake,
+        )
+        assert res["method"] == "llm"
+        assert system_marker in fake.captured["system_prompt"]
+        assert user_marker in fake.captured["user_prompt"]
+
+
+def test_tts_ref_yaml_has_no_unused_global_keys() -> None:
+    """序号 9:tts_ref.yaml 里从未生效的键已删除;4 个供应商的参数 schema 不受影响。"""
+    text = (
+        Path(__file__).resolve().parents[2]
+        / "storyline_capabilities" / "resource" / "tts_ref.yaml"
+    ).read_text(encoding="utf-8")
+    for dead in (
+        "default_provider",
+        "fallback_provider",
+        "per_segment_timeout_s",
+        "on_missing_key",
+        "env_var_overrides",
+    ):
+        assert dead not in text, dead
+    providers = load_tts_providers(
+        Path(__file__).resolve().parents[2]
+        / "storyline_capabilities" / "resource" / "tts_ref.yaml"
+    )
+    assert set(providers) == {"jianying", "minimax", "bytedance", "302"}
+    assert all(cfg.params_schema for cfg in providers.values())
+    assert not hasattr(next(iter(providers.values())), "env_var_overrides")
+
+
+def test_bgm_meta_yaml_has_no_llm_assist_switch(tmp_path: Path) -> None:
+    """序号 12:``llm_assist`` 只被解析和透传、从不参与判断,已从配置与解析结果删除。"""
+    from storyline_capabilities.bgm_selector import _parse_bgm_meta_yaml
+
+    repo_yaml = (
+        Path(__file__).resolve().parents[2]
+        / "storyline_capabilities" / "resource" / "bgm_meta_ref.yaml"
+    )
+    assert "llm_assist" not in repo_yaml.read_text(encoding="utf-8")
+    meta = _parse_bgm_meta_yaml(repo_yaml)
+    assert meta["matching"] == {"max_candidates_for_llm": 10}
+    # 解析器不再读取该键:即使外部 YAML 仍写着 false,也不进入结果
+    legacy = tmp_path / "legacy.yaml"
+    legacy.write_text(
+        'library:\n  - bgm_id: "m1"\n    mood: ["calm"]\n'
+        "matching:\n  llm_assist: false\n  max_candidates_for_llm: 3\n",
+        encoding="utf-8",
+    )
+    assert _parse_bgm_meta_yaml(legacy)["matching"] == {"max_candidates_for_llm": 3}
+
+
 def test_load_bgm_library_prefers_local_music_library(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

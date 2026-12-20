@@ -71,5 +71,4 @@ default_match:
 
 # BGM 选择行为开关
 matching:
-  llm_assist: true        # 启用 LLM 决策(空/失败时退化为 tag 启发式)
   max_candidates_for_llm: 10  # LLM 决策前的候选项上限(避免 prompt 过大)

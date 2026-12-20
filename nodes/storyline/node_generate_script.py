@@ -25,6 +25,7 @@ from nodes.storyline._common import (
     extract_web_topic_references,
     format_web_topic_reference,
     resolve_lang,
+    target_duration_ms,
     _resolve_outputs_root,
 )
 
@@ -70,7 +71,7 @@ def storyline_generate_script_node(state: WorkflowState) -> dict:
     # 2026-11-12 noop 治理阶段1:模板推荐是 generate_script 的前置节点,读取其
     # artifact 把模板正文注入 prompt(风格/结构参考,非事实来源;纪律写在 prompt)。
     # 软降级语义:artifact 缺失 / 状态非 ok / 任何异常 → 不注入,文案照常生成。
-    # 用户显式提供 custom_script 时优先级最高,跳过模板(设计文档 §1.3 任务8)。
+    # (历史:曾有 ``custom_script`` 读取分支 —— 全仓库无写入方,2026-12-20 删除。)
     template_ref: dict = {
         "template_id": None,
         "version": None,
@@ -81,9 +82,7 @@ def storyline_generate_script_node(state: WorkflowState) -> dict:
     script_template_content = ""
     try:
         tpl_doc = _read_json_artifact(state, "storyline_script_template_artifact")
-        if state.get("custom_script"):
-            template_ref["reason"] = "custom_script_override"
-        elif isinstance(tpl_doc, dict) and str(tpl_doc.get("status") or "") == "ok":
+        if isinstance(tpl_doc, dict) and str(tpl_doc.get("status") or "") == "ok":
             content = str(tpl_doc.get("selected_template_content") or "").strip()
             if content:
                 script_template_content = content.replace("{", "(").replace("}", ")")
@@ -105,12 +104,12 @@ def storyline_generate_script_node(state: WorkflowState) -> dict:
         result = generate_script(
             groups=groups,
             lang=resolve_lang(state),
-            user_request=extract_user_request(
-                state, "script_request", "style_request", "user_request"
-            ),
+            user_request=extract_user_request(state, "script_request", "user_request"),
             overall=overall,
             web_research=web_research,
             script_template=script_template_content,
+            # 每组 script_chars_budget 按成片目标总时长均摊推算(能力层纯函数)。
+            target_duration_ms=target_duration_ms(state),
         )
     except Exception as e:  # noqa: BLE001
         # 能力层已不再吞异常;这里兜底留痕后 re-raise(节点红可见,不再假成功)。

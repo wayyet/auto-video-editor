@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -224,6 +225,48 @@ def test_production_tts_backend_gate(monkeypatch) -> None:
 
     with pytest.raises(RuntimeError, match="TTS_BACKEND"):
         storyline_generate_voiceover_node({})
+
+
+def test_generate_voiceover_node_passes_run_language(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """2026-12-20(文档 9.3 序号 8/19):prompt 语言跟随 ``storyline_targets.lang``;
+    ``voiceover_request`` / ``tts_request`` 等预留键(无写入方)不再参与用户要求回退。"""
+    import nodes.storyline.node_generate_voiceover as gv_node
+
+    monkeypatch.setenv("APP_ENV", "dev")
+    script_path = tmp_path / "script.json"
+    script_path.write_text(
+        json.dumps(
+            {"group_scripts": [{"group_id": "g1", "narration": "你好"}]}, ensure_ascii=False
+        ),
+        encoding="utf-8",
+    )
+    seen: list[dict] = []
+
+    def fake_generate_voiceover(**kw):
+        seen.append(kw)
+        return {"voiceover": [], "provider": "stub", "params": {}, "errors": []}
+
+    monkeypatch.setattr(gv_node, "generate_voiceover", fake_generate_voiceover)
+    monkeypatch.setattr(gv_node, "install_tts_client_from_env", lambda: None)
+
+    def run(targets: dict) -> None:
+        gv_node.storyline_generate_voiceover_node(
+            {
+                "session_id": "t",
+                "storyline_outputs_root": str(tmp_path),
+                "storyline_script_artifact": str(script_path),
+                "storyline_targets": targets,
+                "status_log": [],
+                "error_log": [],
+            }
+        )
+
+    run({"lang": "en", "user_request": "欢快"})
+    assert seen[0]["lang"] == "en" and seen[0]["user_request"] == "欢快"
+    run({"voiceover_request": "女声", "tts_request": "慢一点"})
+    assert seen[1]["lang"] == "zh" and seen[1]["user_request"] == ""
 
 
 # ---------------------------------------------------------------------------

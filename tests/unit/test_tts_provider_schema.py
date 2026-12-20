@@ -130,7 +130,6 @@ def test_provider_yaml_load_fails_fast_on_bad_alias(tmp_path: Path) -> None:
     description: "bad"
     default_base_url: ""
     env_key_prefix: "TTS_BAD_"
-    env_var_overrides: {}
     params_schema:
       voice:
         type: "str_unknown"

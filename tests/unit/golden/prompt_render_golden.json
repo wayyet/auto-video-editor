@@ -1,9 +1,9 @@
 {
   "meta": {
     "note": "单 Loader golden 基线(2026-11-04 阶段2 重录):旧聊天运行时 open_storyline.utils.prompts 已删除,唯一 Loader 为 storyline_capabilities.prompts,数据目录 prompts/tasks/。sha_* 字段供后续重构逐文件复算比对。",
-    "base_commit": "0f7c649f9fc82426b04bc347ef97bf1ab29307ee",
-    "generated_at": "2026-11-19T04:14:20",
-    "file_count": 50
+    "base_commit": "c88c583a8516a2d45f4ac96d20c3739cf945c6a0",
+    "generated_at": "2026-12-20T20:17:55",
+    "file_count": 40
   },
   "files": [
     {
@@ -163,9 +163,9 @@
       "kind": "generate_script",
       "lang": "en",
       "part": "system",
-      "sha_template": "f2618cebe41a4629416b05cf48bb291424712304b099dfe01d9018ac73049ce3",
-      "sha_load_prompt": "f2618cebe41a4629416b05cf48bb291424712304b099dfe01d9018ac73049ce3",
-      "sha_render_prompt": "f2618cebe41a4629416b05cf48bb291424712304b099dfe01d9018ac73049ce3",
+      "sha_template": "3b8a44c8056b22ab97e60f179cb3274f74bcc1bd973b66d14e7c9f6f3eb6cd1d",
+      "sha_load_prompt": "3b8a44c8056b22ab97e60f179cb3274f74bcc1bd973b66d14e7c9f6f3eb6cd1d",
+      "sha_render_prompt": "3b8a44c8056b22ab97e60f179cb3274f74bcc1bd973b66d14e7c9f6f3eb6cd1d",
       "variable_count": 0,
       "variables": {}
     },
@@ -174,9 +174,9 @@
       "kind": "generate_script",
       "lang": "en",
       "part": "user",
-      "sha_template": "e36f8a58d2150106b2960b1a2d43dcb77ab2108394679b3b5503e1de46305a89",
-      "sha_load_prompt": "e36f8a58d2150106b2960b1a2d43dcb77ab2108394679b3b5503e1de46305a89",
-      "sha_render_prompt": "9e59af300c8f17c8264a14e6c36f9a4844cb12c8e33e48fe29adf7b0c97cdba0",
+      "sha_template": "18ad8ab57d14f034bbb746998a68cf99af02bf726dfa76cab18fb7422791390e",
+      "sha_load_prompt": "18ad8ab57d14f034bbb746998a68cf99af02bf726dfa76cab18fb7422791390e",
+      "sha_render_prompt": "318ec47e00cae3a1c65b45fb2f6efd986d54c8703c6e1816348288511bbf125b",
       "variable_count": 5,
       "variables": {
         "user_request": "<user_request>",
@@ -191,9 +191,9 @@
       "kind": "generate_script",
       "lang": "zh",
       "part": "system",
-      "sha_template": "ce025e0dfbfb17f4356c3ae3e0f0cbb93a1900093ed623122ffff545b6ef426a",
-      "sha_load_prompt": "ce025e0dfbfb17f4356c3ae3e0f0cbb93a1900093ed623122ffff545b6ef426a",
-      "sha_render_prompt": "ce025e0dfbfb17f4356c3ae3e0f0cbb93a1900093ed623122ffff545b6ef426a",
+      "sha_template": "39f6a0a008335dc7c08a9c26021584f98a085fcf7f34cf3ff6edc28ab58a306f",
+      "sha_load_prompt": "39f6a0a008335dc7c08a9c26021584f98a085fcf7f34cf3ff6edc28ab58a306f",
+      "sha_render_prompt": "39f6a0a008335dc7c08a9c26021584f98a085fcf7f34cf3ff6edc28ab58a306f",
       "variable_count": 0,
       "variables": {}
     },
@@ -202,9 +202,9 @@
       "kind": "generate_script",
       "lang": "zh",
       "part": "user",
-      "sha_template": "40642c182550ab828cb3cbe153a3572a8353cfe610d93d11f60cf4b845f781c7",
-      "sha_load_prompt": "40642c182550ab828cb3cbe153a3572a8353cfe610d93d11f60cf4b845f781c7",
-      "sha_render_prompt": "ace3d3a2fe716817a2344027bc7e8e109819f38cd42a25bb95a96bd186ef2e68",
+      "sha_template": "b23e9a59bbb5f97cc33a0b2fd5186dac1ce33f78d21bba383ea8d32faa1390a2",
+      "sha_load_prompt": "b23e9a59bbb5f97cc33a0b2fd5186dac1ce33f78d21bba383ea8d32faa1390a2",
+      "sha_render_prompt": "cdc2044d09481fb2e9ecab04dadc58306cfae5dfcc79ba1f63f545bf1c99f684",
       "variable_count": 5,
       "variables": {
         "user_request": "<user_request>",
@@ -212,56 +212,6 @@
         "groups": "<groups>",
         "web_research": "<web_research>",
         "script_template": "<script_template>"
-      }
-    },
-    {
-      "rel": "prompts/tasks/generate_title/en/system.md",
-      "kind": "generate_title",
-      "lang": "en",
-      "part": "system",
-      "sha_template": "cea9175433dd4c6162b3dc9ce2a062295f3a8a39c94bdf2339ca0e23f41c5cc6",
-      "sha_load_prompt": "cea9175433dd4c6162b3dc9ce2a062295f3a8a39c94bdf2339ca0e23f41c5cc6",
-      "sha_render_prompt": "cea9175433dd4c6162b3dc9ce2a062295f3a8a39c94bdf2339ca0e23f41c5cc6",
-      "variable_count": 0,
-      "variables": {}
-    },
-    {
-      "rel": "prompts/tasks/generate_title/en/user.md",
-      "kind": "generate_title",
-      "lang": "en",
-      "part": "user",
-      "sha_template": "75a1a297faed568d0d57835e71afd432925f6891aeaf4bb8ade113c4a00f36bf",
-      "sha_load_prompt": "75a1a297faed568d0d57835e71afd432925f6891aeaf4bb8ade113c4a00f36bf",
-      "sha_render_prompt": "8dbbbbb349cf775c16423d3477160faaabd1f24f387004b15999bd792b42ab78",
-      "variable_count": 2,
-      "variables": {
-        "n_titles": "<n_titles>",
-        "summary": "<summary>"
-      }
-    },
-    {
-      "rel": "prompts/tasks/generate_title/zh/system.md",
-      "kind": "generate_title",
-      "lang": "zh",
-      "part": "system",
-      "sha_template": "98dc78b9af7e763303f3d574bec2ba0b4d4b64de93e354b454e6311eb6a476fa",
-      "sha_load_prompt": "98dc78b9af7e763303f3d574bec2ba0b4d4b64de93e354b454e6311eb6a476fa",
-      "sha_render_prompt": "98dc78b9af7e763303f3d574bec2ba0b4d4b64de93e354b454e6311eb6a476fa",
-      "variable_count": 0,
-      "variables": {}
-    },
-    {
-      "rel": "prompts/tasks/generate_title/zh/user.md",
-      "kind": "generate_title",
-      "lang": "zh",
-      "part": "user",
-      "sha_template": "49286c86fcbcf709c66ff2ef6bd0bbb9f4d5724b8b2079336cdf9d2a8b0b2663",
-      "sha_load_prompt": "49286c86fcbcf709c66ff2ef6bd0bbb9f4d5724b8b2079336cdf9d2a8b0b2663",
-      "sha_render_prompt": "bf0d7756619cc43dc695e8c493f83be33422963612b2572222b6882c4e1664fc",
-      "variable_count": 2,
-      "variables": {
-        "n_titles": "<n_titles>",
-        "summary": "<summary>"
       }
     },
     {
@@ -371,28 +321,6 @@
       }
     },
     {
-      "rel": "prompts/tasks/instruction/en/system.md",
-      "kind": "instruction",
-      "lang": "en",
-      "part": "system",
-      "sha_template": "a4cd766386ae1bfa2df97c3022545c84cf12eeb7f0f9d9e7e9a63738987d5e68",
-      "sha_load_prompt": "a4cd766386ae1bfa2df97c3022545c84cf12eeb7f0f9d9e7e9a63738987d5e68",
-      "sha_render_prompt": "a4cd766386ae1bfa2df97c3022545c84cf12eeb7f0f9d9e7e9a63738987d5e68",
-      "variable_count": 0,
-      "variables": {}
-    },
-    {
-      "rel": "prompts/tasks/instruction/zh/system.md",
-      "kind": "instruction",
-      "lang": "zh",
-      "part": "system",
-      "sha_template": "661f5778bfbfbe5163b5d50b7dd65c75d690eb04ecfd56523b053d93addb9469",
-      "sha_load_prompt": "661f5778bfbfbe5163b5d50b7dd65c75d690eb04ecfd56523b053d93addb9469",
-      "sha_render_prompt": "661f5778bfbfbe5163b5d50b7dd65c75d690eb04ecfd56523b053d93addb9469",
-      "variable_count": 0,
-      "variables": {}
-    },
-    {
       "rel": "prompts/tasks/recommend_transition/en/system.md",
       "kind": "recommend_transition",
       "lang": "en",
@@ -443,50 +371,6 @@
         "bgm": "<bgm>",
         "groups": "<groups>"
       }
-    },
-    {
-      "rel": "prompts/tasks/scripts/en/omni_bgm_label.md",
-      "kind": "scripts",
-      "lang": "en",
-      "part": "omni_bgm_label",
-      "sha_template": "ce3d994425ff72d48f8b4a02f9906c9d8084c83ed1398cfb6e82bbde957251d8",
-      "sha_load_prompt": "ce3d994425ff72d48f8b4a02f9906c9d8084c83ed1398cfb6e82bbde957251d8",
-      "sha_render_prompt": "ce3d994425ff72d48f8b4a02f9906c9d8084c83ed1398cfb6e82bbde957251d8",
-      "variable_count": 0,
-      "variables": {}
-    },
-    {
-      "rel": "prompts/tasks/scripts/en/script_template_label.md",
-      "kind": "scripts",
-      "lang": "en",
-      "part": "script_template_label",
-      "sha_template": "67b2c992778d32bb3365f7046d2d6b34cfff1ab0476fc37dee42ced4af7264b2",
-      "sha_load_prompt": "67b2c992778d32bb3365f7046d2d6b34cfff1ab0476fc37dee42ced4af7264b2",
-      "sha_render_prompt": "67b2c992778d32bb3365f7046d2d6b34cfff1ab0476fc37dee42ced4af7264b2",
-      "variable_count": 0,
-      "variables": {}
-    },
-    {
-      "rel": "prompts/tasks/scripts/zh/omni_bgm_label.md",
-      "kind": "scripts",
-      "lang": "zh",
-      "part": "omni_bgm_label",
-      "sha_template": "997a2145111a52891afdf754f1831829abd0f2f10a1e1b597fec4dd624d4ac87",
-      "sha_load_prompt": "997a2145111a52891afdf754f1831829abd0f2f10a1e1b597fec4dd624d4ac87",
-      "sha_render_prompt": "997a2145111a52891afdf754f1831829abd0f2f10a1e1b597fec4dd624d4ac87",
-      "variable_count": 0,
-      "variables": {}
-    },
-    {
-      "rel": "prompts/tasks/scripts/zh/script_template_label.md",
-      "kind": "scripts",
-      "lang": "zh",
-      "part": "script_template_label",
-      "sha_template": "85c8089501001124989b30d8d61114209bd9789f7b38a5bc68ffc8150b2c1554",
-      "sha_load_prompt": "85c8089501001124989b30d8d61114209bd9789f7b38a5bc68ffc8150b2c1554",
-      "sha_render_prompt": "85c8089501001124989b30d8d61114209bd9789f7b38a5bc68ffc8150b2c1554",
-      "variable_count": 0,
-      "variables": {}
     },
     {
       "rel": "prompts/tasks/select_bgm/en/system.md",

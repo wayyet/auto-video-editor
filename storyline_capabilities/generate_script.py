@@ -12,13 +12,91 @@ from __future__ import annotations
 
 from typing import Any, Iterable, Optional
 
+from storyline_capabilities.prompts import render_prompt
+from storyline_capabilities.timeline_planner import TimeLine
 from storyline_capabilities.vlm_client import (
     LLMClient,
     StubLLMClient,
     chat_json_with_trace,
     parse_json_loose,
 )
-from storyline_capabilities.prompts import render_prompt
+
+#: 每组文案字数预算的语速基准(字符/秒;字符数含标点,与提示词 ``raw_text`` 长度同口径)。
+#: 中文沿用 ``tts_runner`` Stub 时长估算的 4 字/秒(2026-12-20 实测剪映配音 29 段:
+#: 中位 4.96、最慢 3.91 —— 取偏慢值,给成片时长留余量);英文沿用同一处注释的
+#: 12 字符/秒(本机无英文任务实测,待校准)。
+SCRIPT_CHARS_PER_SECOND: dict[str, float] = {"zh": 4.0, "en": 12.0}
+#: 字数区间下限 = 上限 × 该比例(与提示词内置示例 ``15~25`` 同比例)。
+SCRIPT_CHARS_BUDGET_MIN_RATIO: float = 0.6
+#: 单条画面描述注入提示词的上限(字符)。
+SCRIPT_CAPTION_MAX_CHARS: int = 200
+
+
+def _single_line(raw: object, max_chars: int) -> str:
+    """注入值净化:压成单行、花括号中和(与 web_research / 模板正文同款纪律)、截断。"""
+    s = " ".join(str(raw or "").split())
+    s = s.replace("{", "(").replace("}", ")")
+    return s[:max_chars].strip()
+
+
+def build_chars_budget(
+    target_duration_ms: int, n_groups: int, lang: str
+) -> tuple[int, int]:
+    """按成片目标总时长**均摊**推算每组文案的字数区间,返回 ``(下限, 上限)``。
+
+    时间线由配音时长驱动(文案多长,该组画面就多长),生成文案这一步没有固定的
+    「组时长」,所以预算 = 目标总时长 ÷ 组数;上限 = 预算秒数 × 语速,下限 = 上限 ×
+    ``SCRIPT_CHARS_BUDGET_MIN_RATIO``,均向下取整。目标时长缺省时回退时间线规划器
+    的兜底值(``TimeLine.DEFAULT_MAX_DURATION_MS``)。
+    """
+    total_ms = int(target_duration_ms or 0)
+    if total_ms <= 0:
+        total_ms = TimeLine.DEFAULT_MAX_DURATION_MS
+    rate = SCRIPT_CHARS_PER_SECOND[
+        "zh" if str(lang).lower().startswith("zh") else "en"
+    ]
+    per_group_ms = total_ms / max(1, int(n_groups))
+    upper = max(1, int(per_group_ms / 1000.0 * rate))
+    lower = max(1, int(upper * SCRIPT_CHARS_BUDGET_MIN_RATIO))
+    return lower, upper
+
+
+def _render_groups_block(
+    groups: list[dict[str, Any]],
+    *,
+    target_duration_ms: int,
+    lang: str,
+) -> str:
+    """把分组渲染成提示词 ``[group_infos]`` 约定的字段(文档 9.3 序号 1,2026-12-20)。
+
+    每组一块,字段与 ``prompts/tasks/generate_script`` 的说明/示例同名同序:
+
+    - ``group_id``:分组 ID;
+    - ``summary``:该段落的叙事目的 —— 取分组主题词 ``theme``(分组产物里唯一的
+      同义数据,由 group_clips 的 LLM 生成);
+    - ``script_chars_budget``:``build_chars_budget`` 推算的字数区间(形如 ``42~70``);
+    - ``clips``:该组各片段的画面描述(分组产物 ``captions``),逐条一行。
+    """
+    zh = str(lang).lower().startswith("zh")
+    none_text = "（无）" if zh else "(none)"
+    no_clips_text = "（无画面描述）" if zh else "(no visual descriptions)"
+    lower, upper = build_chars_budget(target_duration_ms, len(groups), lang)
+    blocks: list[str] = []
+    for g in groups:
+        gid = str((g or {}).get("group_id") or "?")
+        summary = _single_line((g or {}).get("theme"), 200) or none_text
+        captions = [
+            _single_line(c, SCRIPT_CAPTION_MAX_CHARS)
+            for c in ((g or {}).get("captions") or [])
+        ]
+        clip_lines = [f"- {c}" for c in captions if c] or [f"- {no_clips_text}"]
+        blocks.append(
+            f"[group_id={gid}]\n"
+            f"summary: {summary}\n"
+            f"script_chars_budget: {lower}~{upper}\n"
+            "clips:\n" + "\n".join(clip_lines)
+        )
+    return "\n\n".join(blocks)
 
 
 def _extract_scripts(obj: dict[str, Any]) -> list[Any]:
@@ -43,12 +121,13 @@ def generate_script(
     overall: str = "",
     web_research: str = "",
     script_template: str = "",
+    target_duration_ms: int = 0,
     client: Optional[LLMClient] = None,
 ) -> dict[str, Any]:
     """为每个 group 生成一段文案 + 配音脚本。
 
     Args:
-        groups: ``group_clips`` 的输出。
+        groups: ``group_clips`` 的输出(``captions`` / ``theme`` 进入 ``{{groups}}``)。
         voiceover_style: 配音风格。
         lang: prompt 语言。
         user_request: 用户对文案的额外要求;空时用中性默认文案。
@@ -61,6 +140,9 @@ def generate_script(
             产物,经节点层清洗;2026-11-12 noop 治理阶段1)。空串 = 未注入模板,
             文案照常生成。模板是风格/结构参考、不是事实来源,使用纪律写在
             prompt(system ``[script_template]`` 段 + user 模板块)。
+        target_duration_ms: 成片目标总时长(``storyline_targets.target_duration_ms``,
+            节点层解析);每组 ``script_chars_budget`` 按它均摊推算。0/缺省时回退
+            时间线规划器的兜底值(35 秒)。
 
     输出 ``{"group_scripts": [{group_id, narration, summary, ...}, ...],
     "title": <LLM 标题原值或空串>, "lang": ..., "llm_trace": {...}}``;
@@ -92,10 +174,8 @@ def generate_script(
         overall=str(overall or ""),
         web_research=str(web_research or "").strip() or "（无外部检索资料）",
         script_template=template_body,
-        groups="\n".join(
-            f"- {g.get('group_id', '?')} theme={g.get('theme', '')} "
-            f"clips={len(g.get('clips') or [])}"
-            for g in groups
+        groups=_render_groups_block(
+            groups, target_duration_ms=target_duration_ms, lang=lang
         ),
     )
 
@@ -171,4 +251,10 @@ def generate_script(
     }
 
 
-__all__ = ["generate_script"]
+__all__ = [
+    "generate_script",
+    "build_chars_budget",
+    "SCRIPT_CHARS_PER_SECOND",
+    "SCRIPT_CHARS_BUDGET_MIN_RATIO",
+    "SCRIPT_CAPTION_MAX_CHARS",
+]

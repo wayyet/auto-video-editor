@@ -213,6 +213,11 @@ class KeywordTemplateRetriever:
 
     评分域 = template_id + description + tags + 正文(模板正文短,直接进索引);
     相同输入必然给出相同排序(平局按 ``template_id`` 升序)。
+
+    零分条目(与检索词没有任何词重叠)**不进入候选**:检索词非空但与全部模板
+    都无重叠时返回空列表,由 :func:`recommend_script_template` 判 ``no_match`` ——
+    落实模块纪律「筛选后无候选必须返回 no_match」,不再按 ``template_id`` 升序
+    兜底选中一个不相关模板(2026-12-20,文档 9.3 序号 16)。
     """
 
     K1 = 1.2
@@ -255,7 +260,8 @@ class KeywordTemplateRetriever:
                 score += idf * (freq * (self.K1 + 1)) / (
                     freq + self.K1 * (1 - self.B + self.B * dl / avgdl)
                 )
-            scored.append((entry, score))
+            if score > 0.0:
+                scored.append((entry, score))
         scored.sort(key=lambda pair: (-pair[1], pair[0].template_id))
         return scored[: max(0, int(top_k))]
 

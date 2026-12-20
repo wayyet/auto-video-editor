@@ -74,7 +74,6 @@ def test_missing_index_returns_empty_contract(tmp_path: Path) -> None:
     meta = load_jianying_music_library(path=tmp_path / "nope.jsonl")
     assert meta["library"] == []
     assert meta["default_match"] == {}
-    assert meta["matching"]["llm_assist"] is True
     assert meta["matching"]["max_candidates_for_llm"] == 10
 
 

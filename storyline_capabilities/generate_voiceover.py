@@ -151,6 +151,7 @@ def _infer_tts_params(
     provider_cfg: TTSProviderConfig,
     user_request: str,
     client: Optional[LLMClient],
+    lang: str = "zh",
 ) -> tuple[dict[str, Any], Optional[str]]:
     """LLM 从 user_request + provider params_schema 推断 TTS 参数。
 
@@ -177,11 +178,12 @@ def _infer_tts_params(
         )
         return {}, "invalid_provider_schema"
 
-    sys_p = render_prompt("generate_voiceover", "system", lang="zh")
+    # prompt 语言跟随运行语言(2026-12-20 前写死 ``lang="zh"``,英文版提示词永不加载)。
+    sys_p = render_prompt("generate_voiceover", "system", lang=lang)
     user_p = render_prompt(
         "generate_voiceover",
         "user",
-        lang="zh",
+        lang=lang,
         provider_name=provider_name,
         user_request=str(user_request or ""),
         schema_text=json.dumps(schema, ensure_ascii=False, indent=2),
@@ -239,6 +241,7 @@ def generate_voiceover(
     group_scripts: list[dict[str, Any]],
     output_dir: Path,
     user_request: str = "",
+    lang: str = "zh",
     provider_name: str = DEFAULT_TTS_PROVIDER,
     tts_client: Optional[TTSClient] = None,
     llm_client: Optional[LLMClient] = None,
@@ -250,6 +253,7 @@ def generate_voiceover(
             每个 dict 至少含 ``group_id`` + ``narration``(原始文案)。
         output_dir: 写 wav 的目录(由节点壳子传入 ``<outputs_root>/storyline``)。
         user_request: 用户要求(音色 / 性别 / 语速偏好)。
+        lang: prompt 语言(``"zh"`` / ``"en"``);节点层传 ``storyline_targets.lang``。
         provider_name: TTS 供应商名(``minimax`` / ``bytedance`` / ``302``)。
         tts_client: 注入位;None 时用 ``tts_runner.get_default_tts_client()``
             (默认 ``StubTTSClient``)。
@@ -304,7 +308,6 @@ def generate_voiceover(
             name="stub",
             description="unknown provider fallback",
             default_base_url="",
-            env_var_overrides={},
             params_schema={},
             env_key_prefix="",
         )
@@ -315,6 +318,7 @@ def generate_voiceover(
         provider_cfg=provider_cfg,
         user_request=user_request,
         client=llm_client,
+        lang=lang,
     )
 
     # 2. 选 TTS client(默认 stub)

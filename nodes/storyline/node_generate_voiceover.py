@@ -6,7 +6,8 @@
 
 输入:
 - ``storyline_script_artifact`` (JSON 路径,含 ``group_scripts`` 数组)
-- ``storyline_targets.voiceover_request`` (用户对音色的要求)
+- ``storyline_targets.user_request`` (用户要求;LLM 从中推断音色/语速)
+- ``storyline_targets.lang`` (prompt 语言,zh / en;2026-12-20 起跟随运行语言)
 
 输出:
 - ``storyline_voiceover_artifact`` (JSON 路径,供 plan_timeline_pro 读)
@@ -21,7 +22,12 @@ from pathlib import Path
 from state import WorkflowState
 from storyline.contract import StorylineErrorCode
 from storyline_capabilities.generate_voiceover import generate_voiceover
-from nodes.storyline._common import append_status_tag, _resolve_outputs_root, extract_user_request
+from nodes.storyline._common import (
+    append_status_tag,
+    _resolve_outputs_root,
+    extract_user_request,
+    resolve_lang,
+)
 from nodes.storyline._tts_adapter import install_tts_client_from_env
 
 logger = logging.getLogger(__name__)
@@ -80,7 +86,7 @@ def storyline_generate_voiceover_node(state: WorkflowState) -> dict:
     group_scripts: list[dict] = []
     if isinstance(script_doc, dict):
         group_scripts = list(script_doc.get("group_scripts") or [])
-    user_request = extract_user_request(state, "voiceover_request", "tts_request", "user_request")
+    user_request = extract_user_request(state)
 
     if not group_scripts:
         # 没有脚本:返回最小空 artifact 满足 join_storyline mapper 兼容;
@@ -108,6 +114,7 @@ def storyline_generate_voiceover_node(state: WorkflowState) -> dict:
             group_scripts=group_scripts,
             output_dir=out_dir,
             user_request=user_request,
+            lang=resolve_lang(state),
         )
     except Exception as e:  # noqa: BLE001
         return {

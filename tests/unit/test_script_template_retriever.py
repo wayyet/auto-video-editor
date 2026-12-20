@@ -139,6 +139,36 @@ def test_recommend_no_match_no_random_fallback() -> None:
     assert "no_match" in (r["fallback_reason"] or "")
 
 
+def test_zero_score_entries_are_dropped() -> None:
+    """2026-12-20(文档 9.3 序号 16):零分条目(与检索词无词重叠)不进入候选。"""
+    entries = [
+        _entry("a_v1", "旅行记录", ("Travel",), content="旅行正文"),
+        _entry("b_v1", "产品测评", ("Tech",), content="测评正文"),
+    ]
+    # 完全无重叠 → 空列表
+    assert KeywordTemplateRetriever().retrieve(entries, "zzz qq", top_k=10) == []
+    # 有重叠 → 只返回有词重叠的条目(零分的 b_v1 不再垫底出现)
+    ranked = KeywordTemplateRetriever().retrieve(entries, "旅行", top_k=10)
+    assert [e.template_id for e, _ in ranked] == ["a_v1"]
+    assert all(score > 0 for _, score in ranked)
+
+
+def test_recommend_no_overlap_query_is_no_match() -> None:
+    """检索词非空但与模板无词重叠 → no_match,不再按 template_id 兜底选中不相关模板。"""
+    entries = [
+        _entry("daily_vlog_zh_v1", "日常生活记录", ("Life",), content="日常正文"),
+        _entry("travel_story_zh_v1", "旅行记录", ("Travel",), content="旅行正文"),
+    ]
+    r = recommend_script_template(
+        query="zzz qq",
+        catalog=LoadedCatalog(entries=entries, warnings=[], fingerprint="x"),
+    )
+    assert r["status"] == "no_match"
+    assert r["template_id"] is None and r["candidates"] == []
+    assert r["selected_template_content"] is None
+    assert "no_match" in (r["fallback_reason"] or "")
+
+
 def test_recommend_unavailable_when_catalog_empty() -> None:
     r = recommend_script_template(
         query="任何查询",

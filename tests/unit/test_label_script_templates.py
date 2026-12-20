@@ -133,3 +133,81 @@ def test_stale_meta_entry_removed_on_apply(tmp_path: Path, monkeypatch: pytest.M
     assert rc == 0
     after = json.loads((root / "meta.json").read_text(encoding="utf-8"))
     assert [e["template_id"] for e in after["templates"]] == ["demo_zh_v1"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-20 第16期(文档 9.3 序号 17):--only 只重标点名模板;description 上限 30 字
+# ---------------------------------------------------------------------------
+def _patch_client(monkeypatch: pytest.MonkeyPatch, client: object) -> None:
+    """替换脚本模块里的 get_default_client(label 脚本在调用时按模块全局名解析)。"""
+    import scripts.label_script_templates as mod
+
+    monkeypatch.setattr(mod, "get_default_client", lambda: client)
+
+
+class _CountingRealClient:
+    """非 Stub 的最小 client:记录 user_prompt 并返回固定标注 JSON。"""
+
+    def __init__(self, description: str, tags: list[str]) -> None:
+        self.description = description
+        self.tags = tags
+        self.calls: list[str] = []
+
+    def chat(self, *, user_prompt: str, **_kw) -> str:
+        self.calls.append(user_prompt)
+        return json.dumps(
+            {"description": self.description, "tags": self.tags}, ensure_ascii=False
+        )
+
+
+def test_only_relabels_just_the_named_template(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--only 点名的模板强制重标(版本 +1);其余模板内容未变 → 复用旧标注,不调 LLM。"""
+    root = _make_lib(tmp_path, {"demo_zh.txt": "正文甲", "other_zh.txt": "正文乙"})
+    before = {
+        it["path"]: it
+        for it in json.loads((root / "meta.json").read_text(encoding="utf-8"))["templates"]
+    }
+    client = _CountingRealClient("全新描述", ["Travel"])
+    _patch_client(monkeypatch, client)
+
+    rc = _run(monkeypatch, root, "--apply", "--only", "other_zh.txt")
+    assert rc == 0
+    assert len(client.calls) == 1 and "正文乙" in client.calls[0]
+
+    after = {
+        it["path"]: it
+        for it in json.loads((root / "meta.json").read_text(encoding="utf-8"))["templates"]
+    }
+    relabeled = after["templates/other_zh.txt"]
+    assert relabeled["template_id"] == "other_zh_v2" and relabeled["version"] == 2
+    assert relabeled["description"] == "全新描述" and relabeled["tags"] == ["Travel"]
+    assert relabeled["content_sha256"] == hashlib.sha256("正文乙".encode()).hexdigest()
+    assert after["templates/demo_zh.txt"] == before["templates/demo_zh.txt"]
+
+
+def test_only_with_unknown_filename_fails_closed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """--only 写错文件名 → 退出码 1 并列出可用文件名;meta.json 零写入。"""
+    root = _make_lib(tmp_path, {"demo_zh.txt": "正文甲"})
+    before = (root / "meta.json").read_text(encoding="utf-8")
+
+    rc = _run(monkeypatch, root, "--apply", "--only", "nope_zh.txt")
+    assert rc == 1
+    err = capsys.readouterr().err
+    assert "--only" in err and "nope_zh.txt" in err and "demo_zh.txt" in err
+    assert (root / "meta.json").read_text(encoding="utf-8") == before
+
+
+def test_description_limit_is_30_chars(monkeypatch: pytest.MonkeyPatch) -> None:
+    """校验上限与标注提示词口径(不超过 30 字)一致,不再放宽到 40。"""
+    from scripts.label_script_templates import DESCRIPTION_MAX_CHARS, _llm_label
+
+    assert DESCRIPTION_MAX_CHARS == 30
+    _patch_client(monkeypatch, _CountingRealClient("字" * 31, ["Life"]))
+    with pytest.raises(RuntimeError, match="description 不合规"):
+        _llm_label("正文")
+    _patch_client(monkeypatch, _CountingRealClient("字" * 30, ["Life"]))
+    assert _llm_label("正文") == ("字" * 30, ["Life"])

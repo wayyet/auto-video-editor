@@ -16,7 +16,6 @@ providers:
     description: "剪映朗读音色(字节 SAMI 云端;TTS_BACKEND=jianying 适配器同口径,2026-11-14)。voice 可传中文名或 speaker_id,全量音色表见 jy_common/jianying_tts_speakers.csv;解析不了回落默认 清亮男声"
     default_base_url: "wss://sami.bytedance.com/internal/api/v2/ws"
     env_key_prefix: "TTS_JIANYING_"
-    env_var_overrides: {}
     params_schema:
       voice:
         type: "string"
@@ -42,9 +41,6 @@ providers:
     description: "默认供应商(plan §5 阶段 4 决策 1)"
     default_base_url: "https://api.minimax.chat"
     env_key_prefix: "TTS_MINIMAX_"
-    env_var_overrides:
-      api_key: "TTS_MINIMAX_API_KEY"
-      base_url: "TTS_MINIMAX_BASE_URL"
     params_schema:
       model:
         type: "string"
@@ -70,11 +66,6 @@ providers:
     description: "字节火山 TTS"
     default_base_url: "https://openspeech.bytedance.com"
     env_key_prefix: "TTS_BYTEDANCE_"
-    env_var_overrides:
-      access_token: "TTS_BYTEDANCE_ACCESS_TOKEN"
-      appid: "TTS_BYTEDANCE_APPID"
-      uid: "TTS_BYTEDANCE_UID"
-      cluster: "TTS_BYTEDANCE_CLUSTER"
     params_schema:
       voice_type:
         type: "string"
@@ -91,9 +82,6 @@ providers:
     description: "302.ai 中转"
     default_base_url: "https://api.302.ai"
     env_key_prefix: "TTS_302_"
-    env_var_overrides:
-      api_key: "TTS_302_API_KEY"
-      base_url: "TTS_302_BASE_URL"
     params_schema:
       model:
         type: "string"
@@ -101,16 +89,3 @@ providers:
       voice:
         type: "string"
         enum: ["female-shaonv-jingpin"]
-
-
-# 全局开关
-default_provider: "minimax"
-fallback_provider: "minimax"
-
-# 单段 TTS 超时(秒);超过即视为失败,节点写 error_log
-per_segment_timeout_s: 30
-
-# API Key 缺失时的策略:
-# - "stub" → 写最小 wav 占位(无声 0.5s),duration 用字符数估算,error_log 不报红
-# - "error" → 节点写 TOOL_NOT_FOUND,下游跳过(用于 strict 模式)
-on_missing_key: "stub"

@@ -12,7 +12,7 @@
 输入:
 - ``storyline_groups_artifact``(分组主题,参与检索 query)
 - ``storyline_understanding_artifact``(``overall``,参与检索 query)
-- 用户要求字段(script_request / style_request / user_request)
+- 用户要求字段(script_request / user_request)
 - ``resolve_lang``(中英文模板隔离)
 
 输出:
@@ -75,7 +75,7 @@ def storyline_script_template_recommendation_node(
             str(g.get("theme") or "") for g in groups if isinstance(g, dict)
         ]
         user_request = extract_user_request(
-            state, "script_request", "style_request", "user_request"
+            state, "script_request", "user_request"
         )
         language = resolve_lang(state)
         query = build_template_query(

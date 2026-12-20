@@ -377,11 +377,13 @@ def resolve_lang(state: WorkflowState, default: str = "zh") -> str:
 def extract_user_request(state: WorkflowState, *keys: str) -> str:
     """从 ``storyline_targets`` 取用户要求,按 ``keys`` 顺序回退。
 
-    ``keys`` 省略时依次尝试 ``user_request`` / ``script_request`` /
-    ``style_request``。取不到返回空串(调用方会填中性默认文案)。
+    ``keys`` 省略时依次尝试 ``user_request`` / ``script_request``(创建台
+    ``web/console_state.py`` 实际写入的两个键,同值)。取不到返回空串
+    (调用方会填中性默认文案)。各节点的专用键(``style_request`` /
+    ``voiceover_request`` / ``bgm_request`` 等)全仓库无写入方,2026-12-20 删除。
     """
     if not keys:
-        keys = ("user_request", "script_request", "style_request")
+        keys = ("user_request", "script_request")
     targets = state.get("storyline_targets") or {}
     if not isinstance(targets, dict):
         return ""

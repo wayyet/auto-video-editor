@@ -101,7 +101,8 @@ def _parse_bgm_meta_yaml(path: Path) -> dict[str, Any]:
     out: dict[str, Any] = {
         "library": [],
         "default_match": {},
-        "matching": {"llm_assist": True, "max_candidates_for_llm": 10},
+        # (历史:曾有 ``llm_assist`` 开关,只被解析和透传、从不参与判断,2026-12-20 删除)
+        "matching": {"max_candidates_for_llm": 10},
     }
 
     # 解析 library 列表(只识别顶层缩进块,不深入 nested dict)
@@ -157,9 +158,6 @@ def _parse_bgm_meta_yaml(path: Path) -> dict[str, Any]:
             out["default_match"]["bgm_id"] = bgm_id_m.group(1)
 
     # matching:
-    llm_m = re.search(r"llm_assist:\s*(\w+)", text)
-    if llm_m:
-        out["matching"]["llm_assist"] = llm_m.group(1).lower() == "true"
     n_m = re.search(r"max_candidates_for_llm:\s*(\d+)", text)
     if n_m:
         out["matching"]["max_candidates_for_llm"] = int(n_m.group(1))

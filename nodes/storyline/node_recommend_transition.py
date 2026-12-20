@@ -41,9 +41,7 @@ def storyline_recommend_transition_node(state: WorkflowState) -> dict:
             groups=groups,
             bgm_selection=bgm_selection,
             lang=resolve_lang(state),
-            user_request=extract_user_request(
-                state, "transition_request", "user_request"
-            ),
+            user_request=extract_user_request(state),
         )
     except Exception as e:  # noqa: BLE001
         return {

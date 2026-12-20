@@ -6,7 +6,8 @@
 输入:
 - ``storyline_groups_artifact`` (JSON 路径,含 ``groups`` 数组)
 - ``storyline_script_artifact`` (JSON 路径,含 ``group_scripts`` 数组)
-- ``storyline_targets.bgm_request`` (用户对 BGM 的要求,可空)
+- ``storyline_targets.user_request`` (用户要求;LLM 据此选曲,可空)
+- ``storyline_targets.lang`` (prompt 语言,zh / en;2026-12-20 起跟随运行语言)
 - ``storyline_voiceover_artifact`` (2026-11-13 边审计阶段1 任务B:聚合各段
   ``duration`` 为总时长传给 ``select_bgm``,作为配乐时长覆盖偏好的真实依据;
   artifact 缺失/解析失败按 0 容缺省,BGM 不因配音失败陪葬)
@@ -28,6 +29,7 @@ from nodes.storyline._common import (
     append_status_tag,
     _resolve_outputs_root,
     extract_user_request,
+    resolve_lang,
 )
 
 logger = logging.getLogger(__name__)
@@ -83,7 +85,7 @@ def _read_voiceover_total_ms(state: WorkflowState) -> int:
 def storyline_select_bgm_node(state: WorkflowState) -> dict:
     groups = _read_groups(state)
     scripts = _read_script(state)
-    user_request = extract_user_request(state, "bgm_request", "music_request", "user_request")
+    user_request = extract_user_request(state)
 
     narration_text = "\n".join(
         (g.get("narration") or "").strip() for g in scripts if g.get("narration")
@@ -96,6 +98,7 @@ def storyline_select_bgm_node(state: WorkflowState) -> dict:
             groups=groups,
             narration_text=narration_text,
             voiceover_total_ms=voiceover_total_ms,
+            lang=resolve_lang(state),
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(f"select_bgm capability exception: {e!r}")

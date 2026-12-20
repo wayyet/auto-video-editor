@@ -178,12 +178,16 @@ def read_wav_duration_ms(path: Path) -> int:
 # ---------------------------------------------------------------------------
 @dataclass
 class TTSProviderConfig:
-    """从 ``tts_ref.yaml`` 解析出来的供应商配置。"""
+    """从 ``tts_ref.yaml`` 解析出来的供应商配置。
+
+    (历史:曾有 ``env_var_overrides`` 字段,但加载器从未解析过它、恒为空字典、
+    也无读取方;随 ``tts_ref.yaml`` 的同名键与文件末尾全局开关一并于 2026-12-20 删除。
+    实际默认供应商由环境变量 ``STORYLINE_TTS_PROVIDER`` 决定。)
+    """
 
     name: str
     description: str
     default_base_url: str
-    env_var_overrides: dict[str, str]
     params_schema: dict[str, Any]
     env_key_prefix: str
 
@@ -268,13 +272,9 @@ def load_tts_providers(yaml_path: Path) -> dict[str, TTSProviderConfig]:
     # 仅支持本地化 YAML 形状,不再扩展到通用 YAML。
     blocks = re.split(r"^  (\w+):\s*$", text, flags=re.MULTILINE)
     # blocks: [pre, name1, body1, name2, body2, ...]
-    pre = blocks[0]
-    default_provider_match = re.search(
-        r'^default_provider:\s*"([^"]+)"', pre, flags=re.MULTILINE
-    )
-    default_provider = (
-        default_provider_match.group(1) if default_provider_match else "minimax"
-    )
+    # ``pre``(文件头注释 + ``providers:``)不再携带任何配置:末尾全局键
+    # default_provider / fallback_provider / per_segment_timeout_s / on_missing_key
+    # 从未被使用,2026-12-20 已从 tts_ref.yaml 删除。
 
     for i in range(1, len(blocks), 2):
         name = blocks[i].strip()
@@ -286,7 +286,6 @@ def load_tts_providers(yaml_path: Path) -> dict[str, TTSProviderConfig]:
             name=name,
             description=desc_m.group(1) if desc_m else "",
             default_base_url=url_m.group(1) if url_m else "",
-            env_var_overrides={},        # 简化:暂不解析(单测不需要)
             params_schema=_parse_params_schema(body, provider_name=name),
             env_key_prefix=prefix_m.group(1) if prefix_m else "",
         )

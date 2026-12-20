@@ -2,7 +2,7 @@
 
 验证目标:旧聊天运行时 Loader ``open_storyline.utils.prompts`` 已随
 ``src/open_storyline/`` 删除,项目收敛为唯一 Loader
-``storyline_capabilities.prompts``(数据目录 ``prompts/tasks/``,48 份模板)。
+``storyline_capabilities.prompts``(数据目录 ``prompts/tasks/``,40 份模板)。
 重构前的双 Loader golden 基线已按单口径重录
 (``scripts/capture_prompt_golden.py``),本测试逐文件复算比对,
 并钉住保留 Loader 的现行语义契约(不得改变):
@@ -56,7 +56,9 @@ def test_golden_manifest_shape(golden: dict) -> None:
     # 2026-11-08 B1 ASR 移除:prompts/tasks/speech_rough_cut/ 2 份模板删除,48 → 46
     # 2026-11-19 第八期:重录 golden(6→4 份此前新增模板未重录的存量滞后一并
     # 收口,46 → 50);count 改为与 golden 自描述一致,防再次漂移
-    assert golden["meta"]["file_count"] == len(golden["files"]) == 50
+    # 2026-12-20 第16期(文档 9.3 序号 20):删除 10 份无运行时调用方的提示词
+    # (generate_title 4 / instruction 2 / scripts 4),50 → 40
+    assert golden["meta"]["file_count"] == len(golden["files"]) == 40
 
 
 def test_shared_resource_files_unchanged(golden: dict) -> None:

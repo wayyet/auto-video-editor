@@ -8,7 +8,7 @@ Your task is to use the user-provided **[user_request]** (core theme), **[style]
 
 # Input Data
 
-The input consists of four parts:
+The input consists of six parts:
 
 1. **[user_request]**: The video’s core theme or the creator’s reflection.
 2. **[overall]**: An overall narrative summary of all the user’s assets.

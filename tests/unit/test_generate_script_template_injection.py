@@ -4,17 +4,26 @@
 - 能力层:模板正文真实进入 user prompt(验收标准)、trace 注入证据、
   空模板占位语、注入纪律文案;
 - 节点层:模板 artifact 读取与 template_ref 组装(applied/reason)、
-  custom_script 优先、artifact 缺失/状态异常降级、script.json 可追溯。
+  artifact 缺失/状态异常降级、script.json 可追溯;
+- 2026-12-20 第16期(文档 9.3 序号 1/6/19):成片目标时长下传、已删除的
+  ``custom_script`` 读取不再生效、预留用户要求键不再参与回退。
 """
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
 
+from config import DEFAULT_TARGET_DURATION_MS
 import nodes.storyline.node_generate_script as gs_node_mod
 from storyline_capabilities.generate_script import generate_script
+from storyline_capabilities.prompts import (
+    load_prompt,
+    render_prompt,
+    unresolved_placeholders,
+)
 
 _REPLY = json.dumps(
     {
@@ -76,6 +85,54 @@ def test_template_discipline_in_system_prompt() -> None:
     sys_prompt = client.calls[0]["system_prompt"]
     assert "[script_template]" in sys_prompt
     assert "严禁把模板中出现的人名" in sys_prompt
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-20 第16期(文档 9.3 序号 3/4/5):② 提示词自身的表述对齐
+# ---------------------------------------------------------------------------
+_SEGMENT_NAMES = (
+    "[user_request]",
+    "[style]",
+    "[overall]",
+    "[group_infos]",
+    "[web_research]",
+    "[script_template]",
+)
+
+
+def test_system_and_user_prompts_use_same_segment_names() -> None:
+    """user 模板各段带 system 的方括号段名(模型不必自行对应),且占位符全部可渲染。"""
+    for lang in ("zh", "en"):
+        client = _CaptureClient()
+        generate_script(groups=_GROUPS, lang=lang, client=client)
+        user_prompt = client.calls[0]["user_prompt"]
+        for name in _SEGMENT_NAMES:
+            assert name in user_prompt, (lang, name)
+        rendered = render_prompt(
+            "generate_script",
+            "user",
+            lang=lang,
+            user_request="u",
+            overall="o",
+            groups="g",
+            web_research="w",
+            script_template="t",
+        )
+        assert unresolved_placeholders(rendered) == []
+
+
+def test_input_count_wording_and_duration_field_match_code() -> None:
+    """「N 部分」与实际列出的 6 项一致;提示词不再出现代码不读取的 duration 字段。"""
+    zh = load_prompt("generate_script", "system", lang="zh")
+    en = load_prompt("generate_script", "system", lang="en")
+    assert "输入数据包含六部分" in zh and "三部分" not in zh
+    assert "consists of six parts" in en and "four parts" not in en
+    # 实际列出的条目数(1.~6.)确为 6
+    for text in (zh, en):
+        listed = [ln for ln in text.splitlines() if re.match(r"^\d\. \*\*\[", ln)]
+        assert len(listed) == 6
+    assert "duration" not in zh
+    assert "duration" not in en
 
 
 # ---------------------------------------------------------------------------
@@ -169,10 +226,11 @@ def test_node_injects_template_and_writes_template_ref(
     assert trace["template_ref"]["applied"] is True
 
 
-def test_node_custom_script_overrides_template(
+def test_node_ignores_removed_custom_script_key(
     tmp_path: Path, capture_capability: list[dict]
 ) -> None:
-    """用户显式提供 custom_script → 跳过模板(设计文档 §1.3 任务8)。"""
+    """2026-12-20(文档 9.3 序号 6):``custom_script`` 全仓库无写入方,读取分支已删 ——
+    state 里即使残留该键也不再生效,模板照常注入。"""
     plan = _write_template_plan(
         tmp_path,
         {
@@ -187,10 +245,44 @@ def test_node_custom_script_overrides_template(
         tmp_path, storyline_script_template_artifact=plan, custom_script="手写文案"
     )
     out = gs_node_mod.storyline_generate_script_node(st)
-    assert capture_capability[0]["script_template"] == ""  # 不注入
+    assert capture_capability[0]["script_template"] == "模板正文"  # 照常注入
     script = json.loads(Path(out["storyline_script_artifact"]).read_text(encoding="utf-8"))
-    assert script["template_ref"]["applied"] is False
-    assert script["template_ref"]["reason"] == "custom_script_override"
+    assert script["template_ref"]["applied"] is True
+    assert script["template_ref"]["reason"] is None
+
+
+def test_node_passes_target_duration_ms_to_capability(
+    tmp_path: Path, capture_capability: list[dict]
+) -> None:
+    """2026-12-20(文档 9.3 序号 1):每组 script_chars_budget 按成片目标总时长均摊,
+    节点层把 ``storyline_targets.target_duration_ms`` 下传给能力层。"""
+    gs_node_mod.storyline_generate_script_node(
+        _base_state(
+            tmp_path,
+            storyline_targets={"script_request": "日常记录", "target_duration_ms": 60000},
+        )
+    )
+    assert capture_capability[0]["target_duration_ms"] == 60000
+    # 缺省 → config.DEFAULT_TARGET_DURATION_MS(与 qa_gate / 时间线规划同口径)
+    gs_node_mod.storyline_generate_script_node(_base_state(tmp_path))
+    assert capture_capability[1]["target_duration_ms"] == DEFAULT_TARGET_DURATION_MS
+
+
+def test_node_user_request_ignores_reserved_keys(
+    tmp_path: Path, capture_capability: list[dict]
+) -> None:
+    """2026-12-20(文档 9.3 序号 19):``style_request`` 等专用键无写入方,不再参与回退。"""
+    gs_node_mod.storyline_generate_script_node(
+        _base_state(tmp_path, storyline_targets={"style_request": "文艺抒情"})
+    )
+    assert capture_capability[0]["user_request"] == ""
+    gs_node_mod.storyline_generate_script_node(
+        _base_state(
+            tmp_path,
+            storyline_targets={"script_request": "日常记录", "user_request": "同值"},
+        )
+    )
+    assert capture_capability[1]["user_request"] == "日常记录"
 
 
 def test_node_without_template_artifact_degrades(

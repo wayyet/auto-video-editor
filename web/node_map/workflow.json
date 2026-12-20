@@ -2,7 +2,7 @@
   "workflow_meta": {
     "id": "storyline_subflow",
     "name": "Storyline Subflow (auto pipeline)",
-      "description": "Storyline 子流程静态快照。2026-11-14 依赖约简阶段1 已同步当前 graph.py 的 17 节点拓扑(单源链 GV→SB→RTR→GAT / PTP 两源 fan-in / 条件路由 / QA 重试回路);仅为示意,权威接线以 graph.py 与 tests 为准。本文件无 edges 数组:连接由 dependencies(数据来源,屏障即全部源)与 next_nodes(下游,含条件出口)双向表达。"
+      "description": "Storyline 子流程静态快照。2026-11-14 依赖约简阶段1 已同步当前 graph.py 的 17 节点拓扑(单源链 GV→SB→RTR→GAT / PTP 两源 fan-in / 条件路由 / QA 重试回路);2026-12-20 补入 storyline_login_gate / storyline_web_topic_join 两节点,并把 generate_script 的屏障源修正为 web_topic_join(第14期 Rev.2 建图现状);仅为示意,权威接线以 graph.py 与 tests 为准。本文件无 edges 数组:连接由 dependencies(数据来源,屏障即全部源)与 next_nodes(下游,含条件出口)双向表达。"
   },
   "nodes": [
     {
@@ -179,7 +179,7 @@
       ],
       "next_nodes": [
         "storyline_script_template_recommendation",
-        "storyline_search_web_topic"
+        "storyline_login_gate"
       ],
       "input_schema": [
         {
@@ -209,11 +209,26 @@
       ]
     },
     {
+      "id": "storyline_login_gate",
+      "name": "Login Gate",
+      "kind": "storyline_login_gate",
+      "pro": false,
+      "description": "登录态人工确认(第14期 Rev.2):中文检索前的 fail-closed 人工关卡;预检未通过/无法判定时 interrupt 等待人工确认。条件出口:复核通过 → search_web_topic;等待/复核中 → 留在本节点继续挂起;取消或配置错误 → 显式终态(END)。每轮必经:group_clips → 本节点。",
+      "dependencies": [
+        "storyline_group_clips"
+      ],
+      "next_nodes": [
+        "storyline_search_web_topic"
+      ],
+      "input_schema": [],
+      "output_schema": []
+    },
+    {
       "id": "storyline_script_template_recommendation",
       "name": "Recommend Script Template",
       "kind": "storyline_script_template_recommendation",
       "pro": false,
-      "description": "Recommend/select a copywriting template based on material content and user's requirements. 2026-11-14 依赖约简阶段5:文案生成的主链前置节点,与检索节点并行 fan-out;经 [template_recommendation, search_web_topic]→generate_script 双源屏障汇入文案(原出口条件路由已删)。",
+      "description": "Recommend/select a copywriting template based on material content and user's requirements. 2026-11-14 依赖约简阶段5:文案生成的主链前置节点,与检索节点并行 fan-out;经 web_topic_join 与模板推荐组成 [template_recommendation, web_topic_join]→generate_script 双源屏障汇入文案(原出口条件路由已删)。",
       "dependencies": [
         "storyline_group_clips"
       ],
@@ -258,9 +273,25 @@
       "name": "Search Web Topic",
       "kind": "storyline_search_web_topic",
       "pro": false,
-      "description": "Web topic retrieval (2026-11-14 依赖约简阶段5:每轮必跑,与模板推荐并行 fan-out,经 [template_recommendation, search_web_topic]→generate_script 双源屏障汇入;历史:2026-11-10 前置化为条件路由节点)。检索开关关闭或检索词为空时节点内部软跳过(只落 skipped 标签,不发网络请求、不写产物);检索词 = 手动 query + 画面概述首句 + 分组主题自动构造;结果软降级,失败不阻断文案。",
+      "description": "Web topic retrieval (2026-11-14 依赖约简阶段5:每轮必跑,与模板推荐并行 fan-out,经 web_topic_join 与模板推荐组成双源屏障汇入 generate_script(第14期 Rev.2:本节点由 storyline_login_gate 放行,gate 异常时有界回 gate);历史:2026-11-10 前置化为条件路由节点)。检索开关关闭或检索词为空时节点内部软跳过(只落 skipped 标签,不发网络请求、不写产物);检索词 = 手动 query + 画面概述首句 + 分组主题自动构造;结果软降级,失败不阻断文案。",
       "dependencies": [
-        "storyline_group_clips"
+        "storyline_login_gate"
+      ],
+      "next_nodes": [
+        "storyline_web_topic_join",
+        "storyline_login_gate"
+      ],
+      "input_schema": [],
+      "output_schema": []
+    },
+    {
+      "id": "storyline_web_topic_join",
+      "name": "Web Topic Join",
+      "kind": "storyline_web_topic_join",
+      "pro": false,
+      "description": "中文检索屏障汇合(第14期 Rev.2):只做屏障汇聚与留痕(不重复检索、不写产物);与模板推荐组成 [script_template_recommendation, web_topic_join] 双源屏障汇入 generate_script。gate 取消/配置错误/未通过时不会到达本节点。",
+      "dependencies": [
+        "storyline_search_web_topic"
       ],
       "next_nodes": [
         "storyline_generate_script"
@@ -273,10 +304,10 @@
       "name": "Generate Script",
       "kind": "storyline_generate_script",
       "pro": false,
-      "description": "Generate script/subtitles for each group; supports passing a custom_script override. 入边 = [模板推荐, 网页检索] 双源屏障(2026-11-14 依赖约简阶段5:两分支并行 fan-out 后汇入,原条件路由删除);fan-out 派生配音、文字推荐(2026-11-14 依赖约简:BGM 与时间线不再把文案列为直接屏障来源,由配音/转场/文字链传递保证)。",
+      "description": "Generate script/subtitles for each group. 入边 = [模板推荐, web_topic_join] 双源屏障(第14期 Rev.2:屏障源由 search_web_topic 改为 web_topic_join;2026-11-14 依赖约简阶段5:两分支并行 fan-out 后汇入,原条件路由删除);fan-out 派生配音、文字推荐(2026-11-14 依赖约简:BGM 与时间线不再把文案列为直接屏障来源,由配音/转场/文字链传递保证)。",
       "dependencies": [
         "storyline_script_template_recommendation",
-        "storyline_search_web_topic"
+        "storyline_web_topic_join"
       ],
       "next_nodes": [
         "storyline_generate_voiceover",
@@ -299,12 +330,6 @@
           "type": "String",
           "description": "User's requirements for the script.",
           "default": ""
-        },
-        {
-          "name": "custom_script",
-          "type": "Dict[String,Any]",
-          "description": "If user has specific character-level editing requirements for script/title, pass the edited custom script and title through this parameter. Format should be based on the original script generation output format but with the subtitle_units field removed. In this case, mode must use `auto`, other modes are prohibited.",
-          "default": {}
         }
       ],
       "output_schema": [

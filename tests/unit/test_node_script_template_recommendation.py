@@ -148,11 +148,44 @@ def test_template_content_braces_neutralized(tmp_path: Path, monkeypatch: pytest
         "load_template_catalog",
         lambda *a, **k: LoadedCatalog(entries=[entry], warnings=[], fingerprint="x"),
     )
-    out = storyline_script_template_recommendation_node(_state(tmp_path))
+    # 2026-12-20 起零分条目不再兜底(文档 9.3 序号 16):检索词必须与该模板有词重叠,
+    # 否则判 no_match —— 本用例验证的是花括号中和,故用与描述重叠的用户要求。
+    out = storyline_script_template_recommendation_node(
+        _state(tmp_path, storyline_targets={"script_request": "含花括号的模板"})
+    )
     doc = json.loads(Path(out["storyline_script_template_artifact"]).read_text(encoding="utf-8"))
     assert doc["status"] == "ok"
+    assert doc["template_id"] == "evil_v1"
     assert "{" not in doc["selected_template_content"] and "}" not in doc["selected_template_content"]
     assert "(evil: 1)" in doc["selected_template_content"]
+
+
+def test_no_overlap_query_is_no_match_at_node_level(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """2026-12-20(文档 9.3 序号 16):检索词非空但与模板无词重叠 → no_match(不按 template_id 兜底),
+    节点照常返回固定标签,产物不注入正文。"""
+    entry = TemplateEntry(
+        template_id="only_v1",
+        rel_path="templates/only.txt",
+        language="zh",
+        description="旅行叙事",
+        tags=("Travel",),
+        content_sha256="0" * 64,
+        version=1,
+        enabled=True,
+        content="旅行正文",
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "load_template_catalog",
+        lambda *a, **k: LoadedCatalog(entries=[entry], warnings=[], fingerprint="x"),
+    )
+    out = storyline_script_template_recommendation_node(
+        _state(tmp_path, storyline_targets={"script_request": "zzz qq"})
+    )
+    doc = json.loads(Path(out["storyline_script_template_artifact"]).read_text(encoding="utf-8"))
+    assert doc["status"] == "no_match"
+    assert doc["template_id"] is None and doc["selected_template_content"] is None
+    assert out["status_log"] == [_DONE_TAG]
 
 
 def test_old_checkpoint_without_optional_fields_still_works(tmp_path: Path) -> None:

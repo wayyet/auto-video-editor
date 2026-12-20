@@ -4,7 +4,7 @@
 ``select_bgm()`` 可直接消费的外层契约::
 
     {"library": [...], "default_match": {"bgm_id": ...},
-     "matching": {"llm_assist": True, "max_candidates_for_llm": 10}}
+     "matching": {"max_candidates_for_llm": 10}}
 
 设计纪律(修订执行计划 §4.1/§4.2):
 1. **索引与代码分离** —— 默认索引在 ``runtime/jianying_music_library.local.jsonl``
@@ -37,7 +37,6 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 
 #: matching 段常量(与 bgm_meta_ref.yaml 的行为开关保持同一口径)
 _DEFAULT_MATCHING: dict[str, Any] = {
-    "llm_assist": True,
     "max_candidates_for_llm": 10,
 }
 

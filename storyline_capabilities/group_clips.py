@@ -89,7 +89,6 @@ def group_clips(
                 "type": "object",
                 "properties": {
                     "themes": {"type": "array"},
-                    "voiceover_hints": {"type": "array"},
                 },
             },
             client=client,
@@ -98,12 +97,10 @@ def group_clips(
         llm_obj = {}
 
     themes = list(llm_obj.get("themes") or [])
-    voiceover_hints = list(llm_obj.get("voiceover_hints") or [])
 
     groups: list[dict[str, Any]] = []
     for g_idx, g in enumerate(raw_groups):
         theme = themes[g_idx] if g_idx < len(themes) else ""
-        hint = voiceover_hints[g_idx] if g_idx < len(voiceover_hints) else ""
         # 计算 group 的时间跨度(从第一个 clip 的 source_in_ms / source_out_ms)
         first_in = g[0].get("source_in_ms", 0)
         last_out = g[-1].get("source_out_ms", 0)
@@ -120,7 +117,6 @@ def group_clips(
                 ],
                 "captions": [c.get("caption") for c in g],
                 "theme": str(theme),
-                "voiceover_hint": str(hint),
                 "start_ms": first_in,
                 "end_ms": last_out,
             }

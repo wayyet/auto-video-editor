@@ -10,6 +10,7 @@ from storyline_capabilities.vlm_client import (
     LLMClient,
     StubLLMClient,
     chat_json,
+    get_default_client,
     parse_json_loose,
 )
 from storyline_capabilities.prompts import render_prompt
@@ -51,11 +52,15 @@ def recommend_text(
                 ...
             ],
             "default": {...},
+            "method": "llm" | "stub" | "fallback" | "no_input",
         }
 
     阶段 3 默认实现:不调 LLM 也能给一个最小可用 stub
     (``{"font_zh": "SourceHanSansCN-Bold.otf", "font_en": "Roboto-Bold.ttf",
     "size": 24, "position": "bottom"}``)。
+
+    ``method``:Stub 客户端一律如实标 ``stub``;真实客户端解析出非空 JSON 标
+    ``llm``,否则(调用异常 / 解析失败 / 空对象)标 ``fallback``。
     """
     default = {
         "font_zh": "SourceHanSansCN-Bold.otf",
@@ -120,10 +125,22 @@ def recommend_text(
             item = {"group_id": g.get("group_id"), **default}
         items.append(item)
 
+    # ---- method 判别:stub 一律如实标注(与 recommend_transition 同口径) ----
+    # 旧实现 ``"llm" if obj else "fallback"``:StubLLMClient 按 schema 返回
+    # ``{"items": [], "default": {}}``,该 dict 非空,联调时 method 被误标 llm
+    # (2026-12-20,文档 9.3 序号 15)。
+    effective_client = client or get_default_client()
+    if isinstance(effective_client, StubLLMClient):
+        method = "stub"
+    elif obj:
+        method = "llm"
+    else:
+        method = "fallback"
+
     return {
         "items": items,
         "default": default_out or default,
-        "method": "llm" if obj else "fallback",
+        "method": method,
     }
 
 
