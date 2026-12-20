@@ -6,11 +6,16 @@ build-backend = "hatchling.build"
 name = "video-edit-workflow-week2"
 version = "0.1.0"
 description = "AI 视频剪辑自动化工作流 — 第 2 周 LangGraph 骨架 (节点 1-5 + draft_ops)"
-requires-python = ">=3.10"
+# 2026-12-20:下限 3.12 —— requirements.txt 钉的 numpy==2.5.3 要求 Python >=3.12
+# (第13期《运行环境版本兼容性分析》P0),同时覆盖代码侧 MC 下限
+# MC_MIN_UNIFIED_PYTHON=(3,11)。上限 <3.15:3.15 未纳入项目承诺范围(完整测试矩阵未跑)。
+requires-python = ">=3.12,<3.15"
 readme = "README.md"
 license = { text = "Internal" }
 
 dependencies = [
+    # 完整安装清单以 requirements.txt 为唯一入口(README §2.2);本列表是其子集
+    # (核心编排 + MediaCrawler 独有依赖),与 requirements.txt 重叠的包版本必须一致。
     # 核心编排:从本地源可编辑安装,见 README
     # langgraph==1.2.9
     # langgraph-checkpoint
@@ -32,6 +37,28 @@ dependencies = [
     "uvicorn[standard]==0.54.0",
     # 工作流创建台 /api/console/runs multipart 上传解析(第二期阶段 1)
     "python-multipart>=0.0.20,<0.1",
+    # MediaCrawler 独有依赖(2026-12-19 §10 统一 venv 并入;2026-12-20 钉到实测版本):
+    # 钉版与平台标记同 requirements.txt 的 MC 段 —— 仅 Windows 安装(本仓库只在
+    # Windows 上运行 MC;pandas==2.2.3 无 Python 3.14 轮子)。两处须同步修改。
+    "aiofiles==23.2.1; sys_platform == 'win32'",
+    "aiomysql==0.2.0; sys_platform == 'win32'",
+    "aiosqlite==0.22.1; sys_platform == 'win32'",
+    "alembic==1.20.1; sys_platform == 'win32'",
+    "asyncmy==0.3.0; sys_platform == 'win32'",
+    "asyncpg==0.32.0; sys_platform == 'win32'",
+    "motor==3.7.1; sys_platform == 'win32'",
+    "openpyxl==3.1.5; sys_platform == 'win32'",
+    "pandas==2.2.3; sys_platform == 'win32'",
+    "parsel==1.9.1; sys_platform == 'win32'",
+    "pyexecjs==1.5.1; sys_platform == 'win32'",
+    "pyhumps==3.8.0; sys_platform == 'win32'",
+    "redis==4.6.0; sys_platform == 'win32'",
+    "sqlalchemy==2.1.10; sys_platform == 'win32'",
+    "typer==0.29.5; sys_platform == 'win32'",
+    "wordcloud==1.9.6; sys_platform == 'win32'",
+    "xhshow==0.2.0; sys_platform == 'win32'",
+    "matplotlib==3.11.2; sys_platform == 'win32'",
+    "playwright==1.66.1; sys_platform == 'win32'",
     # 禁止引入:torch / torchaudio / moviepy(ADR-001 进程隔离,不入主环境)
     # 注:`mcp` 仍由 `langgraph-sdk==0.4.4` 间接传递,主环境不再主动声明。
 ]
@@ -41,7 +68,8 @@ test = [
     "pytest>=8.0",
     "pytest-mock>=3.12",
     "pytest-asyncio>=0.23",
-    "playwright>=1.40",
+    # 下限 1.61.0 为 MC 侧要求(原 >=1.40 过低);Windows 上由主依赖钉 ==1.66.1。
+    "playwright>=1.61.0",
 ]
 
 [tool.pytest.ini_options]

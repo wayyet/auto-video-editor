@@ -1296,6 +1296,9 @@ CACHE_GLOB_SPECS: list[CacheGlobSpec] = [
     # .git、.worktrees(其他检出副本)、.storyline(models 禁删),以及
     # outputs/drafts/inputs 等纯内容目录(禁删成片/草稿素材,且体量大,
     # 遍历是主要耗时;新增大体量内容目录时须追加到本黑名单)。
+    # browser_data(2026-12-20):内嵌 MediaCrawler 的登录态目录(约 1.4 GB / 1.1 万
+    # 文件,gitignore 排除),里面不会出现 __pycache__,但每次"清除缓存"都会整棵遍历;
+    # 登录态属禁删内容,整棵不下沉。
     # 黑名单目录整棵不下沉。
     CacheGlobSpec(
         root="{repo_root}",
@@ -1317,6 +1320,7 @@ CACHE_GLOB_SPECS: list[CacheGlobSpec] = [
             "\\inputs\\",
             "\\out\\",
             "\\assets\\",
+            "\\browser_data\\",
         ),
         description="源码 __pycache__ (排除 venv/.git/内容目录)",
     ),

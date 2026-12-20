@@ -337,10 +337,13 @@ def _login_gate_failure_hint(categories: list[str]) -> str:
         # 旧产物/无结构化类别(兼容路径):保持原提示,不臆造原因
         return "已阻断平台链与 Bing 回退(在弹出的浏览器窗口完成扫码后重试)"
     if unique == {_mc_client.MC_FAILURE_CATEGORY_CONFIGURATION}:
+        # 2026-12-19 §10 统一 venv 后 vendor/MediaCrawler 下已没有 .venv,提示不再让人
+        # 去查该目录;依赖缺失(failure_code=VENV_DEPENDENCY_BROKEN)时指向统一安装脚本。
         return (
             "原因=MediaCrawler 安装/配置错误,**不是账号登录问题,不要反复扫码**:"
             "请检查 STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT 指向的目录是否含 main.py、"
-            ".venv、check_login.py、web_topic_session.py"
+            "check_login.py、web_topic_session.py;依赖缺失时在仓库根执行 "
+            "pwsh -File scripts/install_unified_dependencies.ps1 安装统一 venv 依赖"
             "(逐平台 failure_code 见 diagnostics.login_preflight.results[]);"
             "修复后重启进程重跑。已阻断平台链与 Bing 回退(fail-closed,不回退替代搜索引擎)"
         )

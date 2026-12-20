@@ -138,7 +138,8 @@ python %TEMP%/ave_mc_full_compare.py
 .\.venv\Scripts\python.exe -c "import config; from pathlib import Path; from storyline_capabilities import mediacrawler_client as mc; r=Path(config.STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT); print(r); print(mc.preflight_install(str(r),require_login_script=True,require_session_script=True)); print(mc.detect_revision(str(r)))"
 
 # 统一 venv 冒烟（§10 后：用根 .venv 解释器，cd 到 MC 根确保 import config 解析到 MC 的 config/）
-cd vendor\MediaCrawler && ..\.venv\Scripts\python.exe -c "import sys,config,httpx,playwright; print(sys.version.split()[0], httpx.__version__, config.__file__)"
+# 注：从 vendor\MediaCrawler 出发，仓库根在上两级，解释器路径须写 ..\..\.venv（2026-12-20 修正，原 ..\.venv 照抄会报“系统找不到指定的路径”）
+cd vendor\MediaCrawler && ..\..\.venv\Scripts\python.exe -c "import sys,config,httpx,playwright; print(sys.version.split()[0], httpx.__version__, config.__file__)"
 # 或走统一安装脚本（含 pip check + 导入冒烟）
 pwsh -File scripts\install_unified_dependencies.ps1
 

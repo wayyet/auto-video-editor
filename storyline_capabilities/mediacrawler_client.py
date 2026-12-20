@@ -1,7 +1,8 @@
 """MediaCrawler 子进程适配器(2026-11-19 用户拍板接入;2026-11-20 按审查修订版阶段2加固)。
 
-把本地 MediaCrawler 安装副本(https://github.com/NanmiCoder/MediaCrawler,
-非商业学习许可;外部安装,代码不入库)当**外部命令**用:子进程跑
+把内嵌在仓库 ``vendor/MediaCrawler/`` 的 MediaCrawler 源码副本
+(https://github.com/NanmiCoder/MediaCrawler,非商业学习许可;2026-12-19 合并
+方案A 起随仓库入库,版本基线见该目录 ``MC_REVISION``)当**外部命令**用:子进程跑
 ``main.py --type search``,读回 JSON 结果文件,返回原始记录列表;
 映射成 ``search_web_topic`` 的 ``{url,title,snippet,source}`` 四键条目
 由能力层完成(本模块不定义条目契约)。
@@ -84,7 +85,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Sequence
 
 # 适配器语义版本(字段映射/CLI 形态/错误分类变化时手动 bump;进 request_hash)。
 MEDIACRAWLER_ADAPTER_VERSION: str = "2"
@@ -344,19 +345,98 @@ def public_path_label(path: "str | Path") -> str:
 
 
 # 解释器冒烟:stdout 为单行 JSON。cwd=MC 根目录,保证 config 等脚本目录导入
-# 语义与真实会话一致;只 import 关键依赖,不启动浏览器/不触网。
-_PY_SMOKE_CODE: str = (
-    "import json, sys\n"
-    "info = {'version': list(sys.version_info[:2])}\n"
-    "try:\n"
-    "    import config, httpx, playwright\n"
-    "    info['deps_ok'] = True\n"
-    "except Exception as exc:\n"
-    "    info['deps_ok'] = False\n"
-    "    info['deps_error'] = (type(exc).__name__ + ': ' + str(exc))[:200]\n"
-    "sys.stdout.write(json.dumps(info) + chr(10))\n"
+# 语义与真实会话一致;只 import 依赖 + 探测 JS 运行时,不启动浏览器/不触网。
+#
+# MC_SMOKE_IMPORTS(2026-12-20):MC 三个入口脚本(main.py / check_login.py /
+# web_topic_session.py)的静态 import 闭包所需的全部第三方模块,按 MC 源码实际
+# 写法保留点分模块名(含被直接引用的私有模块 playwright._impl._errors),首位
+# 的 ``config`` 是 MC 自己的配置包,用来验证 cwd/sys.path[0] 语义。
+# 2026-12-19 §10 初版只导入 config/httpx/playwright,闭包里的依赖只覆盖到 1 个,
+# 缺 execjs/pandas 等要到真机检索才报错,故补全为完整闭包。边界说明:
+# - ``openpyxl`` 不在清单:MC 源码对它是 try/except ImportError 的可选导入
+#   (store/excel_store_base.py 的 EXCEL_AVAILABLE),缺失不应阻断登录闸门;
+# - aiosqlite/alembic/asyncmy/asyncpg 虽在 requirements.txt,但只经 SQLAlchemy
+#   连接串动态加载,不在 import 闭包内,由安装脚本的 pip check 覆盖;
+# - 冒烟末尾的 ``execjs.get()``:douyin/zhihu 的 help.py 在 import 期就调用
+#   ``execjs.compile()``,没有 JS 运行时(Node.js)时三条入口脚本都会启动即崩,
+#   属配置问题,应在预检阶段以 configuration 类暴露,而不是等到子进程崩溃。
+# 清单漂移由单测 test_smoke_imports_cover_entry_script_closure 兜底:它对
+# vendor/MediaCrawler 重算闭包,MC 新增依赖而漏改这里时测试失败。
+MC_SMOKE_IMPORTS: tuple[str, ...] = (
+    "config",
+    "PIL",
+    "aiofiles",
+    "aiomysql",
+    "cv2",
+    "execjs",
+    "httpx",
+    "humps",
+    "jieba",
+    "matplotlib.pyplot",
+    "motor.motor_asyncio",
+    "numpy",
+    "pandas",
+    "parsel",
+    "playwright._impl._errors",
+    "playwright.async_api",
+    "pydantic",
+    "redis",
+    "redis.exceptions",
+    "requests",
+    "sqlalchemy",
+    "sqlalchemy.ext.asyncio",
+    "sqlalchemy.ext.declarative",
+    "sqlalchemy.orm",
+    "tenacity",
+    "typer",
+    "typing_extensions",
+    "wordcloud",
+    "xhshow",
 )
-MC_PYTHON_SMOKE_TIMEOUT_SECONDS: int = 5
+
+
+def _build_smoke_code(
+    modules: Sequence[str], *, require_js_runtime: bool = True
+) -> str:
+    """生成冒烟脚本源码(``python -c`` 执行)。
+
+    ``modules`` 以字面量内嵌进源码,命令行保持 ``[python, "-c", code]`` 三段形态
+    (单测桩按 ``cmd[1] == "-c"`` 且源码含 ``sys.version_info`` 识别)。stdout 输出
+    单行 JSON:``{"version": [major, minor], "deps_ok": bool, "deps_error"?: str}``;
+    逐个模块导入,首个失败即停并带上模块名,便于定位缺的是哪个包。
+    ``require_js_runtime``:全部导入成功后再确认 execjs 能找到 JS 运行时。
+    """
+    js_check = (
+        "    try:\n"
+        "        import execjs\n"
+        "        execjs.get()\n"
+        "    except Exception as exc:\n"
+        "        info['deps_ok'] = False\n"
+        "        info['deps_error'] = ('execjs JS runtime: ' + type(exc).__name__ + ': ' + str(exc))[:200]\n"
+        if require_js_runtime
+        else "    pass\n"
+    )
+    return (
+        "import importlib, json, sys\n"
+        "info = {'version': list(sys.version_info[:2])}\n"
+        "info['deps_ok'] = True\n"
+        "for name in " + repr(tuple(modules)) + ":\n"
+        "    try:\n"
+        "        importlib.import_module(name)\n"
+        "    except Exception as exc:\n"
+        "        info['deps_ok'] = False\n"
+        "        info['deps_error'] = (name + ': ' + type(exc).__name__ + ': ' + str(exc))[:200]\n"
+        "        break\n"
+        "else:\n" + js_check +
+        "sys.stdout.write(json.dumps(info) + chr(10))\n"
+    )
+
+
+_PY_SMOKE_CODE: str = _build_smoke_code(MC_SMOKE_IMPORTS)
+# 2026-12-20:冒烟从 3 个导入扩到入口闭包全部依赖,统一 venv 实测单次约 2.2 秒
+# (进程内;matplotlib/pandas 占大头),冷启动可到 3 秒以上 —— 原 5 秒余量不足,
+# 放宽到 30 秒。每次 preflight_install 都会真实跑一次(每个会话启动一次)。
+MC_PYTHON_SMOKE_TIMEOUT_SECONDS: int = 30
 
 
 # 统一解释器最低版本(2026-12-19 §10):MC 声明 requires-python>=3.11,统一 venv
@@ -378,11 +458,13 @@ def _smoke_python_interpreter(
     python_exe: Path,
     timeout_seconds: int = MC_PYTHON_SMOKE_TIMEOUT_SECONDS,
 ) -> tuple[bool, str, str]:
-    """统一解释器可执行性冒烟(第13期 §7.4.1 / 2026-12-19 §10 改口径)。
+    """统一解释器可执行性冒烟(第13期 §7.4.1 / 2026-12-19 §10 改口径;2026-12-20
+    依赖范围扩到入口闭包)。
 
-    在 MC 根目录下用统一解释器(sys.executable)跑 ``_PY_SMOKE_CODE``:cwd=MC 根,
-    故 ``import config`` 解析到 MC 的 config/(sys.path[0]=脚本目录),依赖从统一
-    venv 读。检查三件事:解释器可启动、版本 >= MC 下限、关键依赖可导入。
+    在 MC 根目录下用统一解释器(sys.executable)跑 ``_PY_SMOKE_CODE``:cwd=MC 根
+    (``-c`` 模式下 sys.path[0] 就是当前目录),故 ``import config`` 解析到 MC 的
+    config/,依赖从统一 venv 读。检查四件事:解释器可启动、版本 >= MC 下限、
+    ``MC_SMOKE_IMPORTS`` 全部可导入、JS 运行时可用。
     失败码字符串沿用 VENV_* 契约(前端/历史诊断按字符串识别),消息不再含 .venv 路径。
     """
     label = public_path_label(root)
@@ -450,7 +532,7 @@ def _smoke_python_interpreter(
     if info.get("deps_ok") is not True:
         detail = _scrub_paths(_redact(str(info.get("deps_error") or "")[:200]), root)
         return False, MC_FAILURE_VENV_DEPENDENCY_BROKEN, (
-            f"MediaCrawler unified python key dependency import failed ({label}): {detail}"
+            f"MediaCrawler unified python dependency smoke failed ({label}): {detail}"
         )
     return True, "", ""
 
@@ -464,7 +546,7 @@ def preflight_install(
     """完整安装预检(第13期 P1-03 / 2026-12-19 §10 统一 venv):返回 ``(ok, failure_code, 可读原因)``。
 
     检查项:根目录/main.py/按需脚本(check_login.py / web_topic_session.py)/
-    统一解释器可执行性 + 关键依赖可导入。当前运行模式真正依赖的脚本:
+    统一解释器可执行性 + 入口闭包依赖可导入。当前运行模式真正依赖的脚本:
 
     - ``check_login.py``:登录闸门 ``verify_login()`` 的子进程探针;
     - ``web_topic_session.py``:单浏览器会话 ``MCWebTopicSession._start()`` 的子进程。
@@ -509,8 +591,8 @@ def preflight_install(
             "需同步单浏览器会话脚本",
         )
     # 统一解释器冒烟(第13期 §7.4.1 / 2026-12-19 §10):解释器可启动 + 版本达下限 +
-    # 关键依赖(config/httpx/playwright)可导入。故障归类为 configuration,不再拖到
-    # 会话握手才暴露成 CHECK_ERROR;不再探测 MC 自带 .venv。
+    # 入口闭包依赖(MC_SMOKE_IMPORTS)可导入 + JS 运行时可用。故障归类为
+    # configuration,不再拖到会话握手才暴露成 CHECK_ERROR;不再探测 MC 自带 .venv。
     smoke_ok, smoke_code, smoke_message = _smoke_python_interpreter(root, python_exe)
     if not smoke_ok:
         return False, smoke_code, smoke_message

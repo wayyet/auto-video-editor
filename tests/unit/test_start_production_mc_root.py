@@ -71,6 +71,21 @@ def test_start_script_diagnostic_checks_install_completeness() -> None:
     assert "主视频工作流不受影响" in text
 
 
+def test_start_script_diagnostic_uses_real_install_preflight() -> None:
+    """2026-12-20:统一解释器(sys.executable)恒存在,"解释器文件是否存在"恒 True,
+    查不出"统一 venv 缺 MC 依赖"。启动诊断必须调用与运行期同一份
+    ``preflight_install()``(含两条入口脚本 + 依赖冒烟),并把失败码写进启动日志;
+    不得回退成恒真检查。
+    """
+    text = _ps1_text()
+    assert "mc.preflight_install(" in text
+    assert "require_login_script=True" in text
+    assert "require_session_script=True" in text
+    assert "install_failure_code" in text
+    assert "Path(sys.executable).is_file()" not in text
+    assert "unified_python" not in text
+
+
 def test_env_example_documents_override_as_comment_only() -> None:
     text = ENV_EXAMPLE.read_text(encoding="utf-8")
     # 有说明

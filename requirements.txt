@@ -92,30 +92,38 @@ python-multipart==0.0.32
 # MediaCrawler 依赖并入(2026-12-19 §10 统一 venv):MC 从原独立 3.11 venv 迁入
 # 本统一 venv(Python 3.13),不再保留 vendor/MediaCrawler/.venv。以下为 MC 子进程
 # (main.py / check_login.py / web_topic_session.py)运行所需,版本收敛规则:
-#   - 与 AVE 同包冲突的(fastapi/uvicorn/tenacity/requests/opencv/pydantic/httpx/
-#     jieba/pillow/python-dotenv/cryptography/aiofiles/aiosqlite/websockets)一律沿用
-#     上方 AVE 钉版,不重复声明;opencv 保留 headless 发行版,MC 图像处理路径已在
-#     统一 venv 冒烟通过;
-#   - MC 独有依赖按 MC 原钉版声明,已在 Python 3.13 逐项验证可安装可导入;
+#   - 与 AVE 同包的(fastapi/uvicorn/tenacity/requests/opencv/pydantic/httpx/jieba/
+#     pillow/websockets/typing_extensions)一律沿用上方 AVE 钉版,不重复声明;
+#     opencv 保留 headless 发行版,MC 图像处理路径已在统一 venv 冒烟通过;
+#   - MC 独有依赖钉到统一 venv 的实测版本(2026-12-20 核对,与本文件"钉版为准"
+#     的口径一致;pyproject.toml dependencies 同步声明同一组版本);
+#   - 仅 Windows 安装(`; sys_platform == "win32"`):本仓库只在 Windows 上运行 MC
+#     (CDP 模式用本机 Edge + browser_data 登录态),vendor/ 之外的代码不导入这些包,
+#     Linux 生产入口固定 STORYLINE_WEB_TOPIC_ENGINE=bing_html(runtime/linux_env.py)
+#     不调用 MC;而 pandas==2.2.3 没有 Python 3.14 轮子,不加标记时 Linux(README 为
+#     py3.14 venv)的 `./scripts/check_linux_env.sh --install-deps` 会因它失败;
 #   - 禁令(ADR-001):禁止 torch / torchaudio / moviepy,均不在清单内。
 # 导入名提醒:pyexecjs 的导入名是 execjs,pyhumps 的导入名是 humps(MC 源码实测)。
-aiofiles~=23.2.1
-aiomysql==0.2.0
-aiosqlite>=0.21.0
-alembic>=1.16.5
-asyncmy>=0.2.10
-asyncpg>=0.31.0
-motor>=3.3.0
-openpyxl>=3.1.2
-pandas==2.2.3
-parsel==1.9.1
-pyexecjs==1.5.1
-pyhumps==3.8.0
-# python-dotenv:MC 原钉 ==1.0.1,AVE 已装 1.2.4;1.x 内 API 兼容,沿用 AVE 版本不降级。
-redis~=4.6.0
-sqlalchemy>=2.0.43
-typer>=0.12.3
-wordcloud>=1.9.6
-xhshow>=0.2.0
-matplotlib>=3.11.0
-playwright>=1.61.0
+# MC 自带 pyproject 里另有两个依赖不在此声明:cryptography —— MC 源码零引用(统一
+# venv 里的 50.0.2 是此前手工安装的孤儿包,无任何清单内包依赖它);python-dotenv ——
+# MC 源码不调用 dotenv(只用 os.getenv 读进程环境),当前由 pydantic-settings 传递带入。
+# 新增/调整 MC 依赖时,同步更新 mediacrawler_client.MC_SMOKE_IMPORTS(入口闭包冒烟)。
+aiofiles==23.2.1; sys_platform == "win32"
+aiomysql==0.2.0; sys_platform == "win32"
+aiosqlite==0.22.1; sys_platform == "win32"
+alembic==1.20.1; sys_platform == "win32"
+asyncmy==0.3.0; sys_platform == "win32"
+asyncpg==0.32.0; sys_platform == "win32"
+motor==3.7.1; sys_platform == "win32"
+openpyxl==3.1.5; sys_platform == "win32"
+pandas==2.2.3; sys_platform == "win32"
+parsel==1.9.1; sys_platform == "win32"
+pyexecjs==1.5.1; sys_platform == "win32"
+pyhumps==3.8.0; sys_platform == "win32"
+redis==4.6.0; sys_platform == "win32"
+sqlalchemy==2.1.10; sys_platform == "win32"
+typer==0.29.5; sys_platform == "win32"
+wordcloud==1.9.6; sys_platform == "win32"
+xhshow==0.2.0; sys_platform == "win32"
+matplotlib==3.11.2; sys_platform == "win32"
+playwright==1.66.1; sys_platform == "win32"

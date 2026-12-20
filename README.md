@@ -69,7 +69,7 @@ auto-video-editor/
 
 ### 2.1 系统要求
 
-- Python 3.10+(本项目在 Python 3.13.11 实测通过)
+- Python 3.12+（范围 `>=3.12,<3.15`，以 `pyproject.toml` 的 `requires-python` 为准；Windows 实测 3.13.17）
 - Windows / macOS / Linux
 - 依赖以 `requirements.txt`(公共 PyPI 钉版,含 `langgraph==1.2.9`)为准;无需本机
   langgraph 源仓库。如需开发 langgraph 本体,可另用本机源仓库可编辑安装替代 ——
@@ -78,7 +78,7 @@ auto-video-editor/
 ### 2.2 一键安装
 
 ```powershell
-cd C:\Users\wayyet\OneDrive\Downloads\开发代码\kuaishou\auto-video-editor
+cd C:\Users\wayyet\Downloads\开发代码\kuaishou\auto-video-editor
 python -m venv .venv
 .\.venv\Scripts\Activate.ps1
 python -m pip install --upgrade pip
@@ -114,7 +114,8 @@ python -c "from graph import build_graph; from config import make_checkpointer; 
 
 - 默认路径由 `config.py` 按自身位置推导为 `<repo>/vendor/MediaCrawler`，仓库搬迁免改配置；
   如仍使用外置安装，可显式设 `STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT`（优先级最高）。
-- 首次拉取或依赖缺失时，向统一 venv 安装（单一真相 `requirements.txt`，含 pip check + 导入冒烟）：
+- 首次拉取或依赖缺失时，向统一 venv 安装（单一真相 `requirements.txt`，含 pip check + 导入冒烟；
+  两个脚本都须用 pwsh 7 执行）：
 
 ```powershell
 pwsh -File scripts/install_unified_dependencies.ps1           # 安装/校验统一 venv 依赖
@@ -122,12 +123,28 @@ pwsh -File scripts/install_unified_dependencies.ps1 -ForceReinstall  # 强制重
 ```
 
   旧脚本 `scripts/install_mc_dependencies.ps1` 已废弃为兼容转发（不再重建独立 venv）。
-
+  安装脚本先校验解释器版本（`pyproject.toml` 的 `requires-python` + MediaCrawler 下限），
+  装完做 `pip check`，最后调用与运行期同一份安装预检 `mc.preflight_install()`：根目录/脚本
+  齐全 + 统一解释器冒烟（导入 MC 入口脚本依赖闭包的全部模块，并确认 JS 运行时可用）。
+- **不要在 `vendor/MediaCrawler/` 内执行 `uv sync` / `uv run`**：该目录自带的 `pyproject.toml` /
+  `uv.lock` 是上游自己的安装入口（钉的是旧版 fastapi/uvicorn），统一 venv 后不再使用，在那里
+  同步只会重建一个没人用的独立 venv。依赖只从仓库根 `requirements.txt` 安装；
+  `vendor/MediaCrawler/.python-version` 已同步为 `3.13`（仅作版本提示，运行期不读取）。
+- MC 独有依赖在 `requirements.txt` 里带 `; sys_platform == "win32"` 标记：Linux 安装
+  （`./scripts/check_linux_env.sh --install-deps`）不会装它们 —— Linux 生产入口固定用
+  `bing_html`，且 `pandas==2.2.3` 没有 Python 3.14 轮子。
 - 该子系统含 1.4 GB 登录态 `browser_data/`（gitignore 排除、随目录本地迁移，不入库），
   首次使用需操作员扫码登录一次；版本基线记在 `vendor/MediaCrawler/MC_REVISION`。
 - **许可**：MC 采用 NON-COMMERCIAL LEARNING LICENSE 1.1，检索数据仅限个人非商业学习/研究；
   商用前须先取得版权方授权（见 `vendor/MediaCrawler/LICENSE` 与 config.py 用途门禁说明）。
-- 此为软依赖：MC 不可用时网页话题检索 fail-closed 并回退 `bing_html`，主视频工作流不受影响。
+- 此为软依赖，但**不做静默降级**，分两种情况：
+  - **安装/配置/登录预检失败**（MC 根目录或入口脚本缺失、统一 venv 缺依赖、JS 运行时不可用、
+    平台未登录等）：节点 fail-closed，产出 `error_code=LOGIN_GATE_FAILED`（原因见
+    `diagnostics.login_preflight` 的 `failure_category` / `failure_code`），**不发起检索、不回退
+    Bing**；按提示修复后重跑。
+  - **预检通过但检索失败或 0 条**：先按平台回退链（`STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS`）
+    依序换平台，全部失败才回退 `bing_html`。
+  两种情况下主视频工作流的其他节点都不受影响。
 
 ### 2.4 本地启动 EDB Postgres 16.11（Docker 版，推荐）
 
@@ -473,7 +490,7 @@ PAT 只通过服务进程环境传递,不要写入 `.mcp.json`、运行记录或
 ## 3. 运行测试
 
 ```powershell
-cd C:\Users\wayyet\OneDrive\Downloads\开发代码\kuaishou\auto-video-editor
+cd C:\Users\wayyet\Downloads\开发代码\kuaishou\auto-video-editor
 .\.venv\Scripts\Activate.ps1
 
 # 跑全部测试

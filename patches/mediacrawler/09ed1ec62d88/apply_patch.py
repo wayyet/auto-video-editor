@@ -1,9 +1,17 @@
-"""应用快手登录探针分类补丁到外部 MediaCrawler 安装副本（第14期 Phase 1）。
+"""应用快手登录探针分类补丁到 MediaCrawler 安装副本（第14期 Phase 1，历史工具）。
 
 默认 dry-run；`--apply` 才写入。严格前置校验：revision / 目标文件哈希 / 分类器哈希。
 幂等：已注入标记时跳过。原子替换 + 备份，绝不修改上游 git 仓库结构。
 
-用法（仓库根执行）：
+2026-12-19 合并后的现状（2026-12-20 核对）：
+- 本补丁已随源码进入内嵌副本 vendor/MediaCrawler：media_platform/kuaishou/client.py
+  含 MARKER，分类器 ks_login_probe.py 已在 MC 根（与本目录的 ks_login_probe.py
+  SHA-256 一致）。**不要对内嵌副本重跑本脚本**：内嵌副本没有独立的 .git，下面的
+  revision 校验（要求 09ed1ec6 且为独立仓库）不会通过 —— git 可用时因 revision
+  不匹配拒绝，git 不在 PATH 时报"无法读取 MC git revision"，均在写入前退出。
+- 保留本脚本与同目录的 ks_login_probe.py，作为补丁内容与基线哈希的审计记录。
+
+用法（仓库根执行，仅对当时的外部安装副本有意义）：
     py -3 patches/mediacrawler/09ed1ec62d88/apply_patch.py           # 检查
     py -3 patches/mediacrawler/09ed1ec62d88/apply_patch.py --apply   # 应用
 """
@@ -34,7 +42,8 @@ def sha256(path: Path) -> str:
 
 
 def resolve_mc_root(repo_root: Path) -> Path:
-    """与生产一致：优先环境变量，否则仓库同级 MediaCrawler。"""
+    """与生产一致：取 config.STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT（环境变量覆盖优先，
+    否则 config.py 按自身位置推导的仓库内嵌 vendor/MediaCrawler）。"""
     sys.path.insert(0, str(repo_root))
     import config  # noqa: E402
 
@@ -144,7 +153,7 @@ def main() -> int:
     if current_sha != BASELINE_SHA:
         print(
             f"[FAIL] client.py 哈希与基线不符，拒绝打补丁（期望 {BASELINE_SHA}）。"
-            "请核对外部副本 diff，确认无其他未审查改动后再决定是否更新基线。"
+            "请核对 MC 副本 diff，确认无其他未审查改动后再决定是否更新基线。"
         )
         return 5
 

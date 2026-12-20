@@ -780,6 +780,9 @@ Write-PhaseOk (
 #   这里只做只读诊断:用主 .venv 导入同一份 config,把"本次进程实际会用哪个
 #   MediaCrawler"写进启动日志,供重启后核对。目录/脚本不可用时只告警:网页话题
 #   检索是软依赖,不能因为它失效就阻断主视频工作流。
+#   2026-12-20:诊断改调 mc.preflight_install() —— 与运行期同一份安装预检(根目录/
+#   脚本 + 统一解释器冒烟 + 入口闭包依赖导入),统一 venv 缺 MC 依赖时启动日志直接
+#   给出失败码,不必等到任务预检才以 VENV_DEPENDENCY_BROKEN 暴露。
 #   必须在所有 Start-Process 之前(子进程只继承创建瞬间的环境快照)。
 # ---------------------------------------------------------------
 if (Test-Path -LiteralPath $VenvPy -PathType Leaf) {
@@ -795,9 +798,14 @@ from storyline_capabilities import mediacrawler_client as mc
 
 root = Path(config.STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT)
 default_root = (Path(config.__file__).resolve().parent / "vendor" / "MediaCrawler").resolve()
-# 2026-12-19 §10 统一 venv:不再探测 MC 自带 .venv,子进程用运行 AVE 的
-# sys.executable。诊断口径改为"统一解释器可用"(恒 True,此处仅记录当前解释器路径末级)。
-unified_python = Path(sys.executable).is_file()
+# 2026-12-20:统一解释器(sys.executable)恒存在,旧口径"解释器文件是否存在"恒 True,
+# 查不出"统一 venv 缺 MC 依赖"这类问题。改为调用与运行期完全相同的安装预检
+# mc.preflight_install():根目录/main.py/两条入口脚本 + 统一解释器冒烟(版本下限 +
+# 入口闭包依赖导入 + JS 运行时),把失败码与原因写进启动日志。该冒烟只读:
+# 不启动浏览器、不触网,统一 venv 实测约 3 秒。
+install_ok, install_failure_code, install_message = mc.preflight_install(
+    str(root), require_login_script=True, require_session_script=True
+)
 detected = mc.detect_revision(str(root))
 # detect_revision 返回 12 位短 hash;固定版本是完整 40 位 SHA,按前缀比对。
 # 2026-12-19 合并方案A:内嵌副本无 .git,由根目录 MC_REVISION 标记文件提供基线 →
@@ -814,9 +822,12 @@ payload = {
     "source": "env-override" if root != default_root else "default-derived",
     "root_exists": root.is_dir(),
     "main_py": (root / "main.py").is_file(),
-    "unified_python": unified_python,
     "check_login_py": (root / mc.MC_CHECK_LOGIN_SCRIPT).is_file(),
     "web_topic_session_py": (root / mc.MC_WEB_TOPIC_SESSION_SCRIPT).is_file(),
+    "python_version": "%d.%d.%d" % sys.version_info[:3],
+    "install_ok": install_ok,
+    "install_failure_code": install_failure_code,
+    "install_message": install_message,
     "revision": detected,
     "expected_revision": mc.MC_EXPECTED_REVISION,
     "revision_status": revision_status,
@@ -828,17 +839,19 @@ Path(sys.argv[1]).write_text(json.dumps(payload, ensure_ascii=False), encoding="
         $mcDiag = Get-Content -LiteralPath $mcDiagFile -Raw -Encoding UTF8 | ConvertFrom-Json
         Write-Phase ("MediaCrawler 安装诊断(网页话题检索软依赖;配置源: {0})" -f $mcDiag.source)
         Write-Phase ("    root                : {0}" -f $mcDiag.root)
-        Write-Phase ("    根目录/main.py/统一解释器 : {0}/{1}/{2}" -f $mcDiag.root_exists, $mcDiag.main_py, $mcDiag.unified_python)
+        Write-Phase ("    根目录/main.py      : {0}/{1}" -f $mcDiag.root_exists, $mcDiag.main_py)
         Write-Phase ("    check_login.py/web_topic_session.py : {0}/{1}" -f $mcDiag.check_login_py, $mcDiag.web_topic_session_py)
+        Write-Phase ("    统一解释器+依赖冒烟 : Python {0} / 通过={1}(failure_code={2})" -f $mcDiag.python_version, $mcDiag.install_ok, $mcDiag.install_failure_code)
         Write-Phase ("    revision            : {0}/{1}(项目固定 {2})" -f $mcDiag.revision, $mcDiag.revision_status, $mcDiag.expected_revision)
-        if (-not ($mcDiag.root_exists -and $mcDiag.main_py -and $mcDiag.unified_python -and $mcDiag.check_login_py -and $mcDiag.web_topic_session_py)) {
-            Write-PhaseWarn "MediaCrawler 安装不完整:网页话题检索(mediacrawler)会 fail-closed 返回 LOGIN_GATE_FAILED(配置类,不是扫码问题);主视频工作流不受影响。请检查 STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT,或确保内嵌副本 vendor/MediaCrawler 源码/脚本完整,并已执行 python -m pip install -r requirements.txt 安装统一 venv 依赖。"
+        if (-not $mcDiag.install_ok) {
+            Write-PhaseWarn ("MediaCrawler 安装预检失败[{0}]:{1}" -f $mcDiag.install_failure_code, $mcDiag.install_message)
+            Write-PhaseWarn "MediaCrawler 安装不完整:网页话题检索(mediacrawler)会 fail-closed 返回 LOGIN_GATE_FAILED(配置类,不是扫码问题);主视频工作流不受影响。请检查 STORYLINE_WEB_TOPIC_MC_PROJECT_ROOT,或确保内嵌副本 vendor/MediaCrawler 源码/脚本完整,并已执行 pwsh -File scripts/install_unified_dependencies.ps1 安装统一 venv 依赖。"
         } elseif ($mcDiag.revision_status -eq 'mismatch') {
             Write-PhaseWarn ("MediaCrawler revision 与固定版本不一致:{0} 不是 {1} 的前缀(本次只告警;适配器按固定版本脚本契约实现,升级前须先核对 check_login.py/web_topic_session.py 协议版本)" -f $mcDiag.revision, $mcDiag.expected_revision)
         } elseif ($mcDiag.revision_status -eq 'unknown') {
             Write-Phase "    revision 未知(安装副本无 .git,按压缩副本处理;不影响运行)"
         } else {
-            Write-PhaseOk "MediaCrawler 安装预检通过(根目录/脚本/统一解释器/revision 均符合)"
+            Write-PhaseOk "MediaCrawler 安装预检通过(根目录/脚本/统一解释器+依赖冒烟/revision 均符合)"
         }
     } catch {
         Write-PhaseWarn ("MediaCrawler 安装诊断失败(不阻断):{0}" -f $_.Exception.Message)
