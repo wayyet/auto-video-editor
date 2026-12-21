@@ -35,6 +35,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import secrets
@@ -52,7 +53,7 @@ from starlette.concurrency import run_in_threadpool
 import config  # 运行时读 config.CONSOLE_*(可 monkeypatch),不在 import 期固化值
 from web.api_workflow import _verify_same_origin
 from web.bgm_gate_resume import is_bgm_checkpoint
-from web import cache_cleaner, console_service
+from web import cache_cleaner, console_service, jianying_content_service
 from web.console_service import (
     CONSOLE_GATE_AGENTS,
     ConsoleLaunchError,
@@ -1039,3 +1040,56 @@ def clear_cache(request: Request) -> JSONResponse:
             "errors": result["errors"],
         },
     )
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-21 补充:剪映内容只读同步(第17期)
+# ---------------------------------------------------------------------------
+@router.post("/jianying-content/sync")
+async def sync_jianying_content(request: Request) -> JSONResponse:
+    """只读读取当前任务的剪映草稿/花字/动画状态并返回快照。
+
+    - 同源 + CSRF 门禁与其它写方法一致(虽为只读语义,仍按 POST 门禁处理);
+    - ``thread_id`` 可省略/为 null/空串 → 只返回全局资源池快照;
+    - 不触发任何工作流、不写文件、不修改 checkpoint/事件流;
+    - 输入非法 400 / 跨源或 CSRF 403 / 任务不存在 404 / 存储不可用 503 /
+      未预期内部错误 500(错误文案不包含本机绝对路径与堆栈)。
+    """
+    _verify_same_origin(request)
+    _enforce_csrf(request)
+
+    raw_body = await request.body()
+    if raw_body.strip():
+        try:
+            body = json.loads(raw_body)
+        except ValueError as e:
+            raise _bad_request("请求体不是合法 JSON") from e
+    else:
+        body = {}
+    if not isinstance(body, dict):
+        raise _bad_request("请求体必须为 JSON 对象")
+    extra = set(body) - {"thread_id"}
+    if extra:
+        raise _bad_request("请求体仅允许 thread_id 字段")
+    raw_tid = body.get("thread_id")
+    if raw_tid is not None and not isinstance(raw_tid, str):
+        raise _bad_request("thread_id 必须为字符串")
+    tid = (raw_tid or "").strip()
+    if tid:
+        try:
+            tid = validate_thread_id(tid)
+        except ConsoleUploadError as e:
+            # 不回显原始输入,避免把任意路径/敏感串带入错误详情
+            raise _bad_request("thread_id 形状非法") from e
+    else:
+        tid = None
+
+    try:
+        snapshot = await run_in_threadpool(jianying_content_service.build_snapshot, tid)
+    except ConsoleUploadError as e:
+        raise _upload_error(e) from e
+    except ConsoleLaunchError as e:
+        raise _launch_error(e) from e
+    except Exception as e:  # noqa: BLE001 - 只读接口兜底,不泄露内部堆栈/路径
+        raise HTTPException(status_code=500, detail="同步剪映内容失败:内部错误") from e
+    return JSONResponse(status_code=200, content=snapshot)

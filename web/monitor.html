@@ -109,6 +109,40 @@
       font-size:12px; color:var(--chip-wait-text);
     }
     #resumeBox.active{ display:block; }
+    /* 第17期:更新剪映内容按钮状态与只读快照详情 */
+    #jianyingSyncStatus{
+      min-width:0; max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      font-family:var(--mono); font-size:11px; color:var(--muted);
+    }
+    #jianyingSyncStatus.jy-syncing{ color:var(--chip-run-text); }
+    #jianyingSyncStatus.jy-success{ color:var(--chip-done-text); }
+    #jianyingSyncStatus.jy-partial{ color:var(--chip-wait-text); }
+    #jianyingSyncStatus.jy-error{ color:var(--err-text); }
+    .jy-details{
+      border:1px solid var(--border); border-radius:10px; margin:8px 10px; background:var(--panel);
+    }
+    .jy-details > summary{
+      cursor:pointer; padding:8px 10px; font-size:12px; color:var(--muted); user-select:none;
+    }
+    .jy-details-body{
+      max-height:45vh; overflow:auto; padding:0 10px 10px;
+      font-family:var(--mono); font-size:11px;
+    }
+    .jy-section{ border-top:1px solid var(--table-row-border); padding:8px 0; }
+    .jy-section h3{ font-size:11px; margin:0 0 6px; color:var(--muted); text-transform:uppercase; letter-spacing:.4px; }
+    .jy-kv{ display:flex; flex-wrap:wrap; gap:4px 12px; margin-bottom:6px; color:var(--muted); }
+    .jy-kv b{ color:var(--text); font-weight:600; }
+    .jy-list{ margin:0; padding-left:16px; }
+    .jy-list li{ margin:2px 0; word-break:break-all; }
+    .jy-table{ width:100%; margin:0 0 6px; font-size:11px; }
+    .jy-badge{ display:inline-block; padding:0 5px; border-radius:999px; border:1px solid var(--border); font-size:10px; }
+    .jy-badge.ok{ color:var(--chip-done-text); border-color:var(--st-done); }
+    .jy-badge.partial{ color:var(--chip-wait-text); border-color:var(--st-wait); }
+    .jy-badge.error{ color:var(--chip-fail-text); border-color:var(--st-fail); }
+    /* 窄屏优先隐藏非核心信息,保持 topbar 52px 且不横向滚动(不移动既有控件顺序) */
+    @media (max-width: 1200px){ #meta{ display:none; } }
+    @media (max-width: 1020px){ #counts{ display:none; } #jianyingSyncStatus{ max-width:170px; } }
+    @media (max-width: 860px){ #threadInput{ width:170px; } #jianyingSyncStatus{ max-width:110px; } }
   </style>
   <script>
     /* 主题预置:首帧前应用上次选择的背景主题,避免闪烁 */
@@ -122,6 +156,8 @@
 <body>
   <div id="topbar">
     <h1>Workflow Monitor</h1>
+    <button class="btn" id="btnSyncJianyingContent" type="button" title="只读读取当前任务的剪映草稿、花字与动画状态；不改草稿、不触发工作流">更新剪映内容</button>
+    <span id="jianyingSyncStatus" role="status" aria-live="polite" aria-busy="false"></span>
     <input id="threadInput" spellcheck="false" placeholder="thread_id,如 video-wiring-001" />
     <span id="chip">未连接</span>
     <span id="counts"></span>
@@ -149,6 +185,10 @@
       </div>
     </div>
     <div id="nodes">
+      <details id="jianyingContentDetails" class="jy-details" hidden>
+        <summary id="jianyingDetailsSummary">剪映内容快照详情</summary>
+        <div id="jianyingDetailsBody" class="jy-details-body"></div>
+      </details>
       <div id="resumeBox" data-mode="pending">
         <div id="resumeText" role="status" aria-live="polite"></div>
         <!-- 普通关卡的通用恢复表单:仅当 /gates 成功返回且不含登录关卡时才显示(第16期 §8 阶段 4) -->
@@ -183,6 +223,10 @@
       CONSOLE_API_PATHS, friendlyError, HISTORY_STATE_LABEL,
       canResume, canCancel, canDelete, filterHistoryRows, parseResumeValue,
     } from "/static/workflow_console.mjs";
+    import {
+      applySyncFailure, applySyncResult, beginSync, buildSyncPayload,
+      createJianyingSyncState, getSyncButtonView, resolveRequestedThreadId,
+    } from "/static/jianying_content_sync.mjs";
 
     const EVENT_TYPES = [
       "snapshot", "store_error",
@@ -209,6 +253,11 @@
     const btnResume = $("btnResume"), resumeErr = $("resumeErr");
     const genericResumeForm = $("genericResumeForm"), gateGuideRow = $("gateGuideRow");
     const btnGoConsole = $("btnGoConsole"), btnReloadGates = $("btnReloadGates");
+    const btnSyncJianyingContent = $("btnSyncJianyingContent");
+    const jianyingSyncStatus = $("jianyingSyncStatus");
+    const jianyingContentDetails = $("jianyingContentDetails");
+    const jianyingDetailsSummary = $("jianyingDetailsSummary");
+    const jianyingDetailsBody = $("jianyingDetailsBody");
 
     let monitor = createMonitorState();
     let source = null;
@@ -224,6 +273,7 @@
     let historyHasMore = false;
     let NODE_NAMES = {};  // node_id -> 中文显示名(与节点图视图同一事实源;未收录回退英文 id)
     let NODE_ORDER = new Map();  // node_id -> 拓扑号(1-based;依赖深度排序,非执行顺序;由主图 schema 计算,与节点图视图同规则)
+    let jianyingSyncState = createJianyingSyncState();  // 第17期:剪映内容只读同步状态
 
     try { threadInput.value = localStorage.getItem("wf_monitor_thread") || ""; } catch (e) {}
 
@@ -741,6 +791,217 @@
         btnResume.disabled = false;
       }
     });
+
+    // ------------------------------------------------------------------
+    // 第17期:更新剪映内容(只读;不改草稿、不触发工作流、不重连 SSE)
+    // ------------------------------------------------------------------
+    function currentJianyingThreadId() {
+      return resolveRequestedThreadId({
+        inputValue: threadInput.value,
+        liveThreadId,
+        urlThreadId: new URLSearchParams(location.search).get("thread_id"),
+      });
+    }
+
+    function fmtUs(v) {
+      const n = Number(v);
+      if (!Number.isFinite(n)) return "—";
+      return `${(n / 1e6).toFixed(2)}s`;
+    }
+
+    function jyBadge(status) {
+      const s = String(status || "—");
+      const cls = (s === "ok" || s === "selected") ? "ok"
+        : (s === "partial" || s === "degraded" || s === "disabled" || s === "not_evaluated_no_job" || s === "not_present")
+          ? "partial" : "error";
+      return `<span class="jy-badge ${cls}">${escapeHtml(s)}</span>`;
+    }
+
+    function renderJyTextBranch(label, branch) {
+      if (!branch) return "";
+      const items = Array.isArray(branch.items) ? branch.items : [];
+      const unmatched = Array.isArray(branch.unmatched) ? branch.unmatched : [];
+      const warnings = Array.isArray(branch.warnings) ? branch.warnings : [];
+      const rows = items.map((it) => {
+        const flags = [];
+        if (it.match_status) flags.push(String(it.match_status));
+        if (it.spec_text_differs) flags.push("spec文本有差异");
+        if (it.time_differs) flags.push("时间有差异");
+        if (it.source === "spec_fallback") flags.push("spec回退(非草稿当前内容)");
+        return `<li>${escapeHtml(it.text || "(空)")}`
+          + ` <span class="hint">[${escapeHtml(fmtUs(it.start_us))}–${escapeHtml(fmtUs(it.end_us))}]`
+          + ` ${escapeHtml(flags.join(" / "))}`
+          + `${it.subtitle_id ? ` · ${escapeHtml(it.subtitle_id)}` : ""}</span></li>`;
+      }).join("");
+      return `<div class="jy-section"><h3>${escapeHtml(label)} ${jyBadge(branch.status)}</h3>`
+        + `<div class="jy-kv"><span>来源 <b>${escapeHtml(branch.source || "—")}</b></span>`
+        + `<span>条目 <b>${items.length}</b></span>`
+        + `<span>未匹配 <b>${unmatched.length}</b></span>`
+        + `${branch.truncated ? "<span>已截断</span>" : ""}</div>`
+        + (items.length ? `<ul class="jy-list">${rows}</ul>` : `<div class="hint">无字幕条目</div>`)
+        + (warnings.length ? `<div class="hint">警告:${escapeHtml(warnings.join(", "))}</div>` : "")
+        + `</div>`;
+    }
+
+    function renderJyFlowers(flowers) {
+      if (!flowers) return "";
+      const items = Array.isArray(flowers.items) ? flowers.items : [];
+      const applied = Array.isArray(flowers.draft_applied) ? flowers.draft_applied : [];
+      const orphan = Array.isArray(flowers.orphan_materials) ? flowers.orphan_materials : [];
+      const sel = flowers.selection_preview || {};
+      const bubble = flowers.bubble_preview || {};
+      const rows = items.map((it) => `<tr>`
+        + `<td>${escapeHtml(it.name || "—")}</td>`
+        + `<td>${escapeHtml(it.cache_status || "—")}</td>`
+        + `<td>${escapeHtml(it.sdk_compatibility || "—")}</td>`
+        + `<td>${it.cache_ready ? "是" : "否"}</td>`
+        + `<td>${it.compiler_eligible ? "是" : "否"}</td></tr>`).join("");
+      const appliedRows = applied.map((f) => `<li>${escapeHtml(f.language || "")} · ${escapeHtml(f.name || f.effect_id || "—")}`
+        + ` · applied=${escapeHtml(String(f.draft_applied))} · consistency=${escapeHtml(f.consistency || "—")}`
+        + ` · ownership=${escapeHtml(f.ownership || "—")}</li>`).join("");
+      const orphanText = orphan.map((o) => `${o.name || o.effect_id || o.material_id || "—"}(${o.kind || "flower"})`).join(", ");
+      return `<div class="jy-section"><h3>花字资源池 ${jyBadge(flowers.status)}</h3>`
+        + `<div class="jy-kv"><span>池大小 <b>${items.length}</b></span>`
+        + `<span>启用 <b>${flowers.enabled ? "是" : "否"}</b></span>`
+        + `<span>池模式 <b>${escapeHtml(flowers.pool_mode || "—")}</b></span>`
+        + `<span>选择预览 <b>${escapeHtml(sel.status || "—")}</b></span>`
+        + `${sel.selected ? `<span>选中 <b>${escapeHtml(sel.selected.name || sel.selected.effect_id || "—")}</b></span>` : ""}`
+        + `${sel.selection_blocked_by ? `<span>阻断 <b>${escapeHtml(sel.selection_blocked_by)}</b></span>` : ""}</div>`
+        + `<div class="jy-kv"><span>气泡预览 <b>${escapeHtml(bubble.status || "—")}</b>`
+        + `${bubble.selected ? ` (${escapeHtml(bubble.selected.name || bubble.selected.effect_id || "—")})` : ""}</span></div>`
+        + (rows
+          ? `<table class="jy-table"><thead><tr><th>名称</th><th>缓存</th><th>SDK</th><th>缓存可用</th><th>可编译</th></tr></thead><tbody>${rows}</tbody></table>`
+          : `<div class="hint">花字资源库为空或不可读</div>`)
+        + `<div class="hint">草稿已应用花字(${applied.length}):</div>`
+        + (appliedRows ? `<ul class="jy-list">${appliedRows}</ul>` : `<div class="hint">无</div>`)
+        + (orphan.length ? `<div class="hint">孤立素材:${escapeHtml(orphanText)}</div>` : "")
+        + `</div>`;
+    }
+
+    function renderJyAnimations(anims) {
+      if (!anims) return "";
+      const items = Array.isArray(anims.items) ? anims.items : [];
+      const applied = Array.isArray(anims.draft_applied) ? anims.draft_applied : [];
+      const orphan = Array.isArray(anims.orphan_materials) ? anims.orphan_materials : [];
+      const sel = anims.selection_preview || {};
+      const hook = anims.opening_title_animation || {};
+      const hookCands = Array.isArray(hook.candidates) ? hook.candidates : [];
+      const hookApplied = Array.isArray(hook.draft_applied) ? hook.draft_applied : [];
+      const rows = items.slice(0, 120).map((it) => `<tr>`
+        + `<td>${escapeHtml(it.name || "—")}</td>`
+        + `<td>${it.verified ? "是" : "否"}</td>`
+        + `<td>${it.cache_available ? "是" : "否"}</td>`
+        + `<td>${escapeHtml(it.sdk_compatibility || "—")}</td></tr>`).join("");
+      const appliedRows = applied.map((f) => `<li>${escapeHtml(f.language || "")} · ${escapeHtml(f.name || f.effect_id || "—")}`
+        + ` · type=${escapeHtml(f.type || "—")} · applied=${escapeHtml(String(f.draft_applied))}`
+        + ` · identity=${f.identity_complete ? "完整" : "不完整"} · ownership=${escapeHtml(f.ownership || "—")}</li>`).join("");
+      const hookRows = hookCands.map((c) => `<li>${escapeHtml(c.name || "—")} · verified=${c.verified ? "是" : "否"}`
+        + ` · cache=${c.cache_available ? "是" : "否"} · usable=${c.usable ? "是" : "否"}`
+        + ` · sdk=${escapeHtml(c.sdk_compatibility || "—")}</li>`).join("");
+      const hookAppliedRows = hookApplied.map((f) => `<li>${escapeHtml(f.name || f.effect_id || "—")}`
+        + ` · applied=${escapeHtml(String(f.draft_applied))} · ownership=${escapeHtml(f.ownership || "—")}</li>`).join("");
+      return `<div class="jy-section"><h3>文字动画资源池 ${jyBadge(anims.status)}</h3>`
+        + `<div class="jy-kv"><span>intro 池 <b>${anims.intro_pool_size ?? items.length}</b></span>`
+        + `<span>verified <b>${anims.verified_count ?? 0}</b></span>`
+        + `<span>缓存可用 <b>${anims.cache_available_count ?? 0}</b></span>`
+        + `<span>SDK 兼容 <b>${anims.sdk_compatible_count ?? 0}</b></span>`
+        + `<span>loop 池 <b>${anims.loop_pool_size ?? 0}</b></span>`
+        + `<span>outro 池 <b>${anims.outro_pool_size ?? 0}</b></span></div>`
+        + `<div class="jy-kv"><span>池模式 <b>${escapeHtml(anims.pool_mode || "—")}</b></span>`
+        + `<span>配置名 <b>${escapeHtml(anims.configured_name || "—")}</b></span>`
+        + `<span>选择预览 <b>${escapeHtml(sel.status || "—")}</b></span>`
+        + `${sel.selected ? `<span>选中 <b>${escapeHtml(sel.selected.name || sel.selected.effect_id || "—")}</b></span>` : ""}`
+        + `${sel.degraded_reason ? `<span>降级原因 <b>${escapeHtml(sel.degraded_reason)}</b></span>` : ""}</div>`
+        + (rows
+          ? `<table class="jy-table"><thead><tr><th>intro 名称</th><th>verified</th><th>缓存可用</th><th>SDK</th></tr></thead><tbody>${rows}</tbody></table>`
+          : `<div class="hint">文字动画资源库为空或不可读</div>`)
+        + `<div class="hint">草稿已应用文字动画(${applied.length}):</div>`
+        + (appliedRows ? `<ul class="jy-list">${appliedRows}</ul>` : `<div class="hint">无</div>`)
+        + `<div class="hint">开场标题动画候选(${hookCands.length}):</div>`
+        + (hookRows ? `<ul class="jy-list">${hookRows}</ul>` : `<div class="hint">无</div>`)
+        + `<div class="hint">开场标题草稿已应用动画(${hookApplied.length}):</div>`
+        + (hookAppliedRows ? `<ul class="jy-list">${hookAppliedRows}</ul>` : `<div class="hint">无</div>`)
+        + (orphan.length ? `<div class="hint">孤立动画素材:${orphan.length} 条</div>` : "")
+        + `</div>`;
+    }
+
+    function renderJianyingDetails(snapshot) {
+      const text = snapshot.text_content || {};
+      const meta = snapshot.meta || {};
+      const warnings = Array.isArray(snapshot.warnings) ? snapshot.warnings : [];
+      const title = text.opening_title || {};
+      const titleText = title.status === "ok"
+        ? (title.text || "(空)")
+        : `未生成/不可读(${title.status || "—"})`;
+      jianyingDetailsBody.innerHTML =
+        `<div class="jy-kv">`
+        + `<span>任务 <b>${escapeHtml(snapshot.thread_id || "仅全局资源池")}</b></span>`
+        + `<span>任务状态 <b>${escapeHtml(snapshot.task_status || "—")}</b></span>`
+        + `<span>总体 <b>${escapeHtml(snapshot.status || "—")}</b></span>`
+        + `<span>快照 <b>${escapeHtml(snapshot.snapshot_id || "—")}</b></span>`
+        + `<span>同步时间 <b>${escapeHtml(snapshot.synced_at || "—")}</b></span>`
+        + `<span>配置加载 <b>${escapeHtml(meta.config_loaded_at || "—")}</b></span>`
+        + `<span>资源读取 <b>${escapeHtml(meta.resource_file_read_at || "—")}</b></span>`
+        + `<span>兼容表 <b>${escapeHtml(meta.compat_table_status || "—")}</b></span>`
+        + `<span>SDK缓存 <b>${escapeHtml(meta.sdk_registry_cache || "—")}</b></span>`
+        + `</div>`
+        + `<div class="hint">只读快照:不改草稿、不触发工作流。${escapeHtml(meta.config_note || "")}</div>`
+        + `<div class="jy-section"><h3>文字 ${jyBadge(text.status)}</h3>`
+        + `<div class="jy-kv"><span>来源 <b>${escapeHtml(text.source || "—")}</b></span>`
+        + `<span>开场标题 <b>${escapeHtml(titleText)}</b></span></div>`
+        + renderJyTextBranch("中文", text.zh)
+        + renderJyTextBranch("英文", text.en)
+        + `</div>`
+        + renderJyFlowers(snapshot.flowers)
+        + renderJyAnimations(snapshot.text_animations)
+        + `<div class="jy-section"><h3>警告(${warnings.length})</h3>`
+        + (warnings.length
+          ? `<ul class="jy-list">${warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>`
+          : `<div class="hint">无</div>`)
+        + `</div>`;
+    }
+
+    function renderJianyingSync() {
+      const view = getSyncButtonView(jianyingSyncState);
+      btnSyncJianyingContent.disabled = view.disabled;
+      btnSyncJianyingContent.textContent = view.label;
+      jianyingSyncStatus.textContent = jianyingSyncState.statusText || "";
+      jianyingSyncStatus.setAttribute("aria-busy", view.busy ? "true" : "false");
+      const phaseCls = {
+        syncing: "jy-syncing",
+        success: "jy-success",
+        partial: "jy-partial",
+        error: "jy-error",
+      }[jianyingSyncState.phase] || "";
+      jianyingSyncStatus.className = phaseCls;
+      const snapshot = jianyingSyncState.snapshot;
+      if (snapshot) {
+        jianyingContentDetails.hidden = false;
+        jianyingDetailsSummary.textContent =
+          `剪映内容快照详情 · ${snapshot.thread_id ? `任务 ${snapshot.thread_id}` : "仅全局资源池"}`;
+        renderJianyingDetails(snapshot);
+      }
+    }
+
+    btnSyncJianyingContent.addEventListener("click", async () => {
+      const threadId = currentJianyingThreadId();
+      const started = beginSync(jianyingSyncState, threadId);
+      jianyingSyncState = started.state;
+      renderJianyingSync();
+      if (!started.shouldFetch) return;
+      try {
+        const data = await postJson(CONSOLE_API_PATHS.syncJianyingContent, buildSyncPayload(threadId));
+        jianyingSyncState = applySyncResult(jianyingSyncState, {
+          snapshot: data,
+          currentThreadId: currentJianyingThreadId(),
+        });
+      } catch (err) {
+        jianyingSyncState = applySyncFailure(jianyingSyncState, err);
+      } finally {
+        renderJianyingSync();
+      }
+    });
+    renderJianyingSync();
 
     // 页面就绪即展示历史任务
     loadHistory();

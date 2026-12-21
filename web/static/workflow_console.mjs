@@ -48,6 +48,8 @@ export const CONSOLE_API_PATHS = Object.freeze({
   deleteRun: (threadId) => `/api/console/runs/${encodeURIComponent(threadId)}/delete`,
   // 2026-11-06:清除可再生缓存(维护入口)
   clearCache: "/api/console/cache/clear",
+  // 2026-12-21(第17期):只读同步当前任务的剪映草稿/花字/动画快照
+  syncJianyingContent: "/api/console/jianying-content/sync",
   // 只读探针:人工关卡恢复指引
   resumeStatus: (threadId) => `/api/workflow/runs/${encodeURIComponent(threadId)}/resume-status`,
   // 2026-11-06 阶段 2(人工关卡与剪映草稿导入):真实 payload 展示 + 打开草稿目录
