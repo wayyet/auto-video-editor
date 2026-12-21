@@ -623,6 +623,26 @@ CANVAS_WIDTH: int = 1080
 CANVAS_HEIGHT: int = 1920
 
 # ---------------------------------------------------------------------------
+# 节点⑥ storyline_recommend_text → 字幕草稿的字/字体渲染(2026-12-21 修复)
+# ---------------------------------------------------------------------------
+# 字体渲染开关:缺省关闭。剪映 ``content.styles[0].font`` 需要云端字体资源 ID,
+# 只有剪映客户端已下载该字体时才能正常渲染;本机 ``Cache`` 下无字体资源目录、
+# vendored SDK 的 FontType 也只是元数据扫描(非 GUI 实证),直接写会产出「字体
+# 丢失」草稿。故默认只记日志不落草稿,操作员实机确认字体可用后设
+# ``TEXT_STYLE_FONT_ENABLED=1`` 开启(与花字/动画同款 fail-closed 口径)。
+TEXT_STYLE_FONT_ENABLED: bool = (
+    os.environ.get("TEXT_STYLE_FONT_ENABLED", "0").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+
+#: 本地字体候选名 → vendored SDK ``FontType`` 成员名。只登记**枚举中确实存在**
+#: 的成员;``Roboto-Bold.ttf`` 在 FontType 中无对应条目,保持降级不写。
+#: 编译器按成员名取 ``FontType.<member>.value``(EffectMeta)挂到 TextSegment.font。
+SUBTITLE_FONT_MEMBERS: dict[str, str] = {
+    "SourceHanSansCN-Bold.otf": "SourceHanSansCN_Bold",
+}
+
+# ---------------------------------------------------------------------------
 # 节点 10:inject_text_fx(阶段 4,2026-11-09)—— 字幕默认入场动画
 # ---------------------------------------------------------------------------
 # 默认入场动画名:按 templates/text_resource_library.json(VIP 库)精确匹配;

@@ -28,7 +28,11 @@ _DEFAULT_MAX_LINE_WIDTH = 0.82
 
 
 def style_to_text_style_kwargs(style: dict[str, Any] | None) -> dict[str, Any]:
-    """工作流 style dict → ``TextStyle`` 构造 kwargs(纯函数,不构造 SDK 对象)。"""
+    """工作流 style dict → ``TextStyle`` 构造 kwargs(纯函数,不构造 SDK 对象)。
+
+    ``style["font_member"]``(2026-12-21 受控字体路径)不属于 TextStyle:SDK 的
+    字体是 ``TextSegment.font``(EffectMeta),由编译器单独挂载,此处刻意忽略。
+    """
     style = style or {}
     color = style.get("color") or [1.0, 1.0, 1.0]
     if not isinstance(color, (list, tuple)) or len(color) != 3:

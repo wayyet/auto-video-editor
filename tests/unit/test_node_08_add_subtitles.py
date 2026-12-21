@@ -1140,3 +1140,165 @@ def test_node_08_falls_back_to_live_scout_when_report_missing(
 
     fake_scout.assert_called_once()
     assert out["subtitle_scout_report"] == report
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-21 修复:节点⑥ storyline_text_style_plan.items 逐组推荐真正落草稿
+# 回归背景:此前 _overlay_storyline_style 只读 default,而 LLM 常只返回 items
+# 不返回 default → 能力层用代码默认(24/#FFFFFF/bottom)补 default,与剪映默认
+# 逐项等值 → 恒等变换,截图中字幕零可观察变化。
+# ---------------------------------------------------------------------------
+def _realistic_text_style_plan() -> dict:
+    """console-fe98a8d3c2f7 实测 LLM 答案经 recommend_text 装配后的形态。"""
+    return {
+        "items": [
+            {
+                "group_id": "group_0001",
+                "font_zh": "SourceHanSansCN-Bold.otf",
+                "font_en": "Roboto-Bold.ttf",
+                "size": 72,
+                "color": "#FFFFFF",
+                "position": "center",
+            },
+            {
+                "group_id": "group_0002",
+                "font_zh": "SourceHanSansCN-Bold.otf",
+                "font_en": "Roboto-Bold.ttf",
+                "size": 24,
+                "color": "#FFFFFF",
+                "position": "bottom",
+            },
+        ],
+        "default": {
+            "font_zh": "SourceHanSansCN-Bold.otf",
+            "font_en": "Roboto-Bold.ttf",
+            "size": 24,
+            "color": "#FFFFFF",
+            "position": "bottom",
+        },
+        "method": "llm",
+    }
+
+
+def test_storyline_recommendation_group_priority() -> None:
+    """group_id 命中 items > default;未命中不回落 items[0];非法 plan → None。"""
+    from nodes.node_08_add_subtitles import _storyline_style_recommendation
+
+    plan = _realistic_text_style_plan()
+    assert _storyline_style_recommendation(plan, "group_0001")["size"] == 72
+    assert _storyline_style_recommendation(plan, "group_0002")["size"] == 24
+    assert _storyline_style_recommendation(plan, "group_unknown") == plan["default"]
+    assert _storyline_style_recommendation(plan) == plan["default"]
+    for bad in (None, {}, "not-a-dict", {"items": []}, {"default": "not-a-dict"}):
+        assert _storyline_style_recommendation(bad, "group_0001") is None
+    # 非法 items 不抛异常(永不抛异常契约),回落 default
+    assert _storyline_style_recommendation(
+        {"items": 42, "default": {"size": 24}}, "group_0001"
+    ) == {"size": 24}
+
+
+def test_overlay_group_style_overrides_size_position_color() -> None:
+    """传 group_id 才拿到 72/center;不传(group 上下文缺失)仍走 default。"""
+    from nodes.node_08_add_subtitles import (
+        _JIANYING_DEFAULT_STYLE,
+        _overlay_storyline_style,
+    )
+
+    plan = _realistic_text_style_plan()
+    style, notes = _overlay_storyline_style(
+        dict(_JIANYING_DEFAULT_STYLE), plan, lang="zh", group_id="group_0001"
+    )
+    assert style["size"] == 10.0  # 72/24=3.0 夹取 2.0 → 5.0*2.0
+    assert style["transform_y"] == 0.0  # center
+    assert any("字号" in n for n in notes)
+    assert any("字幕位置" in n for n in notes)
+
+    identity, _ = _overlay_storyline_style(
+        dict(_JIANYING_DEFAULT_STYLE), plan, lang="zh"
+    )
+    assert identity == _JIANYING_DEFAULT_STYLE
+
+
+def test_node_08_applies_per_group_style_to_subtitle_spec(tmp_path: Path) -> None:
+    """端到端:组1 两条字幕放大居中、组2 保持默认,样式进 SubtitleSpec.style。"""
+    draft_file = _write_draft(tmp_path, _zh_draft())
+    state = _zh_state(draft_file, tmp_path, "第一句。第二句!", "第三句")
+    state["storyline_text_style_plan"] = _realistic_text_style_plan()
+
+    out = add_subtitles(state)
+
+    spec = _spec_of(draft_file)
+    sizes = [s.style["size"] for s in spec.subtitles]
+    positions = [s.style["transform_y"] for s in spec.subtitles]
+    assert sizes == [10.0, 10.0, 5.0], sizes
+    assert positions == [0.0, 0.0, -0.8], positions
+    assert any(
+        "组 group_0001 storyline 推荐样式已生效" in entry
+        for entry in out["status_log"]
+    )
+
+
+def test_node_08_without_plan_keeps_subtitle_style_unchanged(tmp_path: Path) -> None:
+    """无推荐时行为不变(回归锁):不传 plan 与传恒等 default 结果一致。"""
+    draft_file = _write_draft(tmp_path, _zh_draft())
+    state = _zh_state(draft_file, tmp_path, "第一句。", "第三句")
+    add_subtitles(state)
+    baseline = [s.style for s in _spec_of(draft_file).subtitles]
+
+    state["storyline_text_style_plan"] = {
+        "default": {"size": 24, "color": "#FFFFFF", "position": "bottom"},
+        "method": "fallback",
+    }
+    add_subtitles(state)
+    assert [s.style for s in _spec_of(draft_file).subtitles] == baseline
+
+
+def test_font_member_gated_and_not_leaked_into_text_style(monkeypatch) -> None:
+    """字体:默认关闭不写草稿;开启且命中 SDK FontType 才写 font_member。"""
+    import config
+    from jianying_sdk.style_mapper import style_to_text_style_kwargs
+    from nodes.node_08_add_subtitles import (
+        _JIANYING_DEFAULT_STYLE,
+        _overlay_storyline_style,
+    )
+
+    plan = _realistic_text_style_plan()
+    style, notes = _overlay_storyline_style(
+        dict(_JIANYING_DEFAULT_STYLE), plan, group_id="group_0001"
+    )
+    assert "font_member" not in style
+    assert any("不落草稿" in n for n in notes)
+
+    monkeypatch.setattr(config, "TEXT_STYLE_FONT_ENABLED", True)
+    style_on, notes_on = _overlay_storyline_style(
+        dict(_JIANYING_DEFAULT_STYLE), plan, group_id="group_0001"
+    )
+    assert style_on["font_member"] == "SourceHanSansCN_Bold"
+    assert any("字体渲染已开启" in n for n in notes_on)
+    assert "font_member" not in style_to_text_style_kwargs(style_on)
+
+
+def test_compiler_mounts_font_only_when_enabled(monkeypatch) -> None:
+    """编译期二次守卫:开关关闭不挂字体;开启后 content.styles[0].font.id 落地。"""
+    import config
+    from jianying_sdk._sdk_loader import sdk
+    from jianying_sdk.compiler import _build_subtitles
+    from jianying_sdk.spec import DraftBuildSpec, SubtitleSpec
+
+    sub = SubtitleSpec(
+        subtitle_id="text-zh-1", text="测试", start_us=0, end_us=1_000_000,
+        style={"size": 10.0, "font_member": "SourceHanSansCN_Bold"},
+    )
+    spec = DraftBuildSpec(job_id="job", subtitles=[sub])
+
+    monkeypatch.setattr(config, "TEXT_STYLE_FONT_ENABLED", False)
+    built = _build_subtitles(None, spec, {})
+    assert built[0][1].font is None
+
+    monkeypatch.setattr(config, "TEXT_STYLE_FONT_ENABLED", True)
+    built = _build_subtitles(None, spec, {})
+    segment = built[0][1]
+    assert segment.font is sdk().FontType.SourceHanSansCN_Bold.value
+    content = json.loads(segment.export_material()["content"])
+    assert content["styles"][0]["font"]["id"] == segment.font.resource_id
+    assert content["styles"][0]["size"] == 10.0

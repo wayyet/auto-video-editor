@@ -341,11 +341,15 @@ def _group_spans_from_draft(
 
 
 def _build_zh_subtitles(
-    draft: dict, state: WorkflowState, style: dict
+    draft: dict, state: WorkflowState, style: dict, text_style_plan: Any = None
 ) -> tuple[list[dict], list[dict], list[str]]:
     """构造中文字幕 materials + state 段落元数据;返回 (materials, segments, notes)。
 
-    空输入(无旁白/无 plan/组映射失败)→ ([], [], notes),调用方不写草稿。
+    ``style`` 是 scout 换算后的**基础样式**;``text_style_plan`` 是节点⑥
+    ``storyline_text_style_plan``。2026-12-21 修复:按 ``spans`` 的 group_id
+    逐组叠加 ``items`` 推荐(此前只读 ``default``,而 LLM 常不返回 default →
+    恒等变换,推荐彻底失效)。每组样式独立进 material 私有键 ``style`` →
+    ``SubtitleSpec.style`` → SDK 编译落草稿。
     """
     notes: list[str] = []
     spans = _group_spans_from_draft(draft, state)
@@ -369,6 +373,13 @@ def _build_zh_subtitles(
         if not text:
             continue
         sentences = _split_sentences(text)
+        # 逐组样式:group_id 与 recommend_text.items[].group_id 同源(见
+        # _group_spans_from_draft 的 subtitle_style.group_id 兜底注释)。
+        group_style, group_notes = _overlay_storyline_style(
+            copy.deepcopy(style), text_style_plan, lang="zh", group_id=gid
+        )
+        for note in group_notes:
+            notes.append(f"组 {gid} storyline 推荐样式已生效:{note}")
         for (s_us, d_us), sentence in zip(_proportional_ranges(start_us, end_us, sentences), sentences):
             if d_us <= 0 or not sentence:
                 continue
@@ -378,7 +389,7 @@ def _build_zh_subtitles(
                     content=sentence,
                     start_us=s_us,
                     duration_us=d_us,
-                    style=style,
+                    style=group_style,
                     track_name=_ZH_TRACK_NAME,
                     id_prefix=_ZH_ID_PREFIX,
                     extra={"text_zh": sentence},
@@ -723,8 +734,33 @@ def _font_file_available(name: Any) -> bool:
         return False
 
 
+def _storyline_style_recommendation(
+    text_style_plan: Any, group_id: str | None = None
+) -> dict | None:
+    """挑选本次要叠加的推荐记录(纯函数)。
+
+    2026-12-21 修复:此前只读 ``plan.default``,``plan.items``(逐组推荐)是死端 ——
+    LLM 常只返回 items 不返回 default,能力层便用代码默认 24/#FFFFFF/bottom
+    补 default,恰好与剪映默认等值,造成「节点跑了但零可观察效果」。
+
+    优先级:``group_id`` 命中 ``items[].group_id`` > ``default`` > None(不叠加)。
+    group_id 未命中时**不**回落 items[0](下标配对是能力层的组装语义,不能跨
+    节点复用),避免把 A 组样式错贴到 B 组字幕上。
+    """
+    plan = text_style_plan if isinstance(text_style_plan, dict) else None
+    if not plan:
+        return None
+    if group_id:
+        items = plan.get("items")
+        for item in items if isinstance(items, (list, tuple)) else []:
+            if isinstance(item, dict) and str(item.get("group_id") or "") == group_id:
+                return item
+    default_rec = plan.get("default")
+    return default_rec if isinstance(default_rec, dict) else None
+
+
 def _overlay_storyline_style(
-    style: dict, text_style_plan: Any, *, lang: str = "zh"
+    style: dict, text_style_plan: Any, *, lang: str = "zh", group_id: str | None = None
 ) -> tuple[dict, list[str]]:
     """P4(决定 2 选 A):storyline 推荐(``storyline_text_style_plan``)叠加到基础样式。
 
@@ -733,23 +769,26 @@ def _overlay_storyline_style(
     ``style_request`` 键无写者,已于 2026-12-20 随预留键清理删除),
     不实现 —— 见执行记录偏差。
 
-    只叠加语义明确、且有剪映渲染路径的字段(plan 的 ``default``,node_08/08b
-    无 group 上下文,per-group items 无法映射):
+    ``group_id`` 传入时按 :func:`_storyline_style_recommendation` 取逐组推荐
+    (node_08 中文线在 ``_build_zh_subtitles`` 里逐组调用);不传时取 ``default``
+    (node_08b 英文线无 group 上下文,沿用原语义)。
+
+    只叠加语义明确、且有剪映渲染路径的字段:
     - size:    推荐值 / 基准 24px 的比值缩放剪映 size(复用 ``_scaled`` 夹取 0.6~2.0);
     - color:   ``#RRGGBB(AA)`` → [r,g,b] 浮点;非法/缺省保留原值;
     - position: bottom/center/middle/top → ``transform_y``;未知值保留原值;
-    - font:    ``font_zh``(zh)/``font_en``(en)仅检查 ``config.ASSETS_FONTS_DIR``
-      存在性并记 note —— 原生 content JSON(``build_text_content_json``)暂无字体
-      渲染路径,不落草稿;查不到同样只记 note,样式回落不变。
+    - font:    ``font_zh``(zh)/``font_en``(en)先查 ``config.ASSETS_FONTS_DIR``
+      记 note;只有 ``config.TEXT_STYLE_FONT_ENABLED`` 开启且字体名在
+      ``config.SUBTITLE_FONT_MEMBERS``(SDK FontType 实证枚举)命中时,才写
+      ``style["font_member"]`` 交给 SDK 编译器挂字体 —— 默认关闭,不写坏草稿。
 
-    plan 缺失/非 dict/无 default → 原样返回([],无 note)。推荐 stub 默认
+    plan 缺失/非 dict/无匹配推荐 → 原样返回([],无 note)。推荐 stub 默认
     (24 / bottom / #FFFFFF)与剪映默认逐项等值 → 恒等变换,「无推荐时行为不变」
     由构造成立。永不抛异常:非法输入一律原样返回。
     """
     notes: list[str] = []
-    plan = text_style_plan if isinstance(text_style_plan, dict) else None
-    default_rec = plan.get("default") if plan else None
-    if not isinstance(default_rec, dict):
+    default_rec = _storyline_style_recommendation(text_style_plan, group_id)
+    if default_rec is None:
         return style, notes
 
     # --- size(比值锚定,复用 scout 的夹取)---
@@ -789,19 +828,24 @@ def _overlay_storyline_style(
                 f"字幕位置 {position}(transform_y {before_y} → {target_y})"
             )
 
-    # --- font(仅存在性检查 + 日志;无渲染路径,不落草稿)---
+    # --- font(存在性检查 + 受控渲染路径)---
     font_key = "font_en" if lang == "en" else "font_zh"
     font_name = default_rec.get(font_key)
     if isinstance(font_name, str) and font_name.strip():
         if _font_file_available(font_name):
-            notes.append(
-                f"推荐字体 {font_name} 本机资源库存在(仅记录:原生字幕暂无字体渲染路径,"
-                "样式不落草稿)"
-            )
+            notes.append(f"推荐字体 {font_name} 本机资源库存在")
         else:
+            notes.append(f"推荐字体 {font_name} 本机资源库不存在,回落当前默认(仅记录)")
+        member = config.SUBTITLE_FONT_MEMBERS.get(font_name.strip())
+        if config.TEXT_STYLE_FONT_ENABLED and member:
+            # 只有显式开关 + SDK FontType 有对应资源才落草稿;编译器按成员名
+            # 挂 TextSegment.font → content.styles[0].font.id。
+            style["font_member"] = member
+            notes.append(f"推荐字体 {font_name} → SDK FontType.{member}(字体渲染已开启)")
+        else:
+            reason = "TEXT_STYLE_FONT_ENABLED 未开启" if member else "SDK FontType 无对应字体资源"
             notes.append(
-                f"推荐字体 {font_name} 本机资源库不存在,回落当前默认(仅记录,"
-                "原生字幕暂无字体渲染路径)"
+                f"推荐字体 {font_name} 不落草稿({reason}:原生字幕字体需剪映客户端已下载资源)"
             )
     return style, notes
 
@@ -1001,19 +1045,22 @@ def add_subtitles(state: WorkflowState) -> dict:
     if scout_report is None:
         scout_report = _run_subtitle_scout(state.get("video_input_path", ""))
     _style, scout_notes = _style_from_scout(scout_report)
-    # P4(决定 2 选 A):storyline 推荐(storyline_text_style_plan)叠加在 scout 换算
-    # 结果之上 —— 字幕基础样式的单一决策点。B1 后 zh 侧换算结果暂无草稿落点,
-    # 叠加说明按契约落 status_log;草稿仍不修改(回归锁 test_add_subtitles_
-    # preserves_existing_script_subtitles)。zh 侧样式真实落草稿的通道待后续阶段。
-    _style, plan_notes = _overlay_storyline_style(
-        _style, state.get("storyline_text_style_plan"), lang="zh"
+    # P4(决定 2 选 A):storyline 推荐叠加在 scout 换算结果之上。
+    # 2026-12-21 修复:逐组叠加下沉到 _build_zh_subtitles(那里才有 group_id,
+    # 能消费 plan.items);此处只取 default 层说明落 status_log 保持日志契约,
+    # 不再把 default 叠加结果当 base 传下去(否则会双重叠加)。
+    text_style_plan = state.get("storyline_text_style_plan")
+    _, plan_notes = _overlay_storyline_style(
+        copy.deepcopy(_style), text_style_plan, lang="zh"
     )
 
     # 阶段 1(2026-11-09 效果缺失修复):中文旁白字幕原生落草稿 —— 本节点是
     # 中文字幕唯一写入口。时机在 node_07 时长适配之后(读 snapshot2):组→时间
     # 区间从当前草稿视频段按源范围反推,关卡①人工调序与压缩后的时间变化天然被
     # 吸收。空输入(无旁白/无 plan)→ 不写草稿,仅记 notes(常态跳过路径)。
-    zh_materials, zh_segments, zh_notes = _build_zh_subtitles(draft, state, _style)
+    zh_materials, zh_segments, zh_notes = _build_zh_subtitles(
+        draft, state, _style, text_style_plan
+    )
 
     # 阶段 2(2026-11-09 效果缺失修复):中文配音权威轨重写 —— 读 voiceover.json
     # 有效段,按当前草稿组区间重铺(自愈 node_07 压缩/关卡①调序导致的错位);

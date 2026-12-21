@@ -19,6 +19,7 @@
 """
 from __future__ import annotations
 
+import config
 import json
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -317,6 +318,16 @@ def _build_subtitles(script, spec: DraftBuildSpec, refs: dict[str, Any]) -> list
             border=jy.TextBorder(**border_kwargs) if border_kwargs else None,
             clip_settings=jy.ClipSettings(**clip_kwargs),
         )
+        # 2026-12-21 节点⑥修复:字体受控渲染路径。style.font_member 由
+        # node_08/_overlay_storyline_style 在 TEXT_STYLE_FONT_ENABLED 开启且
+        # 字体名命中 SDK FontType 时写入;此处再校验开关与成员白名单,避免 spec
+        # 里残留/注入任意 SDK 属性。未开启时保持系统默认字体(不写坏草稿)。
+        if config.TEXT_STYLE_FONT_ENABLED:
+            font_member = (sub.style or {}).get("font_member")
+            if font_member in config.SUBTITLE_FONT_MEMBERS.values():
+                font_meta = getattr(jy.FontType, str(font_member), None)
+                if font_meta is not None:
+                    segment.font = font_meta.value
         built.append((sub, segment))
     return built
 
