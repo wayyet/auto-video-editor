@@ -643,6 +643,46 @@ SUBTITLE_FONT_MEMBERS: dict[str, str] = {
 }
 
 # ---------------------------------------------------------------------------
+# 节点⑥正文角色护栏(第17期阶段 2,2026-12-21)
+# ---------------------------------------------------------------------------
+# 逐组推荐一旦真正被 node_08 消费,旧任务里 size=72/position=center 这类
+# 「开场标题语义」推荐会直接放大并居中正文字幕。这里给出**方案建议值**,
+# 尚未用 9:16 实机样本校准,故做成可按环境变量调整的配置而非硬编码常量;
+# 能力层与消费层都按它归一化(见 storyline_capabilities/text_style_contract.py)。
+# 正文字号与位置的产品规范确定后,只需改这里,不需要改两处代码。
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(os.environ.get(name, str(default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.environ.get(name, str(default)).strip())
+    except (TypeError, ValueError):
+        return default
+
+
+TEXT_STYLE_BODY_SIZE_MIN: int = _env_int("TEXT_STYLE_BODY_SIZE_MIN", 18)
+TEXT_STYLE_BODY_SIZE_MAX: int = _env_int("TEXT_STYLE_BODY_SIZE_MAX", 32)
+TEXT_STYLE_BODY_SIZE_SCALE_MAX: float = _env_float("TEXT_STYLE_BODY_SIZE_SCALE_MAX", 1.5)
+TEXT_STYLE_BODY_POSITION_ALLOWLIST: tuple[str, ...] = tuple(
+    p.strip().lower()
+    for p in os.environ.get("TEXT_STYLE_BODY_POSITION_ALLOWLIST", "bottom").split(",")
+    if p.strip()
+) or ("bottom",)
+
+# ---------------------------------------------------------------------------
+# 剪映客户端字体资源证据(第17期阶段 3,2026-12-21)
+# ---------------------------------------------------------------------------
+# SDK FontType 只是元数据,枚举存在 ≠ 客户端已下载资源。只有操作员在剪映 UI
+# 下载目标字体后,用实机采样生成的 manifest 才能作为「可挂载」证据;未配置或
+# 证据过期一律 fail-closed(见 jianying_sdk/font_cache.py)。
+JIANYING_FONT_CACHE_ROOT: str = os.environ.get("JIANYING_FONT_CACHE_ROOT", "").strip()
+JIANYING_FONT_CACHE_MANIFEST: str = os.environ.get("JIANYING_FONT_CACHE_MANIFEST", "").strip()
+
+# ---------------------------------------------------------------------------
 # 节点 10:inject_text_fx(阶段 4,2026-11-09)—— 字幕默认入场动画
 # ---------------------------------------------------------------------------
 # 默认入场动画名:按 templates/text_resource_library.json(VIP 库)精确匹配;

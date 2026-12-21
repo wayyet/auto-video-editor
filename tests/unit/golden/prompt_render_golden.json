@@ -1,8 +1,8 @@
 {
   "meta": {
     "note": "单 Loader golden 基线(2026-11-04 阶段2 重录):旧聊天运行时 open_storyline.utils.prompts 已删除,唯一 Loader 为 storyline_capabilities.prompts,数据目录 prompts/tasks/。sha_* 字段供后续重构逐文件复算比对。",
-    "base_commit": "c88c583a8516a2d45f4ac96d20c3739cf945c6a0",
-    "generated_at": "2026-12-20T20:17:55",
+    "base_commit": "109e5fbe7bad859989067b69c803d207036e0547",
+    "generated_at": "2026-12-21T12:58:15",
     "file_count": 40
   },
   "files": [
@@ -11,9 +11,9 @@
       "kind": "elementrec_text",
       "lang": "en",
       "part": "system",
-      "sha_template": "b7d8d6f4b199ac528ae04a6cbb4d4af6a2f4d9465377d5cb88a70d44a4ec5037",
-      "sha_load_prompt": "b7d8d6f4b199ac528ae04a6cbb4d4af6a2f4d9465377d5cb88a70d44a4ec5037",
-      "sha_render_prompt": "b7d8d6f4b199ac528ae04a6cbb4d4af6a2f4d9465377d5cb88a70d44a4ec5037",
+      "sha_template": "2bb69d11740db679403ae623ad1ce2e04ab88e61352aa979b5068439cc627e88",
+      "sha_load_prompt": "2bb69d11740db679403ae623ad1ce2e04ab88e61352aa979b5068439cc627e88",
+      "sha_render_prompt": "2bb69d11740db679403ae623ad1ce2e04ab88e61352aa979b5068439cc627e88",
       "variable_count": 0,
       "variables": {}
     },
@@ -22,11 +22,12 @@
       "kind": "elementrec_text",
       "lang": "en",
       "part": "user",
-      "sha_template": "efe75a56387f7d9fa589cb9647e9eac00fe02d21953d579cd192db1a4cc1881e",
-      "sha_load_prompt": "efe75a56387f7d9fa589cb9647e9eac00fe02d21953d579cd192db1a4cc1881e",
-      "sha_render_prompt": "66bd75b19090986faba5a55b411832b7d92ddec7c980973cf979dc6cb6411819",
-      "variable_count": 3,
+      "sha_template": "383107a8388e0bb1443c5e83287db2a3c20156d0c210111e95dfc1b5822a2441",
+      "sha_load_prompt": "383107a8388e0bb1443c5e83287db2a3c20156d0c210111e95dfc1b5822a2441",
+      "sha_render_prompt": "424ac6d923a7db94cda809b2112e8a784eeaa4ad9e0798b571e9953ab4eb181e",
+      "variable_count": 4,
       "variables": {
+        "groups": "<groups>",
         "scripts": "<scripts>",
         "candidates": "<candidates>",
         "user_request": "<user_request>"
@@ -37,9 +38,9 @@
       "kind": "elementrec_text",
       "lang": "zh",
       "part": "system",
-      "sha_template": "4be2d16735ccf012764cbc878c04e1ecfb787c4659dbd7511b22e4eb3f03a03e",
-      "sha_load_prompt": "4be2d16735ccf012764cbc878c04e1ecfb787c4659dbd7511b22e4eb3f03a03e",
-      "sha_render_prompt": "4be2d16735ccf012764cbc878c04e1ecfb787c4659dbd7511b22e4eb3f03a03e",
+      "sha_template": "ffcad5429ee7c336e81fb42d71cf148653e0b6356a9575c20a7bd18d46e7dc94",
+      "sha_load_prompt": "ffcad5429ee7c336e81fb42d71cf148653e0b6356a9575c20a7bd18d46e7dc94",
+      "sha_render_prompt": "ffcad5429ee7c336e81fb42d71cf148653e0b6356a9575c20a7bd18d46e7dc94",
       "variable_count": 0,
       "variables": {}
     },
@@ -48,11 +49,12 @@
       "kind": "elementrec_text",
       "lang": "zh",
       "part": "user",
-      "sha_template": "d04094c95da48ce95b3420d2b8a0a9c48866328ec661ab2771569b58ed4fe369",
-      "sha_load_prompt": "d04094c95da48ce95b3420d2b8a0a9c48866328ec661ab2771569b58ed4fe369",
-      "sha_render_prompt": "c738e1fedac4e00487a6403c2259a926d0e137bf35cad642d7c0ffb440cd26ed",
-      "variable_count": 3,
+      "sha_template": "7ab642b2d132f790182933780d819291428d25d6d7bd04afe0134a361e1282c8",
+      "sha_load_prompt": "7ab642b2d132f790182933780d819291428d25d6d7bd04afe0134a361e1282c8",
+      "sha_render_prompt": "05789e514275ce33db7e111493331f67d94a77797288a0095be70edddd9eea78",
+      "variable_count": 4,
       "variables": {
+        "groups": "<groups>",
         "scripts": "<scripts>",
         "candidates": "<candidates>",
         "user_request": "<user_request>"

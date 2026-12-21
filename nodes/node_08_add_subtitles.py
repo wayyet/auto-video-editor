@@ -63,6 +63,12 @@ from nodes.storyline._common import (
     effective_canonical_plan,
 )
 from state import WorkflowState
+from storyline_capabilities.text_style_contract import (
+    BODY_DEFAULT_STYLE,
+    normalize_body_recommendation,
+    role_of,
+    role_rejection,
+)
 from video_edit_capabilities import subtitle_style as sty
 from video_edit_capabilities.subtitle_scout import subtitle_scout
 
@@ -692,16 +698,30 @@ def _scaled(default_value: float, ratio: float, key: str) -> float:
     return round(default_value * min(hi, max(lo, ratio)), 2)
 
 
+def _scaled_body(default_value: float, ratio: float, key: str = "size") -> float:
+    """正文样式专用缩放:上限取正文配置,不沿用 scout/标题的宽松上限。
+
+    第17期阶段 2:``TEXT_STYLE_BODY_SIZE_SCALE_MAX``(建议 1.5)独立于
+    ``_STYLE_SCALE_LIMITS``(0.6~2.0),正文字幕不被标题语义推到 2 倍。
+    """
+    lo, hi = _STYLE_SCALE_LIMITS[key]
+    hi = min(hi, float(config.TEXT_STYLE_BODY_SIZE_SCALE_MAX))
+    return round(default_value * min(hi, max(lo, ratio)), 2)
+
+
 def _safe_ratio(rec_px: float, base_px: float) -> float:
     """建议值 / baseline 值。baseline 缺失或为 0 时返回 1.0(即"不用改")。"""
     return float(rec_px) / float(base_px) if base_px else 1.0
 
 
 def _hex_to_rgb_floats(value: Any) -> list[float] | None:
-    """'#RRGGBB' / '#RRGGBBAA' → [r, g, b] 0-1 浮点(round 4);非法返回 None。
+    """'#RRGGBB' → [r, g, b] 0-1 浮点(round 4);非法返回 None。
 
     剪映 style 的 color 是 0-1 浮点三元组(``_JIANYING_DEFAULT_STYLE["color"]``),
     storyline 推荐的是 ``#RRGGBB`` 字符串,这里是两者唯一的换算点。
+    第17期阶段 4 明确只支持 6 位:``#RRGGBBAA`` 的 alpha 在本链路无 SDK
+    TextStyle.alpha 落点,按非法输入回落(由正文护栏给出明确 note),不假装
+    透明度已生效。
     """
     if not isinstance(value, str):
         return None
@@ -709,7 +729,7 @@ def _hex_to_rgb_floats(value: Any) -> list[float] | None:
     if not text.startswith("#"):
         return None
     hex_part = text[1:]
-    if len(hex_part) not in (6, 8):
+    if len(hex_part) != 6:
         return None
     try:
         r = int(hex_part[0:2], 16)
@@ -774,24 +794,44 @@ def _overlay_storyline_style(
     (node_08b 英文线无 group 上下文,沿用原语义)。
 
     只叠加语义明确、且有剪映渲染路径的字段:
-    - size:    推荐值 / 基准 24px 的比值缩放剪映 size(复用 ``_scaled`` 夹取 0.6~2.0);
-    - color:   ``#RRGGBB(AA)`` → [r,g,b] 浮点;非法/缺省保留原值;
+    - size:    推荐值 / 基准 24px 的比值缩放剪映 size(``_scaled_body`` 用正文上限);
+    - color:   ``#RRGGBB`` → [r,g,b] 浮点;非法/缺省保留原值;
     - position: bottom/center/middle/top → ``transform_y``;未知值保留原值;
     - font:    ``font_zh``(zh)/``font_en``(en)先查 ``config.ASSETS_FONTS_DIR``
-      记 note;只有 ``config.TEXT_STYLE_FONT_ENABLED`` 开启且字体名在
-      ``config.SUBTITLE_FONT_MEMBERS``(SDK FontType 实证枚举)命中时,才写
-      ``style["font_member"]`` 交给 SDK 编译器挂字体 —— 默认关闭,不写坏草稿。
+      记 note(仅代表项目本地文件,不代表剪映资源);只有开关开启、名字命中
+      ``config.SUBTITLE_FONT_MEMBERS``,且 ``font_cache`` 的剪映客户端实机
+      证据核验通过时才写 ``style["font_member"]`` 交给编译器挂字体。
+      默认关闭 + 探测失败 fail-closed,不写坏草稿。
 
     plan 缺失/非 dict/无匹配推荐 → 原样返回([],无 note)。推荐 stub 默认
     (24 / bottom / #FFFFFF)与剪映默认逐项等值 → 恒等变换,「无推荐时行为不变」
     由构造成立。永不抛异常:非法输入一律原样返回。
     """
     notes: list[str] = []
-    default_rec = _storyline_style_recommendation(text_style_plan, group_id)
-    if default_rec is None:
+    recommendation = _storyline_style_recommendation(text_style_plan, group_id)
+    if recommendation is None:
         return style, notes
 
-    # --- size(比值锚定,复用 scout 的夹取)---
+    # --- applies_to 角色路由:标题/未知语义不得进入正文字幕(阶段 2)---
+    role = role_of(recommendation)
+    rejection = role_rejection(role)
+    if rejection:
+        note = f"storyline 推荐不应用:{rejection}(group={group_id or 'default'},applies_to={role or '缺失'})"
+        notes.append(note)
+        logger.warning("storyline_style_role_rejected: role=%s group=%s", role, group_id or "default")
+        return style, notes
+
+    # --- 正文护栏(消费层二次校验;旧任务的历史 plan 同样被钳制,阶段 2)---
+    default_rec, guard_notes = normalize_body_recommendation(
+        recommendation,
+        base=BODY_DEFAULT_STYLE,
+        context=f"正文样式护栏[group={group_id or 'default'}]",
+    )
+    for note in guard_notes:
+        notes.append(note)
+        logger.warning("storyline_style_body_guard: %s", note)
+
+    # --- size(比值锚定,正文专用上限)---
     try:
         rec_size = float(default_rec.get("size"))
     except (TypeError, ValueError):
@@ -799,12 +839,13 @@ def _overlay_storyline_style(
     if rec_size > 0 and isinstance(style.get("size"), (int, float)):
         ratio = rec_size / _STORYLINE_SIZE_BASELINE_PX
         before = style["size"]
-        new_size = _scaled(float(before), ratio, "size")
+        new_size = _scaled_body(float(before), ratio)
         if new_size != before:
             style["size"] = new_size
             notes.append(
                 f"字号 {before} → {new_size}(storyline 推荐 {rec_size:g}px / 基准 "
-                f"{_STORYLINE_SIZE_BASELINE_PX:g}px)"
+                f"{_STORYLINE_SIZE_BASELINE_PX:g}px;正文缩放上限 "
+                f"x{float(config.TEXT_STYLE_BODY_SIZE_SCALE_MAX):g})"
             )
 
     # --- color(hex → 0-1 浮点三元组)---
@@ -838,12 +879,20 @@ def _overlay_storyline_style(
             notes.append(f"推荐字体 {font_name} 本机资源库不存在,回落当前默认(仅记录)")
         member = config.SUBTITLE_FONT_MEMBERS.get(font_name.strip())
         if config.TEXT_STYLE_FONT_ENABLED and member:
-            # 只有显式开关 + SDK FontType 有对应资源才落草稿;编译器按成员名
-            # 挂 TextSegment.font → content.styles[0].font.id。
-            style["font_member"] = member
-            notes.append(f"推荐字体 {font_name} → SDK FontType.{member}(字体渲染已开启)")
+            # 阶段 3:开关 + 白名单之外,必须再有剪映客户端实机资源证据;
+            # 探测失败/证据过期一律 fail-closed(编译器还会二次校验)。
+            from jianying_sdk.font_cache import STATUS_VERIFIED, font_resource_status
+
+            status, reason = font_resource_status(member)
+            if status == STATUS_VERIFIED:
+                style["font_member"] = member
+                notes.append(f"推荐字体 {font_name} → SDK FontType.{member}(实机资源证据已核验)")
+            else:
+                style.pop("font_member", None)
+                notes.append(f"推荐字体 {font_name} 不落草稿({status}:{reason})")
         else:
-            reason = "TEXT_STYLE_FONT_ENABLED 未开启" if member else "SDK FontType 无对应字体资源"
+            style.pop("font_member", None)
+            reason = "TEXT_STYLE_FONT_ENABLED 未开启" if member else "未加入允许字体映射"
             notes.append(
                 f"推荐字体 {font_name} 不落草稿({reason}:原生字幕字体需剪映客户端已下载资源)"
             )

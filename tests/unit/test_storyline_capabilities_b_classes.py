@@ -665,7 +665,12 @@ def test_recommend_text_method_llm_and_fallback_for_real_client() -> None:
     res = recommend_text(groups=[{"group_id": "g1"}], client=ok)
     assert res["method"] == "llm"
     assert res["items"][0]["size"] == 30
-    assert res["default"] == {"size": 28}
+    # 第17期阶段 1:default 由代码构造,字段完整且类型正确(模型只覆盖合法字段)
+    assert res["default"]["size"] == 28
+    assert set(res["default"]) >= {
+        "font_zh", "font_en", "size", "color", "position", "applies_to"
+    }
+    assert res["default"]["applies_to"] == "body_subtitle"
 
     class _Garbage:
         def chat(self, **_kw: object) -> str:

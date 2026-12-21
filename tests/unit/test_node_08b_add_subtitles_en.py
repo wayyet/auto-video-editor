@@ -116,8 +116,10 @@ def test_node_08b_applies_storyline_style_to_en_texts(tmp_path: Path) -> None:
     spec = _spec_of(en_file.parent)
     assert len(spec.subtitles) == 2
     style = spec.subtitles[0].style
-    assert style["size"] == 10.0  # 48/24 = 2.0 → 触顶夹取
-    assert style["transform_y"] == 0.8
+    # 第17期阶段 2:英文线复用 node_08 的 _overlay_storyline_style(default 层,
+    # 不做逐组化),因此同样受正文护栏:48→32、top→bottom。
+    assert style["size"] == 6.67  # 32/24=1.333 → 5.0*1.333
+    assert style["transform_y"] == -0.8
     assert style["color"] == [1.0, 0.0, 0.0]
     assert style["bold"] == _JIANYING_DEFAULT_STYLE["bold"]
 

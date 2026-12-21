@@ -476,7 +476,7 @@ def test_overlay_storyline_plan_absent_is_noop() -> None:
 
 
 def test_overlay_storyline_plan_overrides_size_position_color() -> None:
-    """文档例 2「有推荐时覆盖字号和位置」(+颜色):48px→2.0 夹取、top→0.8、红。"""
+    """颜色照常生效;第17期阶段 2 起正文字号/位置受护栏:48→32、top→bottom。"""
     from nodes.node_08_add_subtitles import (
         _JIANYING_DEFAULT_STYLE,
         _overlay_storyline_style,
@@ -487,15 +487,17 @@ def test_overlay_storyline_plan_overrides_size_position_color() -> None:
         dict(_JIANYING_DEFAULT_STYLE), plan, lang="zh"
     )
 
-    assert style["size"] == 10.0  # 48/24 = 2.0 → 触顶夹取
-    assert style["transform_y"] == 0.8
+    assert style["size"] == 6.67  # 48 被钳到 32 → 32/24=1.333 → 5.0*1.333
+    assert style["transform_y"] == -0.8  # top 不在正文白名单 → 回落 bottom
     assert style["color"] == [1.0, 0.0, 0.0]
     # 其他字段不被触碰
     assert style["border"] == _JIANYING_DEFAULT_STYLE["border"]
     assert style["bold"] == _JIANYING_DEFAULT_STYLE["bold"]
     assert any("字号" in n for n in notes)
     assert any("字幕颜色" in n for n in notes)
-    assert any("字幕位置" in n for n in notes)
+    joined = " | ".join(notes)
+    assert "正文字号 48 → 32" in joined and "标题语义不得污染正文" in joined
+    assert "正文位置 'top' → 'bottom'" in joined and "白名单" in joined
 
 
 def test_overlay_storyline_font_unavailable_notes_fallback() -> None:
@@ -1198,7 +1200,11 @@ def test_storyline_recommendation_group_priority() -> None:
 
 
 def test_overlay_group_style_overrides_size_position_color() -> None:
-    """传 group_id 才拿到 72/center;不传(group 上下文缺失)仍走 default。"""
+    """消费层护栏:旧任务 72/center 仍按 group_id 命中,但被钳制为正文可用值。
+
+    这正是方案 §7 阶段 2 的验收:正文消费层输出符合 body 上限与位置白名单,
+    且日志写出原推荐值、限制后的值与限制原因。
+    """
     from nodes.node_08_add_subtitles import (
         _JIANYING_DEFAULT_STYLE,
         _overlay_storyline_style,
@@ -1208,10 +1214,12 @@ def test_overlay_group_style_overrides_size_position_color() -> None:
     style, notes = _overlay_storyline_style(
         dict(_JIANYING_DEFAULT_STYLE), plan, lang="zh", group_id="group_0001"
     )
-    assert style["size"] == 10.0  # 72/24=3.0 夹取 2.0 → 5.0*2.0
-    assert style["transform_y"] == 0.0  # center
-    assert any("字号" in n for n in notes)
-    assert any("字幕位置" in n for n in notes)
+    assert style["size"] == 6.67  # 72 → 32 → 32/24=1.333(正文缩放上限 1.5 未触顶)
+    assert style["transform_y"] == -0.8  # center → bottom
+    joined = " | ".join(notes)
+    assert "正文字号 72 → 32" in joined and "标题语义不得污染正文" in joined
+    assert "正文位置 'center' → 'bottom'" in joined
+    assert "字号" in joined
 
     identity, _ = _overlay_storyline_style(
         dict(_JIANYING_DEFAULT_STYLE), plan, lang="zh"
@@ -1220,7 +1228,11 @@ def test_overlay_group_style_overrides_size_position_color() -> None:
 
 
 def test_node_08_applies_per_group_style_to_subtitle_spec(tmp_path: Path) -> None:
-    """端到端:组1 两条字幕放大居中、组2 保持默认,样式进 SubtitleSpec.style。"""
+    """端到端:逐组样式仍生效(组1 放大到护栏上限),但位置不越界。
+
+    第17期阶段 2 之前组1 是 10.0/center(0.0);护栏后为 6.67/bottom(-0.8),
+    证明「逐组消费保留 + 标题语义被阻断」两者同时成立。
+    """
     draft_file = _write_draft(tmp_path, _zh_draft())
     state = _zh_state(draft_file, tmp_path, "第一句。第二句!", "第三句")
     state["storyline_text_style_plan"] = _realistic_text_style_plan()
@@ -1230,12 +1242,11 @@ def test_node_08_applies_per_group_style_to_subtitle_spec(tmp_path: Path) -> Non
     spec = _spec_of(draft_file)
     sizes = [s.style["size"] for s in spec.subtitles]
     positions = [s.style["transform_y"] for s in spec.subtitles]
-    assert sizes == [10.0, 10.0, 5.0], sizes
-    assert positions == [0.0, 0.0, -0.8], positions
-    assert any(
-        "组 group_0001 storyline 推荐样式已生效" in entry
-        for entry in out["status_log"]
-    )
+    assert sizes == [6.67, 6.67, 5.0], sizes
+    assert positions == [-0.8, -0.8, -0.8], positions
+    joined = " | ".join(out["status_log"])
+    assert "组 group_0001 storyline 推荐样式已生效" in joined
+    assert "正文字号 72 → 32" in joined
 
 
 def test_node_08_without_plan_keeps_subtitle_style_unchanged(tmp_path: Path) -> None:
@@ -1254,8 +1265,9 @@ def test_node_08_without_plan_keeps_subtitle_style_unchanged(tmp_path: Path) -> 
 
 
 def test_font_member_gated_and_not_leaked_into_text_style(monkeypatch) -> None:
-    """字体:默认关闭不写草稿;开启且命中 SDK FontType 才写 font_member。"""
+    """字体:默认关闭不写;开启但无实机缓存证据也不写;证据核验通过才写。"""
     import config
+    from jianying_sdk import font_cache
     from jianying_sdk.style_mapper import style_to_text_style_kwargs
     from nodes.node_08_add_subtitles import (
         _JIANYING_DEFAULT_STYLE,
@@ -1270,17 +1282,29 @@ def test_font_member_gated_and_not_leaked_into_text_style(monkeypatch) -> None:
     assert any("不落草稿" in n for n in notes)
 
     monkeypatch.setattr(config, "TEXT_STYLE_FONT_ENABLED", True)
+    style_no_evidence, notes_no_evidence = _overlay_storyline_style(
+        dict(_JIANYING_DEFAULT_STYLE), plan, group_id="group_0001"
+    )
+    assert "font_member" not in style_no_evidence
+    assert any("client_resource_missing" in n for n in notes_no_evidence)
+
+    monkeypatch.setattr(
+        font_cache, "font_resource_status", lambda _m: (font_cache.STATUS_VERIFIED, "stub 证据")
+    )
     style_on, notes_on = _overlay_storyline_style(
         dict(_JIANYING_DEFAULT_STYLE), plan, group_id="group_0001"
     )
     assert style_on["font_member"] == "SourceHanSansCN_Bold"
-    assert any("字体渲染已开启" in n for n in notes_on)
+    assert any("实机资源证据已核验" in n for n in notes_on)
     assert "font_member" not in style_to_text_style_kwargs(style_on)
 
 
-def test_compiler_mounts_font_only_when_enabled(monkeypatch) -> None:
-    """编译期二次守卫:开关关闭不挂字体;开启后 content.styles[0].font.id 落地。"""
+def test_compiler_mounts_font_only_when_enabled_and_verified(monkeypatch, caplog) -> None:
+    """编译期二次守卫:关闭/缓存证据缺失都不挂;证据核验通过才落 font.id。"""
+    import logging
+
     import config
+    from jianying_sdk import compiler, font_cache
     from jianying_sdk._sdk_loader import sdk
     from jianying_sdk.compiler import _build_subtitles
     from jianying_sdk.spec import DraftBuildSpec, SubtitleSpec
@@ -1292,13 +1316,90 @@ def test_compiler_mounts_font_only_when_enabled(monkeypatch) -> None:
     spec = DraftBuildSpec(job_id="job", subtitles=[sub])
 
     monkeypatch.setattr(config, "TEXT_STYLE_FONT_ENABLED", False)
-    built = _build_subtitles(None, spec, {})
-    assert built[0][1].font is None
+    assert _build_subtitles(None, spec, {})[0][1].font is None
 
     monkeypatch.setattr(config, "TEXT_STYLE_FONT_ENABLED", True)
-    built = _build_subtitles(None, spec, {})
-    segment = built[0][1]
+    with caplog.at_level(logging.WARNING, logger="jianying_sdk.compiler"):
+        assert _build_subtitles(None, spec, {})[0][1].font is None
+    assert "client_resource_missing" in caplog.text
+
+    monkeypatch.setattr(
+        compiler, "font_resource_status", lambda _m: (font_cache.STATUS_VERIFIED, "stub 证据")
+    )
+    segment = _build_subtitles(None, spec, {})[0][1]
     assert segment.font is sdk().FontType.SourceHanSansCN_Bold.value
     content = json.loads(segment.export_material()["content"])
     assert content["styles"][0]["font"]["id"] == segment.font.resource_id
     assert content["styles"][0]["size"] == 10.0
+
+
+# ---------------------------------------------------------------------------
+# 第17期 阶段 2/4:正文角色分流、护栏与字段回归(方案 §7 阶段 2、§7 阶段 4)
+# ---------------------------------------------------------------------------
+def _overlay(plan, group_id=None):
+    from nodes.node_08_add_subtitles import _JIANYING_DEFAULT_STYLE, _overlay_storyline_style
+
+    return _overlay_storyline_style(
+        dict(_JIANYING_DEFAULT_STYLE), plan, lang="zh", group_id=group_id
+    )
+
+
+@pytest.mark.parametrize(
+    ("role", "marker"),
+    [("hook_title", "开场标题专用样式"), ("unknown_role", "未知 applies_to")],
+)
+def test_overlay_rejects_non_body_roles(role, marker) -> None:
+    """applies_to 必须参与路由:标题与未知类型拒绝应用并记日志。"""
+    from nodes.node_08_add_subtitles import _JIANYING_DEFAULT_STYLE
+
+    plan = {
+        "items": [{"group_id": "group_0001", "applies_to": role, "size": 72, "position": "center"}],
+        "default": {"size": 24, "position": "bottom"},
+    }
+    style, notes = _overlay(plan, "group_0001")
+    assert style == _JIANYING_DEFAULT_STYLE
+    assert marker in " | ".join(notes)
+
+
+def test_overlay_non_white_color_changes_rgb() -> None:
+    """阶段 4 补强:非白颜色必须真的改变最终 RGB(旧用例只用了 #FFFFFF)。"""
+    plan = {
+        "items": [{"group_id": "group_0002", "size": 24, "color": "#00FF00", "position": "bottom"}],
+        "default": {"size": 24, "color": "#FFFFFF", "position": "bottom"},
+    }
+    style, notes = _overlay(plan, "group_0002")
+    assert style["color"] == [0.0, 1.0, 0.0]
+    assert any("字幕颜色" in n and "#00FF00" in n for n in notes)
+
+
+@pytest.mark.parametrize(
+    ("size", "expected"),
+    [("30", 5.0), (-5, 3.75), (0, 3.75), (9999, 6.67), (30, 6.25), (None, 5.0)],
+)
+def test_overlay_body_size_invalid_inputs_are_safe(size, expected) -> None:
+    """字符串/负数/0/极端值/缺失:能力层护栏不抛异常,正文尺寸始终安全。"""
+    rec = {"size": 24}
+    if size is not None:
+        rec["size"] = size
+    style, _notes = _overlay({"default": rec})
+    assert style["size"] == expected
+
+
+def test_overlay_rrggbbaa_alpha_is_rejected_explicitly() -> None:
+    """#RRGGBBAA 的 alpha 无 SDK 落点:明确拒绝并说明,不假装透明度生效。"""
+    style, notes = _overlay({"default": {"color": "#00FF0080"}})
+    assert style["color"] == [1.0, 1.0, 1.0]
+    assert "alpha 无 SDK 落点" in " | ".join(notes)
+
+
+def test_node_08_plan_replay_does_not_compound_guarded_style(tmp_path: Path) -> None:
+    """连续重跑:逐组样式不被重复叠加、不污染其他组。"""
+    draft_file = _write_draft(tmp_path, _zh_draft())
+    state = _zh_state(draft_file, tmp_path, "第一句。第二句!", "第三句")
+    state["storyline_text_style_plan"] = _realistic_text_style_plan()
+
+    add_subtitles(state)
+    first = [s.style for s in _spec_of(draft_file).subtitles]
+    add_subtitles(state)
+    assert [s.style for s in _spec_of(draft_file).subtitles] == first
+    assert [s["size"] for s in first] == [6.67, 6.67, 5.0]

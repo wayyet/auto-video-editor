@@ -21,12 +21,14 @@ from __future__ import annotations
 
 import config
 import json
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, Callable
 
 from jianying_sdk._sdk_loader import sdk
 from jianying_sdk.fingerprint import compute_build_fingerprint
+from jianying_sdk.font_cache import STATUS_VERIFIED, font_resource_status
 from jianying_sdk.publisher import validate_sdk_payload
 from jianying_sdk.spec import (
     TRACK_VOICEOVER_EN,
@@ -44,6 +46,8 @@ TRACK_VIDEO_MAIN = "video_main"
 TRACK_AUDIO = "audio_main"
 TRACK_SUBTITLES = "subtitles"
 TRACK_STICKERS = "stickers"
+
+logger = logging.getLogger(__name__)
 
 #: SDK VideoMaterial 工厂签名:(path, crop_dict|None) → material 实例。
 #: 生产默认 = SDK VideoMedia 探测;测试注入替身(阶段2 单测不依赖真实媒体)。
@@ -318,16 +322,23 @@ def _build_subtitles(script, spec: DraftBuildSpec, refs: dict[str, Any]) -> list
             border=jy.TextBorder(**border_kwargs) if border_kwargs else None,
             clip_settings=jy.ClipSettings(**clip_kwargs),
         )
-        # 2026-12-21 节点⑥修复:字体受控渲染路径。style.font_member 由
-        # node_08/_overlay_storyline_style 在 TEXT_STYLE_FONT_ENABLED 开启且
-        # 字体名命中 SDK FontType 时写入;此处再校验开关与成员白名单,避免 spec
-        # 里残留/注入任意 SDK 属性。未开启时保持系统默认字体(不写坏草稿)。
+        # 2026-12-21 节点⑥修复 + 第17期阶段 3:字体受控渲染路径。
+        # style.font_member 由 node_08/_overlay_storyline_style 在开关开启、
+        # 白名单与实机缓存证据都通过时写入;此处作为**编译期二次 fail-closed**,
+        # 防止 spec 残留/注入任意 SDK 属性。SDK enum 存在不等于客户端资源可用:
+        # 只有 font_cache 的实机证据核验通过(status=verified)才挂字体。
         if config.TEXT_STYLE_FONT_ENABLED:
             font_member = (sub.style or {}).get("font_member")
-            if font_member in config.SUBTITLE_FONT_MEMBERS.values():
+            if font_member:
+                status, reason = font_resource_status(str(font_member))
                 font_meta = getattr(jy.FontType, str(font_member), None)
-                if font_meta is not None:
+                if status == STATUS_VERIFIED and font_meta is not None:
                     segment.font = font_meta.value
+                else:
+                    logger.warning(
+                        "compiler_font_mount_rejected: subtitle=%s status=%s reason=%s",
+                        sub.subtitle_id, status, reason,
+                    )
         built.append((sub, segment))
     return built
 
