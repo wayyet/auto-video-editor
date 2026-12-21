@@ -20,10 +20,18 @@
    目录 + manifest sha256)选取;SDK 编译侧另有三重门禁(双 ID 一致 +
    cache_verified + 交叉表 supported)。
 4. **非破坏降级**:本轮零选取 → 不动 spec 既有装饰段(与 legacy 同语义)。
+5. **spec 严格读取(第17期)**:只要本轮至少选中一种资源,就必须先经
+   ``load_build_spec_strict`` 确认字幕计划有效;spec 缺失/损坏/schema 不兼容/
+   语言不匹配/subtitle_id 前缀错误或重复 → 失败,不创建空 spec、不覆盖旧计划;
+   有效 spec 但无字幕 → ``no_subtitles``,不写空装饰条目。
+6. **中英文隔离(第17期)**:中文节点只接受 ``language=zh`` + ``text-zh-*``,
+   英文节点只接受 ``language=en`` + ``text-en-*``;英文分支 fork 遗留的中文
+   spec 由 10b 拒绝并记录 skipped_wrong_spec_language,不装饰中文字幕。
 
-失败语义(SDK 链无 legacy 兜底,§13.2 禁静默缺段):模板库缺失/spec 读取
-异常/装饰 spec 写入失败 → 抛异常使任务 fail-closed;资源级降级(无可用动画/
-花字)不阻断。
+失败语义(SDK 链无 legacy 兜底,§13.2 禁静默缺段):模板库缺失/spec 严格读取
+失败/装饰 spec 写入失败 → 记录 error_log + 结构化 status 标签(不写 done);
+资源级降级(无可用动画/花字)不阻断。中英文均通过稳定事件
+``{node_tag}_text_fx_summary:<json>`` 输出结构化摘要(审计剔除本机缓存绝对路径)。
 
 job_id 解析(2026-11-18 缺陷修复):两个入口统一走公共层
 ``jy_common.job_identity.resolve_job_id`` —— LangGraph config 的
@@ -33,6 +41,7 @@ job_id 解析(2026-11-18 缺陷修复):两个入口统一走公共层
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any, Optional
 
@@ -47,6 +56,7 @@ from jy_common.job_identity import resolve_job_id
 from jy_common.native_fx import text_animation_cache_available
 from jy_common.template_library import TemplateLibrary, load_resource_libraries
 from langchain_core.runnables import RunnableConfig
+from nodes._draft_build_spec import BuildSpecLoadError
 from nodes._text_bubble import select_text_bubble
 from nodes._text_flower import select_text_flower
 from state import WorkflowState
@@ -95,16 +105,20 @@ def _pick_intro_animation(
         "seed_start_index": None,
         "selected_index": None,
         "fallback_offset": None,
+        "degraded_reason": None,
     }
     if template_lib.is_empty or not template_lib.has_text_lib:
+        audit["degraded_reason"] = "text_library_missing"
         return None, audit
     intro_rows = template_lib.list_text_animation_rows("intro", vip_only=True)
     audit["pool_size"] = len(intro_rows)
     if not intro_rows:
+        audit["degraded_reason"] = "intro_pool_empty"
         return None, audit
     usable_ids = {id(row) for row in intro_rows if _intro_usable(row)}
     audit["usable_count"] = len(usable_ids)
     if not usable_ids:
+        audit["degraded_reason"] = "no_usable_verified_cache"
         return None, audit
     if TEXT_FX_INTRO_POOL_MODE != "fixed":
         seed_input = f"{job_id}|text_intro_pool"
@@ -135,6 +149,7 @@ def _pick_intro_animation(
         if id(row) in usable_ids:
             audit["selected_index"] = idx
             return row, audit
+    audit["degraded_reason"] = "no_usable_resource"
     return None, audit
 
 
@@ -148,6 +163,7 @@ def _select_text_animations(
     anim_meta, selection_audit = _pick_intro_animation(template_lib, job_id)
 
     summary: dict[str, Any] = {
+        "status": "degraded_no_resource",
         "animations_selected": 0,
         "degraded": 0,
         "selection_audit": selection_audit,
@@ -157,15 +173,69 @@ def _select_text_animations(
         summary["degraded"] = 1
         warnings.append(f"[{tag}] 无可用入场动画资源,动画降级不进 spec")
     else:
-        # 选中信息只进摘要与 status_log 标签(text_fx_summary 已在死键治理中移除)
+        # 选中信息进摘要与 status_log 标签(text_fx_summary 已在死键治理中移除;
+        # 第17期改为稳定 *_text_fx_summary 事件,不再写 state 字段)
+        summary["status"] = "selected"
         summary["animations_selected"] = 1
         summary["selected"] = {
             "name": str(anim_meta.get("name") or ""),
             "effect_id": str(anim_meta.get("effect_id") or ""),
             "resource_id": str(anim_meta.get("resource_id") or anim_meta.get("effect_id") or ""),
             "duration_s": float(anim_meta.get("duration_s") or 0.0),
+            "md5": str(anim_meta.get("md5") or ""),
+            "verification": "cache_verified",
         }
     return warnings, summary
+
+
+def _resolve_language(node_tag: str, language: str | None) -> str:
+    """装饰链期望语言:显式参数优先;缺省按 node_tag 推断(10b/en → en)。"""
+    if language in ("zh", "en"):
+        return str(language)
+    tag = str(node_tag or "")
+    return "en" if ("10b" in tag or tag.endswith("_en") or "_en_" in tag) else "zh"
+
+
+def _redact_audit(audit: dict | None) -> dict:
+    """summary 事件用审计副本:剔除本机缓存绝对路径(审查 §4.7)。"""
+    out = dict(audit or {})
+    if out.get("cache_root"):
+        out["cache_root"] = "<local_cache_root>"
+    return out
+
+
+def _build_status_event(
+    summary: dict,
+    flower_summary: dict,
+    bubble_summary: dict,
+    language: str,
+) -> dict[str, Any]:
+    """中英文统一的结构化摘要(写稳定 status_log 事件,不落 state 字段)。"""
+    return {
+        "language": language,
+        "spec_status": summary.get("spec_status"),
+        "spec_emission": summary.get("spec_emission"),
+        "subtitles_planned": summary.get("subtitles_planned", 0),
+        "text_animation": {
+            "status": summary.get("status"),
+            "animations_selected": summary.get("animations_selected", 0),
+            "degraded": summary.get("degraded", 0),
+            "selected": summary.get("selected"),
+            "selection_audit": _redact_audit(summary.get("selection_audit")),
+            "degraded_reason": (summary.get("selection_audit") or {}).get("degraded_reason"),
+        },
+        "text_flower": {
+            "status": flower_summary.get("status"),
+            "selected": flower_summary.get("selected"),
+            "selection_audit": _redact_audit(flower_summary.get("selection_audit")),
+            "degraded_reason": (flower_summary.get("selection_audit") or {}).get("degraded_reason"),
+        },
+        "text_bubble": {
+            "status": bubble_summary.get("status"),
+            "selected": bubble_summary.get("selected"),
+            "selection_audit": _redact_audit(bubble_summary.get("selection_audit")),
+        },
+    }
 
 
 def apply_text_fx(
@@ -175,17 +245,23 @@ def apply_text_fx(
     node_tag: str,
     done_tag: str,
     job_id: str = "",
+    language: str | None = None,
 ) -> tuple[list[str], dict]:
     """选取动画/花字 → 发射 TextDecorationSpec 到 DraftBuildSpec(**不改草稿**)。
 
     中文主线(``inject_text_fx``)与英文分支(``inject_text_fx_en``)共用的核心。
+    ``language`` 显式指定装饰链语言(缺省按 node_tag 推断);spec.language 与
+    subtitle_id 前缀必须与之一致,否则抛 :class:`BuildSpecLoadError`。
     ``job_id`` 仅用于 auto 池模式的确定性轮换 seed(zh/en 传同一值保证动画与
     花字一致)。字幕对象来源 = spec sidecar ``subtitles`` 段(node_08/08b 已发射)。
     花字逻辑见 ``nodes._text_flower``(摘要随返回值 ``text_flower`` 子键携带)。
 
     Returns:
-        (新的 status_log 列表, 摘要 dict;花字摘要在 ``text_flower`` 键)。
+        (新的 status_log 列表, 摘要 dict;含 ``language`` / ``spec_status`` /
+        ``text_flower`` / ``text_bubble`` / 选择审计)。零选取保持非破坏返回;
+        spec 严格读取/语言校验失败时抛 BuildSpecLoadError(不写 done 标签)。
     """
+    expected_language = _resolve_language(node_tag, language)
     template_lib = load_resource_libraries(
         fx_template="templates/fx_template.json",
         fx_resource="templates/fx_resource_library.json",
@@ -248,9 +324,21 @@ def apply_text_fx(
     log.extend(flower_warnings)
     log.extend(bubble_warnings)
     # 文本装饰计划发射(SDK 编译数据源;失败 fail-closed,§13.2 禁静默缺段)
-    _emit_text_decoration_spec(
-        draft_dir, summary, flower_summary, bubble_summary, log, node_tag
+    emission = _emit_text_decoration_spec(
+        draft_dir,
+        summary,
+        flower_summary,
+        bubble_summary,
+        log,
+        node_tag,
+        language=expected_language,
     )
+    summary["language"] = expected_language
+    summary["spec_status"] = emission.get("status")
+    summary["subtitles_planned"] = int(emission.get("subtitles") or 0)
+    summary["spec_emission"] = emission
+    event = _build_status_event(summary, flower_summary, bubble_summary, expected_language)
+    log.append(f"{node_tag}_text_fx_summary:{json.dumps(event, ensure_ascii=False, sort_keys=True)}")
     log.append(done_tag)
     return log, {**summary, "text_flower": flower_summary, "text_bubble": bubble_summary}
 
@@ -262,17 +350,34 @@ def _emit_text_decoration_spec(
     bubble_summary: dict | None,
     log: list[str],
     node_tag: str,
-) -> None:
+    language: str = "zh",
+) -> dict[str, Any]:
     """文本装饰计划 → DraftBuildSpec.text_decorations(SDK 编译数据源)。
 
     数据源:动画取 ``animation_summary["selected"]``,花字取
     ``flower_summary["selected"]``,气泡取 ``bubble_summary["selected"]``;逐字幕
     展开到 spec ``subtitles`` 段的全部字幕(subtitle_id 即 ``text-zh-``/``text-en-``
     口径)。气泡 ``verification`` 取库条目真实值(编译器气泡分支门禁靠它拦截未验证
-    资源,禁止写死)。失败直接抛出(SDK 链无 legacy 兜底,§13.2 禁静默缺段)。
+    资源,禁止写死)。
+
+    第17期严格语义:
+    - 零选取 → 不读/不写 spec,保留既有装饰段返回 ``no_selection``;
+    - 至少一种资源选中 → ``load_build_spec_strict``;缺失/损坏/schema 不兼容抛
+      BuildSpecLoadError,禁止新建空 spec;
+    - 校验 ``spec.language`` 与 ``subtitle_id`` 前缀/唯一性,不匹配即拒绝写入;
+    - 有效 spec 但无字幕 → 返回 ``no_subtitles``,不写空装饰列表。
+
+    Returns:
+        结构化发射结果(``status`` ∈ ``written`` / ``no_selection`` /
+        ``no_subtitles``,以及 subtitles/animations_planned/flowers_planned/
+        bubbles_planned 计数)。
     """
     from jianying_sdk.spec import ResourceRef, TextAnimationEntry, TextDecorationSpec
-    from nodes._draft_build_spec import load_build_spec, replace_spec_sections
+    from nodes._draft_build_spec import (
+        load_build_spec_strict,
+        spec_path_of,
+        write_build_spec,
+    )
 
     bubble_summary = bubble_summary or {}
     anim_meta = animation_summary.get("selected") or {}
@@ -288,10 +393,54 @@ def _emit_text_decoration_spec(
         and bool(bubble_meta.get("effect_id"))
     )
     if not has_animation and not flower_selected and not bubble_selected:
-        return  # 本轮零选取:非破坏,spec 既有装饰段保持原样
+        # 本轮零选取:非破坏,spec 既有装饰段保持原样(不严格读,不新建)
+        return {
+            "status": "no_selection",
+            "written": False,
+            "subtitles": 0,
+            "animations_planned": 0,
+            "flowers_planned": 0,
+            "bubbles_planned": 0,
+        }
 
-    spec = load_build_spec(draft_dir)
-    subtitle_ids = [s.subtitle_id for s in (spec.subtitles or [])] if spec else []
+    spec_path = spec_path_of(draft_dir)
+    spec = load_build_spec_strict(draft_dir)
+    if spec.language != language:
+        raise BuildSpecLoadError(
+            "language_mismatch",
+            spec_path,
+            f"spec.language={spec.language!r}, expected {language!r}",
+        )
+    prefix = f"text-{language}-"
+    subtitle_ids: list[str] = []
+    seen_ids: set[str] = set()
+    for sub in spec.subtitles or []:
+        sid = str(sub.subtitle_id or "")
+        if not sid.startswith(prefix):
+            raise BuildSpecLoadError(
+                "subtitle_id_invalid",
+                spec_path,
+                f"subtitle_id={sid!r} 不以 {prefix!r} 开头",
+            )
+        if sid in seen_ids:
+            raise BuildSpecLoadError(
+                "subtitle_id_duplicate",
+                spec_path,
+                f"subtitle_id={sid!r} 在 spec.subtitles 中重复",
+            )
+        seen_ids.add(sid)
+        subtitle_ids.append(sid)
+
+    if not subtitle_ids:
+        log.append(f"{node_tag}_text_fx_no_subtitles")
+        return {
+            "status": "no_subtitles",
+            "written": False,
+            "subtitles": 0,
+            "animations_planned": 0,
+            "flowers_planned": 0,
+            "bubbles_planned": 0,
+        }
 
     animations = None
     if has_animation:
@@ -302,16 +451,31 @@ def _emit_text_decoration_spec(
                 effect_id=str(anim_meta.get("effect_id") or ""),
                 resource_id=str(anim_meta.get("resource_id") or anim_meta.get("effect_id") or ""),
                 name=str(anim_meta.get("name") or ""),
+                md5=str(anim_meta.get("md5") or ""),
                 duration_us=(int(round(duration_s * 1_000_000)) or None),
             )
         ]
     text_effect = None
     if flower_selected:
+        verification = str(flower_meta.get("verification") or "")
+        if verification not in ("cache_verified", "client_preview_verified"):
+            raise BuildSpecLoadError(
+                "schema_invalid",
+                spec_path,
+                f"花字 ResourceRef.verification 非法(应由 ready 状态归一化): {verification!r}",
+            )
         text_effect = ResourceRef(
             effect_id=str(flower_meta.get("effect_id") or ""),
             resource_id=str(flower_meta.get("resource_id") or flower_meta.get("effect_id") or ""),
             name=str(flower_meta.get("name") or ""),
-            verification="cache_verified",
+            verification=verification,
+            md5=str(flower_meta.get("md5") or ""),
+            category_id=str(flower_meta.get("category_id") or ""),
+            category_name=str(flower_meta.get("category_name") or ""),
+            platform=str(flower_meta.get("platform") or "all"),
+            source_platform=int(flower_meta.get("source_platform") or 1),
+            version=str(flower_meta.get("version") or ""),
+            cache_manifest_sha256=str(flower_meta.get("cache_manifest_sha256") or ""),
         )
     text_bubble = None
     if bubble_selected:
@@ -332,12 +496,21 @@ def _emit_text_decoration_spec(
         )
         for sid in subtitle_ids
     ]
-    replace_spec_sections(draft_dir, text_decorations=specs)
+    spec.text_decorations = specs
+    write_build_spec(draft_dir, spec)
     log.append(
         f"[{node_tag}] 文本装饰计划已入 spec:{len(specs)} 条字幕"
         f"(动画={1 if has_animation else 0},花字={'有' if flower_selected else '无'},"
         f"气泡={'有' if bubble_selected else '无'})"
     )
+    return {
+        "status": "written",
+        "written": True,
+        "subtitles": len(specs),
+        "animations_planned": len(specs) * len(animations or []),
+        "flowers_planned": len(specs) if text_effect is not None else 0,
+        "bubbles_planned": len(specs) if text_bubble is not None else 0,
+    }
 
 
 def inject_text_fx(state: WorkflowState, config: Optional[RunnableConfig] = None) -> dict:
@@ -353,6 +526,9 @@ def inject_text_fx(state: WorkflowState, config: Optional[RunnableConfig] = None
     ``config`` 由 LangGraph 注入(``Optional[RunnableConfig]`` 在其节点签名
     白名单内);job_id 经公共 ``resolve_job_id`` 解析。draft_path 已前置校验,
     末级兜底必命中中文草稿目录名,``ValueError`` 分支仅为防御性显式降级。
+
+    第17期:spec 严格读取/语言校验失败 → error_log + ``node_10_inject_text_fx_failed:<status>``,
+    不写 done 标签;结构化摘要由 apply_text_fx 的 ``node_10_text_fx_summary`` 事件输出。
     """
     raw_draft_path = state.get("draft_path")
     if not raw_draft_path:
@@ -373,14 +549,36 @@ def inject_text_fx(state: WorkflowState, config: Optional[RunnableConfig] = None
             "error_log": [f"[node_10] {exc},跳过字幕动画注入"],
             "status_log": status_log,
         }
-    log, _ = apply_text_fx(
-        Path(raw_draft_path).parent,
-        state.get("status_log"),
-        node_tag="node_10",
-        done_tag="node_10_inject_text_fx_done",
-        job_id=job_id,
-    )
+    try:
+        log, _ = apply_text_fx(
+            Path(raw_draft_path).parent,
+            state.get("status_log"),
+            node_tag="node_10",
+            done_tag="node_10_inject_text_fx_done",
+            job_id=job_id,
+            language="zh",
+        )
+    except BuildSpecLoadError as exc:
+        status_log = list(state.get("status_log", []) or [])
+        status_log.append(f"node_10_inject_text_fx_failed:{exc.status}")
+        return {
+            "status_log": status_log,
+            "error_log": [
+                f"[node_10] 文本装饰计划未写入({exc.status}): {exc.detail or exc}"
+            ],
+        }
     return {"status_log": log}
+
+
+def _en_skipped_delta(reason: str, message: str) -> dict[str, Any]:
+    """英文节点早退统一结果:稳定 skipped 标签 + error_log,不产生 done 标签。"""
+    tags = [
+        "node_10b_inject_text_fx_en_skipped",
+        f"node_10b_inject_text_fx_en_skipped:{reason}",
+    ]
+    if reason == "language_mismatch":
+        tags.append("node_10b_inject_text_fx_en_skipped_wrong_spec_language")
+    return {"error_log": [message], "status_log": tags}
 
 
 def inject_text_fx_en(state: WorkflowState, config: Optional[RunnableConfig] = None) -> dict:
@@ -391,27 +589,42 @@ def inject_text_fx_en(state: WorkflowState, config: Optional[RunnableConfig] = N
     - done_tag 用独立名字,避免被 status_log 的去重 reducer 与中文 node_10 合并成一条。
     - job_id 与中文主线 node_10 同源(公共 ``resolve_job_id``)—— **禁止**用英文
       草稿目录的上级名兜底;四级全空时显式降级跳过注入。
+    - 第17期:只接受 ``language=en`` + ``text-en-*``;fork 复制的 zh spec / 缺失 /
+      损坏 / 无英文字幕均按稳定 skipped 状态返回,不装饰中文字幕、不写 done。
     """
     draft_dir_raw = state.get("draft_dir_en_branch")
     if not draft_dir_raw:
-        return {"error_log": ["[node_10b] draft_dir_en_branch 缺失,跳过英文字幕动画与花字"]}
+        return _en_skipped_delta(
+            "missing_draft_dir",
+            "[node_10b] draft_dir_en_branch 缺失,跳过英文字幕动画与花字",
+        )
     draft_file = Path(draft_dir_raw) / "draft_content.json"
     if not draft_file.exists():
-        return {"error_log": [f"[node_10b] 英文分支草稿不存在,跳过: {draft_file}"]}
+        return _en_skipped_delta(
+            "draft_missing",
+            f"[node_10b] 英文分支草稿不存在,跳过: {draft_file}",
+        )
     try:
         job_id = resolve_job_id(state, config)
     except ValueError as exc:
-        return {
-            "error_log": [f"[node_10b] {exc},跳过英文字幕动画注入(降级,不伪装成功)"],
-            "status_log": ["node_10b_inject_text_fx_en_skipped"],
-        }
-    log, summary = apply_text_fx(
-        Path(draft_dir_raw),
-        [],
-        node_tag="node_10b",
-        done_tag="node_10b_inject_text_fx_en_done",
-        job_id=job_id,
-    )
+        return _en_skipped_delta(
+            "job_id_unresolved",
+            f"[node_10b] {exc},跳过英文字幕动画注入(降级,不伪装成功)",
+        )
+    try:
+        log, summary = apply_text_fx(
+            Path(draft_dir_raw),
+            [],
+            node_tag="node_10b",
+            done_tag="node_10b_inject_text_fx_en_done",
+            job_id=job_id,
+            language="en",
+        )
+    except BuildSpecLoadError as exc:
+        return _en_skipped_delta(
+            exc.status,
+            f"[node_10b] 文本装饰计划未写入({exc.status}): {exc.detail or exc}",
+        )
     return {
         "status_log": [
             *log,

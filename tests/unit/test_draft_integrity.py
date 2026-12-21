@@ -265,6 +265,7 @@ def test_default_required_features_follow_tts_backend(monkeypatch) -> None:
     # 恒定项:BGM/贴纸默认可选;字幕/转场/动画/淡入淡出默认必选
     defaults = default_required_features()
     assert defaults["bgm"] is False and defaults["stickers"] is False
+    assert defaults["text_flower"] is False  # 第17期:仅显式 required 才阻断
     assert defaults["subtitles_zh"] and defaults["transitions"]
     assert defaults["text_animation"] and defaults["volume_fades"]
 
@@ -573,6 +574,7 @@ def test_build_qa_categories_sdk_compiled_subtitles_passed(tmp_path) -> None:
         _cat_state(
             voiceover_summary={"provider": "jianying", "written": 2},
             draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": False},
         ),
         zh_draft=compiled,
         en_draft=None,
@@ -625,14 +627,46 @@ def test_build_qa_categories_text_animation_sdk_compiled_counts(tmp_path) -> Non
         ),
         TextDecorationSpec(subtitle_id="text-zh-2"),
     ])
+    from nodes._draft_build_spec import load_build_spec, write_build_spec
+
+    spec = load_build_spec(draft_dir)
+    spec.compile.last_result = {
+        "status": "compiled",
+        "counts": {
+            "subtitles": 2,
+            "text_decorations_applied": 1,
+            "animations_applied": 1,
+        },
+        "degradations": [],
+    }
+    write_build_spec(draft_dir, spec)
     compiled = {
-        "materials": {"texts": [{"id": "0F1E-UUID-A"}, {"id": "0F1E-UUID-B"}]},
-        "tracks": [],
+        "materials": {
+            "texts": [{"id": "0F1E-UUID-A"}, {"id": "0F1E-UUID-B"}],
+            "material_animations": [{
+                "id": "ANIM-1",
+                "type": "sticker_animation",
+                "animations": [{
+                    "id": "fx-1", "name": "弹跳", "type": "in",
+                    "material_type": "sticker", "resource_id": "19digits0123456789",
+                    "start": 0, "duration": 500_000,
+                }],
+            }],
+        },
+        "tracks": [{
+            "type": "text",
+            "segments": [{
+                "material_id": "0F1E-UUID-A",
+                "extra_material_refs": ["ANIM-1"],
+                "target_timerange": {"start": 0, "duration": 1_000_000},
+            }],
+        }],
     }
     categories, new_issues, gate_failed = build_qa_categories(
         _cat_state(
             voiceover_summary={"provider": "jianying", "written": 2},
             draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": True, "text_flower": False},
         ),
         zh_draft=compiled,
         en_draft=None,
@@ -642,6 +676,7 @@ def test_build_qa_categories_text_animation_sdk_compiled_counts(tmp_path) -> Non
     assert cat["status"] == CAT_PASSED, cat
     assert cat["counts"]["planned_animations"] == 1
     assert cat["counts"]["planned_subtitles"] == 2
+    assert cat["counts"]["animations_applied"] == 1
     assert cat["counts"]["source"] == "sdk_compile"
     assert not gate_failed
 
@@ -674,6 +709,237 @@ def test_build_qa_categories_text_animation_sdk_degraded(tmp_path) -> None:
     assert categories["text_animation"]["status"] == CAT_FAILED
     assert any(i["category"] == "text_animation" for i in new_issues)
     assert gate_failed
+
+
+def _compiled_text_draft(
+    draft_dir: Path,
+    *,
+    decos: list | None = None,
+    counts: dict | None = None,
+    degradations: list | None = None,
+) -> Path:
+    from nodes._draft_build_spec import load_build_spec, replace_spec_sections, write_build_spec
+
+    if decos is not None:
+        replace_spec_sections(draft_dir, text_decorations=decos)
+    spec = load_build_spec(draft_dir)
+    spec.compile.last_result = {
+        "status": "compiled",
+        "counts": counts or {"subtitles": 2},
+        "degradations": degradations or [],
+    }
+    write_build_spec(draft_dir, spec)
+    return draft_dir
+
+
+def _sdk_texts_draft(
+    refs_by_segment: list[list[str]] | None = None,
+    effects: list[dict] | None = None,
+) -> dict:
+    refs_by_segment = refs_by_segment or [[], []]
+    return {
+        "materials": {
+            "texts": [
+                {"id": f"0F1E-UUID-{i}", "type": "text"}
+                for i in range(len(refs_by_segment))
+            ],
+            "effects": effects or [],
+        },
+        "tracks": [{
+            "type": "text",
+            "segments": [
+                {
+                    "material_id": f"0F1E-UUID-{i}",
+                    "extra_material_refs": list(refs),
+                    "target_timerange": {"start": i * 1_000_000, "duration": 1_000_000},
+                }
+                for i, refs in enumerate(refs_by_segment)
+            ],
+        }],
+    }
+
+
+def _flower_deco(effect_id: str = "7407340226189757733"):
+    from jianying_sdk.spec import ResourceRef, TextDecorationSpec
+
+    return [
+        TextDecorationSpec(
+            subtitle_id=f"text-zh-{i}",
+            text_effect=ResourceRef(
+                effect_id=effect_id, resource_id=effect_id,
+                name="互动立体", verification="cache_verified",
+            ),
+        )
+        for i in (1, 2)
+    ]
+
+
+def test_build_qa_categories_text_animation_zero_plan_required_degraded(tmp_path, monkeypatch) -> None:
+    """第17期 D:有字幕、动画被要求但零动画计划 → degraded 且阻止交付。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", False)
+    draft_dir = _compiled_text_draft(_sdk_compiled_draft_dir(tmp_path))
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": True, "text_flower": False},
+        ),
+        zh_draft=_sdk_texts_draft(), en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_animation"]
+    assert cat["status"] == CAT_DEGRADED, cat
+    assert cat["counts"]["planned_animations"] == 0
+    assert cat["counts"]["planned_subtitles"] == 2
+    assert any("均无动画计划" in i["detail"] for i in new_issues)
+    assert gate_failed is True
+
+
+def test_build_qa_categories_text_animation_zero_plan_not_required_na(tmp_path, monkeypatch) -> None:
+    """第17期 D:未要求动画且无计划 → N/A,不误报阻断。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", False)
+    draft_dir = _compiled_text_draft(_sdk_compiled_draft_dir(tmp_path))
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": False},
+        ),
+        zh_draft=_sdk_texts_draft(), en_draft=None, deep_issues=[],
+    )
+    assert categories["text_animation"]["status"] == CAT_NOT_APPLICABLE
+    assert not any(i["category"] == "text_animation" for i in new_issues)
+    assert gate_failed is False
+
+
+def test_build_qa_categories_text_flower_required_without_plan_failed(tmp_path, monkeypatch) -> None:
+    """花字显式 required 但 spec 无花字计划 → failed 阻断交付。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", True)
+    draft_dir = _compiled_text_draft(_sdk_compiled_draft_dir(tmp_path))
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": True},
+        ),
+        zh_draft=_sdk_texts_draft(), en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_flower"]
+    assert cat["status"] == CAT_FAILED, cat
+    assert any("必需花字但 spec 无任何花字计划" in i["detail"] for i in new_issues)
+    assert gate_failed is True
+
+
+def test_build_qa_categories_text_flower_enabled_no_plan_degraded_not_gate(
+    tmp_path, monkeypatch
+) -> None:
+    """只有人工 GUI 手工花字、无我方 spec 计划:不得判为已应用;仅 degraded 不 gate。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", True)
+    draft_dir = _compiled_text_draft(_sdk_compiled_draft_dir(tmp_path))
+    manual = {
+        "id": "HUMAN-FLOWER-ID", "type": "text_effect",
+        "effect_id": "9999999999999999999", "resource_id": "9999999999999999999",
+        "name": "人工花字", "category_id": "panel-text-flower",
+    }
+    draft = _sdk_texts_draft([["HUMAN-FLOWER-ID"], []], effects=[manual])
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": False},
+        ),
+        zh_draft=draft, en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_flower"]
+    assert cat["status"] == CAT_DEGRADED, cat
+    assert cat["counts"]["planned_flowers"] == 0
+    assert cat["counts"]["flowers_applied"] == 0
+    issue = next(i for i in new_issues if i["category"] == "text_flower")
+    assert "未判定为流水线已应用" in issue["detail"]
+    assert gate_failed is False
+
+
+def test_build_qa_categories_text_flower_planned_missing_material_failed(
+    tmp_path, monkeypatch
+) -> None:
+    """spec 计划花字但编译后草稿无对应 text_effect 素材/引用 → QA fail。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", True)
+    draft_dir = _sdk_compiled_draft_dir(tmp_path)
+    _compiled_text_draft(
+        draft_dir,
+        decos=_flower_deco(),
+        counts={"subtitles": 2, "text_decorations_applied": 2, "flowers_applied": 2},
+    )
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": True},
+        ),
+        zh_draft=_sdk_texts_draft(), en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_flower"]
+    assert cat["status"] == CAT_FAILED, cat
+    assert any("无对应 text_effect 素材被文本轨段引用" in i["detail"] for i in new_issues)
+    assert gate_failed is True
+
+
+def test_build_qa_categories_text_flower_material_orphan_refs_missing_failed(
+    tmp_path, monkeypatch
+) -> None:
+    """花字素材存在但未被文本轨段引用(refs 缺失)→ QA fail。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", True)
+    draft_dir = _sdk_compiled_draft_dir(tmp_path)
+    _compiled_text_draft(
+        draft_dir,
+        decos=_flower_deco(),
+        counts={"subtitles": 2, "text_decorations_applied": 2, "flowers_applied": 2},
+    )
+    flower = {
+        "id": "FLOWER-MAT-1", "type": "text_effect",
+        "effect_id": "7407340226189757733", "resource_id": "7407340226189757733",
+        "name": "互动立体", "category_id": "panel-text-flower",
+        "autovideo_role": "text-flower",
+    }
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": True},
+        ),
+        zh_draft=_sdk_texts_draft(effects=[flower]),
+        en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_flower"]
+    assert cat["status"] == CAT_FAILED, cat
+    assert any("未被文本轨段引用" in i["detail"] for i in new_issues)
+    assert gate_failed is True
+
+
+def test_build_qa_categories_text_flower_planned_and_referenced_passed(
+    tmp_path, monkeypatch
+) -> None:
+    """计划花字 + 素材存在 + 文本轨段引用齐全 + 回执一致 → passed。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", True)
+    draft_dir = _sdk_compiled_draft_dir(tmp_path)
+    _compiled_text_draft(
+        draft_dir,
+        decos=_flower_deco(),
+        counts={"subtitles": 2, "text_decorations_applied": 2, "flowers_applied": 2},
+    )
+    flower = {
+        "id": "FLOWER-MAT-1", "type": "text_effect",
+        "effect_id": "7407340226189757733", "resource_id": "7407340226189757733",
+        "name": "互动立体", "category_id": "panel-text-flower",
+        "autovideo_role": "text-flower",
+    }
+    draft = _sdk_texts_draft([["FLOWER-MAT-1"], ["FLOWER-MAT-1"]], effects=[flower])
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": True},
+        ),
+        zh_draft=draft, en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_flower"]
+    assert cat["status"] == CAT_PASSED, cat
+    assert cat["counts"]["planned_flowers"] == 2
+    assert cat["counts"]["flowers_applied"] == 2
+    assert not any(i["category"] == "text_flower" for i in new_issues)
+    assert gate_failed is False
 
 
 def test_tail_chain_sticker_track_binding_accepted() -> None:

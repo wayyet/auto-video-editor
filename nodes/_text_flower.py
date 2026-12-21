@@ -1,10 +1,11 @@
 """花字选取器(2026-11-22 SDK 链转正:六段 legacy 链退役)。
 
 SDK 链上花字经 ``TextDecorationSpec.text_effect``(ResourceRef)进入
-DraftBuildSpec,node_11 编译时按三重门禁 ``TextSegment.add_effect(effect_id)``
-落草稿(SDK 双 ID 合一;materials.effects 6 键精简形态)。本模块只剩**选取**
-职责:池化确定性选 1 个 ready 条目,不触碰草稿;node_10(中文)与 node_10b
-(英文)经 ``apply_text_fx`` 共用。
+DraftBuildSpec,node_11 编译时按三重门禁经花字适配器落草稿(SDK 双 ID 合一;
+materials.effects 按 GUI 黄金样本输出原生字段,见
+``jianying_sdk/text_effect_adapter.py``)。本模块只剩**选取**职责:池化确定性
+选 1 个 ready 条目,不触碰草稿;node_10(中文)与 node_10b(英文)经
+``apply_text_fx`` 共用。
 
 核心约束(审查修订版 §4.3/§4.5/R-05/R-09/R-10;资源身份来源不变 ——
 真机 rp.db 审计 + GUI 黄金样本,非 SDK metadata 扫描):
@@ -86,12 +87,15 @@ def _pick_flower(
         "seed_start_index": None,
         "selected_index": None,
         "fallback_offset": None,
+        "degraded_reason": None,
     }
     if not flower_lib.has_flower_lib:
+        audit["degraded_reason"] = "flower_library_missing"
         return None, audit
     rows = flower_lib.list_flower_rows()
     audit["pool_size"] = len(rows)
     if not rows:
+        audit["degraded_reason"] = "flower_pool_empty"
         return None, audit
     statuses: dict[str, int] = {}
     for row in rows:
@@ -102,6 +106,7 @@ def _pick_flower(
         id(row) for row in rows if flower_entry_status(row, cache_root) == "ready"
     }
     if not usable_ids:
+        audit["degraded_reason"] = "no_ready_resource"
         return None, audit
     if TEXT_FLOWER_POOL_MODE != "fixed":
         seed_input = f"{job_id}|text_flower_pool"
@@ -141,8 +146,11 @@ def select_text_flower(
     Returns:
         (告警列表, 摘要 dict)。摘要 ``status`` ∈ ``disabled`` /
         ``degraded_no_resource`` / ``selected``;``selected`` 键携带
-        name/effect_id/resource_id(库条目双 ID;``effect_id == resource_id``
-        由编译器三重门禁复检)。
+        name/effect_id/resource_id/md5/category_id/category_name/platform/
+        source_platform 以及**由 ready 状态归一化**的 verification
+        (``cache_verified``)+ verification_status(``ready``)+
+        cache_manifest_sha256。原始 ``verification.status="verified"`` 不直接
+        透传(ResourceRef Literal 不含该值)。
     """
     if cache_root is None:
         cache_root = JIANYING_ARTIST_EFFECT_CACHE_ROOT
@@ -163,10 +171,27 @@ def select_text_flower(
         warnings.append(f"[{tag}] 无可用花字资源,花字降级(不进 spec)")
         return warnings, summary
 
+    # 只有走到这里才说明 _pick_flower 已判定 ready(三条件全过);verification
+    # 由状态归一化为 ResourceRef 合法枚举,不从池行原始 status 透传。
+    category_id = str(flower_meta.get("category_id") or "")
+    category_name = str(
+        flower_meta.get("category_name")
+        or ("花字" if category_id == "panel-text-flower" else "")
+    )
     summary["selected"] = {
         "name": str(flower_meta.get("name") or ""),
         "effect_id": str(flower_meta.get("effect_id") or ""),
         "resource_id": str(flower_meta.get("resource_id") or flower_meta.get("effect_id") or ""),
+        "md5": str(flower_meta.get("md5") or ""),
+        "category_id": category_id,
+        "category_name": category_name,
+        "platform": "all",
+        "source_platform": 1,
+        "verification": "cache_verified",
+        "verification_status": "ready",
+        "cache_manifest_sha256": str(
+            (flower_meta.get("verification") or {}).get("cache_manifest_sha256") or ""
+        ),
     }
     summary["status"] = "selected"
     return warnings, summary

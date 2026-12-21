@@ -195,7 +195,7 @@ _NODE_META: dict[str, dict[str, Any]] = {
     "node_10b_inject_text_fx_en": {
         "name": "注入英文字幕入场动画与花字",
         "group": "subtitles_covers",
-        "description": "英文字幕入场动画+原生花字原生落草稿,与中文同 job_id 选同一资源;先于关卡③落地,人工校对看到最终效果(K3=B)",
+        "description": "英文字幕入场动画+原生花字原生落草稿,与中文同 job_id 选同一资源;只作用于 language=en 且 subtitle_id 为 text-en-* 的英文 spec(第17期严格语言隔离,拒绝 fork 遗留的中文 spec)",
     },
     "node_14_make_covers": {
         "name": "生成封面",

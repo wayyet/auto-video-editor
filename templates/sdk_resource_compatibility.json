@@ -1,6 +1,6 @@
 {
   "_comment": "阶段0资源交叉表:项目资源库 × pyJianYingDraft SDK 0.3.1 metadata(ID 级映射,禁止按名称猜映射)。由 scripts/build_sdk_compatibility.py 生成,勿手改。",
-  "_generated_at": "2026-11-21T13:24:15+00:00",
+  "_generated_at": "2026-12-21T12:48:15+00:00",
   "sdk": {
     "repo": "https://github.com/GuanYixuan/pyJianYingDraft",
     "commit": "1e228479dda361e312e85f6037002346cf6dca9a",
@@ -16071,13 +16071,21 @@
       ]
     },
     "flower": {
-      "total": 1,
-      "supported": 1,
+      "total": 2,
+      "supported": 2,
       "items": [
         {
           "name": "互动立体",
           "effect_id": "7407340226189757733",
           "resource_id": "7407340226189757733",
+          "is_vip": true,
+          "status": "supported",
+          "sdk_api": "TextSegment.add_effect(effect_id) — effect_id 同时作为 resource_id"
+        },
+        {
+          "name": "火焰燃烧花字",
+          "effect_id": "7371391474404986150",
+          "resource_id": "7371391474404986150",
           "is_vip": true,
           "status": "supported",
           "sdk_api": "TextSegment.add_effect(effect_id) — effect_id 同时作为 resource_id"
@@ -18844,8 +18852,8 @@
       "supported": 46
     },
     "flower": {
-      "total": 1,
-      "supported": 1
+      "total": 2,
+      "supported": 2
     },
     "sticker": {
       "total": 4,

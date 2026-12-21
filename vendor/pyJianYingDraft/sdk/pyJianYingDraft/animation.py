@@ -31,30 +31,69 @@ class Animation:
     is_video_animation: bool
     """是否为视频动画, 在子类中定义"""
 
-    def __init__(self, animation_meta: AnimationMeta, start: int, duration: int):
+    metadata: Dict[str, Any]
+    """原生素材补充字段(第17期,2026-12-21):md5/category_id/category_name/path/
+    trailable/visible/has_virtual/matting_backwards。来源与依据见
+    ``jianying_sdk/text_animation_adapter.py`` 模块说明——对照
+    ``docs/第七期开发/花字审计证据_20261118/{zh,en}_draft_content.json`` 两份真实
+    剪映草稿样本(en 为流水线原始输出、剪映从未打开过;zh 为剪映 GUI 实际打开并保存后
+    的重写结果)逐字段比对得出。未传入时为空字典,导出时各字段取空串/False 默认值
+    (不伪造,仅补齐字段位)。"""
+
+    def __init__(
+        self,
+        animation_meta: AnimationMeta,
+        start: int,
+        duration: int,
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
         self.name = animation_meta.title
         self.effect_id = animation_meta.effect_id
         self.resource_id = animation_meta.resource_id
 
         self.start = start
         self.duration = duration
+        self.metadata = dict(metadata or {})
 
     def export_json(self) -> Dict[str, Any]:
-        return {
+        meta = self.metadata
+        ret: Dict[str, Any] = {
             "anim_adjust_params": None,
             "platform": "all",
             "panel": "video" if self.is_video_animation else "",
-            "material_type": "video" if self.is_video_animation else "sticker",
+            # 2026-12-21 字段校准:文本动画按真实剪映草稿样本(zh/en_draft_content.json)
+            # 取空串,不是旧版的 "sticker"——该写法是本项目 compiler.py 链路自造的内部
+            # 标记,和两份真实样本(含剪映 GUI 实际打开保存后的重写结果)不一致;jy_common
+            # /native_fx.py 现役的 build_native_text_animation_material() 对文本动画
+            # 一直就是空串。video 动画未发现真实样本冲突,维持原值。
+            # jianying_sdk/publisher.py::_validate_text_semantics 已同步改为按
+            # material_type == "video" 判定视频动画,而不是按 "sticker" 判定文本动画。
+            "material_type": "video" if self.is_video_animation else "",
 
             "name": self.name,
+            # 2026-12-21:条目自身 id 不再等同 effect_id——真实样本里是
+            # "{动画组 id}:{入场/出场/循环类型}" 的组合串(如 "text-anim-text-zh-1:in"),
+            # 由 SegmentAnimations.export_json() 统一覆盖写入,这里先占位。
             "id": self.effect_id,
             "type": self.animation_type,
             "resource_id": self.resource_id,
+            "effect_id": self.effect_id,
+            "md5": str(meta.get("md5") or ""),
+            "category_id": str(meta.get("category_id") or ""),
+            "category_name": str(meta.get("category_name") or ""),
+            # path 固定空串:en_draft_content.json(剪映从未打开过的流水线原始输出)
+            # 里已验证资源即使是空 path 也能被剪映正常识别——剪映自己在打开草稿、
+            # 按需下载资源时才会回填真实路径,不要求流水线预先伪造。
+            "path": str(meta.get("path") or ""),
+            "trailable": bool(meta.get("trailable", False)),
+            "visible": bool(meta.get("visible", False)),
+            "has_virtual": bool(meta.get("has_virtual", False)),
+            "matting_backwards": bool(meta.get("matting_backwards", False)),
 
             "start": self.start,
             "duration": self.duration,
-            # 不导出path和request_id
         }
+        return ret
 
 class VideoAnimation(Animation):
     """一个视频动画效果"""
@@ -62,8 +101,9 @@ class VideoAnimation(Animation):
     animation_type: Literal["in", "out", "group"]
 
     def __init__(self, animation_type: Union[IntroType, OutroType, GroupAnimationType],
-                 start: int, duration: int):
-        super().__init__(animation_type.value, start, duration)
+                 start: int, duration: int,
+                 metadata: Optional[Dict[str, Any]] = None):
+        super().__init__(animation_type.value, start, duration, metadata=metadata)
 
         if isinstance(animation_type, IntroType):
             self.animation_type = "in"
@@ -80,8 +120,9 @@ class Text_animation(Animation):
     animation_type: Literal["in", "out", "loop"]
 
     def __init__(self, animation_type: Union[TextIntro, TextOutro, TextLoopAnim],
-                 start: int, duration: int):
-        super().__init__(animation_type.value, start, duration)
+                 start: int, duration: int,
+                 metadata: Optional[Dict[str, Any]] = None):
+        super().__init__(animation_type.value, start, duration, metadata=metadata)
 
         if isinstance(animation_type, TextIntro):
             self.animation_type = "in"
@@ -132,9 +173,16 @@ class SegmentAnimations:
         self.animations.append(animation)
 
     def export_json(self) -> Dict[str, Any]:
+        exported = []
+        for animation in self.animations:
+            data = animation.export_json()
+            # 2026-12-21:条目 id 统一改为 "{动画组 id}:{类型}",与真实剪映草稿样本
+            # (zh/en_draft_content.json)的 "text-anim-text-zh-1:in" 形态对齐。
+            data["id"] = f"{self.animation_id}:{animation.animation_type}"
+            exported.append(data)
         return {
             "id": self.animation_id,
             "type": "sticker_animation",
             "multi_language_current": "none",
-            "animations": [animation.export_json() for animation in self.animations]
+            "animations": exported,
         }

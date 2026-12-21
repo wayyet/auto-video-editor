@@ -1,0 +1,154 @@
+{
+  "_source": "真实草稿 AutoVideo_console-fe98a8d3c2f7/draft_content.json(用户 GUI 手工应用花字后的落盘状态;脱敏副本)",
+  "_collected_at": "2026-12-21",
+  "_sanitization": "Windows 用户目录 -> <user>;request_id -> <redacted>;不代表仓库内流水线编译产物",
+  "sample_meta": {
+    "draft_dir_name": "AutoVideo_console-fe98a8d3c2f7",
+    "draft_content_mtime": "2026-12-21T19:50:50",
+    "jianying_app_version_from_draft": "5.9.0",
+    "spec_language_at_capture": "zh",
+    "spec_subtitle_ids_at_capture": [
+      "text-zh-1",
+      "text-zh-2",
+      "text-zh-3",
+      "text-zh-4",
+      "text-zh-5",
+      "text-zh-6"
+    ],
+    "spec_text_decorations_at_capture": []
+  },
+  "materials_effects_observed": {
+    "text_effect_count": 2,
+    "manual_entry_duplicate_count": 2,
+    "manual_entry_identical_duplicates": true,
+    "entry": {
+      "adjust_params": [],
+      "algorithm_artifact_path": "",
+      "apply_target_type": 0,
+      "bloom_params": null,
+      "category_id": "panel-text-flower",
+      "category_name": "花字",
+      "color_match_info": {
+        "source_feature_path": "",
+        "target_feature_path": "",
+        "target_image_path": ""
+      },
+      "effect_id": "7371391474404986150",
+      "enable_skin_tone_correction": false,
+      "exclusion_group": [],
+      "face_adjust_params": [],
+      "formula_id": "",
+      "id": "DCC38FBD-235E-4655-AFFA-11CECBABD30E",
+      "intensity_key": "",
+      "multi_language_current": "",
+      "name": "火焰燃烧花字",
+      "panel_id": "",
+      "path": "C:/Users/<user>/AppData/Local/JianyingPro/User Data/Cache/artistEffect/7371391474404986150/d52e735b99d974586cac1d861d8c0d65",
+      "platform": "all",
+      "request_id": "<redacted:client-request-id>",
+      "resource_id": "7371391474404986150",
+      "source_platform": 1,
+      "sub_type": "none",
+      "time_range": null,
+      "type": "text_effect",
+      "value": 1.0,
+      "version": ""
+    }
+  },
+  "text_material_with_effect_style": {
+    "text_material_id": "510a98c1abe84cae99794875662eb3aa",
+    "display_text": "甩镜一开，海就在脚下。",
+    "effectStyle": {
+      "path": "C:/Users/<user>/AppData/Local/JianyingPro/User Data/Cache/artistEffect/7371391474404986150/d52e735b99d974586cac1d861d8c0d65",
+      "id": "7371391474404986150"
+    }
+  },
+  "text_track_segments": [
+    {
+      "track_index": 0,
+      "segment_index": 0,
+      "material_id": "510a98c1abe84cae99794875662eb3aa",
+      "extra_material_refs": [
+        "DCC38FBD-235E-4655-AFFA-11CECBABD30E",
+        "DCC38FBD-235E-4655-AFFA-11CECBABD30E"
+      ],
+      "duplicate_flower_refs": 2,
+      "target_timerange": {
+        "duration": 2733333,
+        "start": 0
+      }
+    },
+    {
+      "track_index": 0,
+      "segment_index": 1,
+      "material_id": "9780d4e4d7154d71aead80d225408109",
+      "extra_material_refs": [],
+      "duplicate_flower_refs": 0,
+      "target_timerange": {
+        "duration": 8166667,
+        "start": 2733333
+      }
+    },
+    {
+      "track_index": 0,
+      "segment_index": 2,
+      "material_id": "22ead8c5e55a4aa1a9a22d297197ea76",
+      "extra_material_refs": [],
+      "duplicate_flower_refs": 0,
+      "target_timerange": {
+        "duration": 233333,
+        "start": 10933333
+      }
+    },
+    {
+      "track_index": 0,
+      "segment_index": 3,
+      "material_id": "b4ee3b8782374ecd80ae64103c025e7b",
+      "extra_material_refs": [],
+      "duplicate_flower_refs": 0,
+      "target_timerange": {
+        "duration": 4833333,
+        "start": 11200000
+      }
+    },
+    {
+      "track_index": 0,
+      "segment_index": 4,
+      "material_id": "efe5ac56ae1b4ee5aec86f8e5c594e19",
+      "extra_material_refs": [],
+      "duplicate_flower_refs": 0,
+      "target_timerange": {
+        "duration": 8533334,
+        "start": 16066666
+      }
+    },
+    {
+      "track_index": 0,
+      "segment_index": 5,
+      "material_id": "b5c145a9080041f68c7a603c97550597",
+      "extra_material_refs": [],
+      "duplicate_flower_refs": 0,
+      "target_timerange": {
+        "duration": 466667,
+        "start": 24633333
+      }
+    },
+    {
+      "track_index": 1,
+      "segment_index": 0,
+      "material_id": "hook-title-1",
+      "extra_material_refs": [],
+      "duplicate_flower_refs": 0,
+      "target_timerange": {
+        "duration": 3000000,
+        "start": 0
+      }
+    }
+  ],
+  "notes": [
+    "本样本由人工在剪映 GUI 中应用「火焰燃烧花字」后落盘;不是 node_10 -> node_11 流水线编译产物。",
+    "观测到 materials.effects 存在 2 条同 id 同内容条目,第一条文本段 extra_material_refs 重复引用同一素材 id 2 次 —— 属 GUI 保存行为,写入侧不应复现,QA 对此按 warning。",
+    "content.styles[0].effectStyle = {id: 7371391474404986150, path: <与素材 path 相同>}。",
+    "本机其他真实草稿中未发现非空 materials.material_animations,故本期未取得字幕动画 GUI 原生样本;动画字段对照仍待采集。"
+  ]
+}

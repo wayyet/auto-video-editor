@@ -13,7 +13,12 @@ import pytest
 
 from jy_common.cache_manifest import build_cache_manifest
 from jy_common.template_library import TemplateLibrary, load_resource_libraries
-from scripts.import_text_flower_pool import EVIDENCE_PATH, POOL_PATH, build_pool
+from scripts.import_text_flower_pool import (
+    EVIDENCE_PATH,
+    EVIDENCE_PATHS,
+    POOL_PATH,
+    build_pool,
+)
 
 
 def _fabricate_flower_cache(root: Path, effect_id: str, md5: str) -> str:
@@ -57,31 +62,64 @@ def _evidence_record(rowid: int, effect_id: str, title: str, md5: str, is_vip: b
 
 def test_build_pool_dedupes_same_resource_records(tmp_path: Path) -> None:
     """R-02:2 条重复记录(同 effect_id/resource_id/md5)归一为 1 个唯一资源。"""
-    rec = _evidence_record(3449, "7407", "互动立体", "c093", is_vip=True)
-    dup = _evidence_record(3458, "7407", "互动立体", "c093", is_vip=True)
+    rec = _evidence_record(3449, "7407340226189757733", "互动立体", "c093f229a5b9529beab4d27c00bc0c4f", is_vip=True)
+    dup = _evidence_record(3458, "7407340226189757733", "互动立体", "c093f229a5b9529beab4d27c00bc0c4f", is_vip=True)
     import scripts.import_text_flower_pool as mod
 
-    manifest_sha = _fabricate_flower_cache(tmp_path, "7407", "c093")
-    orig_evidence = mod.EVIDENCE_PATH
+    manifest_sha = _fabricate_flower_cache(
+        tmp_path, "7407340226189757733", "c093f229a5b9529beab4d27c00bc0c4f"
+    )
+    orig_evidence = mod.EVIDENCE_PATHS
     try:
-        mod.EVIDENCE_PATH = _write_evidence(tmp_path, _fake_evidence([rec, dup]))
+        mod.EVIDENCE_PATHS = [_write_evidence(tmp_path, _fake_evidence([rec, dup]))]
         pool = build_pool(tmp_path)
     finally:
-        mod.EVIDENCE_PATH = orig_evidence
+        mod.EVIDENCE_PATHS = orig_evidence
 
     assert pool["_counts"]["records_raw"] == 2
     assert pool["_counts"]["flowers_unique"] == 1
     (row,) = pool["flowers"]
     assert row["name"] == "互动立体"
-    assert row["effect_id"] == "7407"
-    assert row["resource_id"] == "7407"
-    assert row["md5"] == "c093"
+    assert row["effect_id"] == "7407340226189757733"
+    assert row["resource_id"] == "7407340226189757733"
+    assert row["md5"] == "c093f229a5b9529beab4d27c00bc0c4f"
     assert row["is_vip"] is True
     assert row["paid_type"] == "subscribe"
     assert row["category_id"] == "panel-text-flower"
     assert row["enabled"] is True
     assert row["verified"] is True, "有 GUI 实证证据的唯一资源应标 verified"
     assert row["verification"]["cache_manifest_sha256"] == manifest_sha
+    assert row["verification"]["cache_manifest_source"] == "local_cache_scan"
+
+
+def test_build_pool_reads_multiple_evidence_files(tmp_path: Path) -> None:
+    """第17期:多证据文件合并去重,两条 GUI 实证资源均 verified。"""
+    import scripts.import_text_flower_pool as mod
+
+    old_rec = _evidence_record(3449, "7407340226189757733", "互动立体", "c093f229a5b9529beab4d27c00bc0c4f", True)
+    new_rec = _evidence_record(5001, "7371391474404986150", "火焰燃烧花字", "d52e735b99d974586cac1d861d8c0d65", True)
+    _fabricate_flower_cache(tmp_path, "7407340226189757733", "c093f229a5b9529beab4d27c00bc0c4f")
+    _fabricate_flower_cache(tmp_path, "7371391474404986150", "d52e735b99d974586cac1d861d8c0d65")
+    ev1 = tmp_path / "evidence_old.json"
+    ev1.write_text(
+        json.dumps(_fake_evidence([old_rec]), ensure_ascii=False), encoding="utf-8"
+    )
+    ev2 = tmp_path / "evidence_17.json"
+    ev2.write_text(
+        json.dumps(_fake_evidence([new_rec]), ensure_ascii=False), encoding="utf-8"
+    )
+    orig = mod.EVIDENCE_PATHS
+    try:
+        mod.EVIDENCE_PATHS = [ev1, ev2]
+        pool = build_pool(tmp_path)
+    finally:
+        mod.EVIDENCE_PATHS = orig
+    assert pool["_counts"]["records_raw"] == 2
+    assert pool["_counts"]["flowers_unique"] == 2
+    assert pool["_counts"]["verified"] == 2
+    by_id = {r["effect_id"]: r for r in pool["flowers"]}
+    assert by_id["7371391474404986150"]["name"] == "火焰燃烧花字"
+    assert by_id["7371391474404986150"]["verified"] is True
 
 
 def test_build_pool_unverified_resource_has_no_verification(tmp_path: Path) -> None:
@@ -89,16 +127,32 @@ def test_build_pool_unverified_resource_has_no_verification(tmp_path: Path) -> N
     rec = _evidence_record(1, "9999", "某未实测花字", "abc", is_vip=True)
     import scripts.import_text_flower_pool as mod
 
-    orig_evidence = mod.EVIDENCE_PATH
+    orig_evidence = mod.EVIDENCE_PATHS
     try:
-        mod.EVIDENCE_PATH = _write_evidence(tmp_path, _fake_evidence([rec]))
+        mod.EVIDENCE_PATHS = [_write_evidence(tmp_path, _fake_evidence([rec]))]
         pool = build_pool(tmp_path)
     finally:
-        mod.EVIDENCE_PATH = orig_evidence
+        mod.EVIDENCE_PATHS = orig_evidence
 
     (row,) = pool["flowers"]
     assert row["verified"] is False
     assert "verification" not in row
+
+
+def test_build_pool_verified_requires_resource_identity_not_name(tmp_path: Path) -> None:
+    """第17期 R17-08:同名但 md5 不同不得继承 verified(身份白名单而非名称白名单)。"""
+    rec = _evidence_record(1, "7407340226189757733", "互动立体", "0" * 32, is_vip=True)
+    import scripts.import_text_flower_pool as mod
+
+    orig_evidence = mod.EVIDENCE_PATHS
+    try:
+        mod.EVIDENCE_PATHS = [_write_evidence(tmp_path, _fake_evidence([rec]))]
+        pool = build_pool(tmp_path)
+    finally:
+        mod.EVIDENCE_PATHS = orig_evidence
+    (row,) = pool["flowers"]
+    assert row["name"] == "互动立体"
+    assert row["verified"] is False
 
 
 def _write_evidence(tmp_path: Path, evidence: dict) -> Path:
@@ -111,25 +165,36 @@ def _write_evidence(tmp_path: Path, evidence: dict) -> Path:
 
 
 def test_real_pool_file_shape() -> None:
-    """入库池文件:1 个唯一资源(互动立体),verified + manifest 摘要齐备。"""
+    """入库池文件:2 个唯一 verified 花字(互动立体 + 火焰燃烧花字),manifest 齐备。"""
     pool = json.loads(POOL_PATH.read_text(encoding="utf-8"))
-    assert pool["_counts"]["records_raw"] == 2
-    assert pool["_counts"]["flowers_unique"] == 1
-    (row,) = pool["flowers"]
-    assert row["name"] == "互动立体"
-    assert row["effect_id"] == "7407340226189757733"
-    assert row["md5"] == "c093f229a5b9529beab4d27c00bc0c4f"
-    assert row["category_id"] == "panel-text-flower"
-    assert row["verified"] is True
-    assert row["verification"]["cache_manifest_sha256"], "manifest 摘要必须已固化"
-    assert row["verification"]["evidence_path"].startswith("docs/")
+    assert pool["_counts"]["records_raw"] == 3
+    assert pool["_counts"]["flowers_unique"] == 2
+    assert pool["_counts"]["verified"] == 2
+    by_id = {row["effect_id"]: row for row in pool["flowers"]}
+    assert set(by_id) == {"7407340226189757733", "7371391474404986150"}
+    old = by_id["7407340226189757733"]
+    assert old["name"] == "互动立体"
+    assert old["md5"] == "c093f229a5b9529beab4d27c00bc0c4f"
+    assert old["category_id"] == "panel-text-flower"
+    assert old["verified"] is True
+    assert old["verification"]["cache_manifest_sha256"], "历史 manifest 摘要不得丢失"
+    assert old["verification"]["evidence_path"].startswith("docs/")
+    new = by_id["7371391474404986150"]
+    assert new["name"] == "火焰燃烧花字"
+    assert new["md5"] == "d52e735b99d974586cac1d861d8c0d65"
+    assert new["verified"] is True
+    assert new["verification"]["cache_manifest_sha256"]
+    assert new["verification"]["evidence_path"].startswith("docs/第17期开发/")
+    assert new["category_name"] == "花字"
 
 
 def test_real_evidence_file_is_sanitized() -> None:
     """R-01:证据源不含用户名与请求签名(公开仓库脱敏边界锁定)。"""
-    raw = EVIDENCE_PATH.read_text(encoding="utf-8")
-    assert "wayyet" not in raw
-    assert "Cz6dRIFcs62WYn9sZEgyS5EupAevbZZ" not in raw
+    for path in EVIDENCE_PATHS:
+        raw = path.read_text(encoding="utf-8")
+        assert "wayyet" not in raw, path
+        assert "Cz6dRIFcs62WYn9sZEgyS5EupAevbZZ" not in raw, path
+        assert "202612211151024C129DB67B648F38D718" not in raw, path
 
 
 # ------------------------------------------------ TemplateLibrary 花字 API

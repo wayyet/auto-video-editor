@@ -15,6 +15,9 @@ spec 文件与草稿目录同住(``<draft_dir>/.autovideo_draft_build_spec.json`
 - 时间线段(timeline)由 node_07 建立基线、node_11 编译前用
   :func:`refresh_timeline_from_draft` 以**当前草稿**重新提取覆盖(保证
   node_08 配音重写等中间变更不被 node_07 时代的快照覆盖)。
+- :func:`load_build_spec` 保留"缺失/损坏/schema 不兼容 → None"的兼容语义;
+  装饰写入前(第17期)改用 :func:`load_build_spec_strict`,失败抛
+  :class:`BuildSpecLoadError`(带 ``status``),禁止把损坏误当新建。
 """
 from __future__ import annotations
 
@@ -39,24 +42,61 @@ from jianying_sdk.spec import (
 #: spec 文件名(与草稿同目录;点前缀,剪映不读)
 SPEC_FILE_NAME = ".autovideo_draft_build_spec.json"
 
+#: 严格读取状态(第17期:装饰写入前区分缺失/损坏/schema 不兼容;
+#: 另允许装饰语义校验复用本异常携带 language_mismatch / subtitle_id_* 状态)
+SPEC_LOAD_MISSING = "missing"
+SPEC_LOAD_INVALID_JSON = "invalid_json"
+SPEC_LOAD_SCHEMA_INVALID = "schema_invalid"
+
+
+class BuildSpecLoadError(RuntimeError):
+    """spec 严格读取/装饰写入前校验失败(带结构化 ``status``)。
+
+    ``status`` 至少区分 ``missing`` / ``invalid_json`` / ``schema_invalid``;
+    节点 10/10b 的装饰语义校验也复用本异常携带 ``language_mismatch`` /
+    ``subtitle_id_invalid`` / ``subtitle_id_duplicate`` 等状态,调用方据此写
+    status_log/error_log,禁止静默新建空 spec。
+    """
+
+    def __init__(self, status: str, path: Path | str, detail: str = "") -> None:
+        self.status = str(status)
+        self.path = Path(path)
+        self.detail = str(detail)
+        msg = f"build spec {self.status}: {self.path}"
+        if self.detail:
+            msg += f" ({self.detail})"
+        super().__init__(msg)
+
 
 def spec_path_of(draft_dir: Path | str) -> Path:
     """spec 文件完整路径。"""
     return Path(draft_dir) / SPEC_FILE_NAME
 
 
-def load_build_spec(draft_dir: Path | str) -> DraftBuildSpec | None:
-    """读 spec;文件缺失/损坏返回 None(调用方决定新建或报错)。"""
+def load_build_spec_strict(draft_dir: Path | str) -> DraftBuildSpec:
+    """装饰写入前严格读取 spec:缺失/损坏/schema 不兼容都抛 BuildSpecLoadError。
+
+    与通用 :func:`load_build_spec` 的兼容 None 语义分离 —— 写入节点在发射
+    计划前必须确认字幕计划真实存在,不能把"损坏"误当"新建"。
+    """
     path = spec_path_of(draft_dir)
     if not path.is_file():
-        return None
+        raise BuildSpecLoadError(SPEC_LOAD_MISSING, path)
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
+    except (OSError, ValueError) as exc:
+        raise BuildSpecLoadError(SPEC_LOAD_INVALID_JSON, path, str(exc)[:300]) from exc
     try:
         return DraftBuildSpec.model_validate(data)
-    except Exception:  # noqa: BLE001 - schema 漂移的旧 spec 视为缺失(§阶段7 兼容检查)
+    except Exception as exc:  # noqa: BLE001 - Pydantic ValidationError 等 schema 失败
+        raise BuildSpecLoadError(SPEC_LOAD_SCHEMA_INVALID, path, str(exc)[:300]) from exc
+
+
+def load_build_spec(draft_dir: Path | str) -> DraftBuildSpec | None:
+    """读 spec;文件缺失/损坏返回 None(调用方决定新建或报错)。"""
+    try:
+        return load_build_spec_strict(draft_dir)
+    except BuildSpecLoadError:
         return None
 
 
@@ -144,8 +184,13 @@ def set_spec_language(draft_dir: Path | str, language: str) -> DraftBuildSpec:
 
 
 __all__ = [
+    "BuildSpecLoadError",
     "SPEC_FILE_NAME",
+    "SPEC_LOAD_INVALID_JSON",
+    "SPEC_LOAD_MISSING",
+    "SPEC_LOAD_SCHEMA_INVALID",
     "load_build_spec",
+    "load_build_spec_strict",
     "replace_spec_sections",
     "spec_path_of",
     "write_build_spec",

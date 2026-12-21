@@ -58,15 +58,18 @@ def flower_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _seed_spec(draft_dir: Path, ids: list[str]) -> None:
     from jianying_sdk.spec import SubtitleSpec
+    from nodes._draft_build_spec import set_spec_language
 
-    replace_spec_sections(draft_dir, subtitles=[
+    language = "en" if ids and ids[0].startswith("text-en-") else "zh"
+    replace_spec_sections(draft_dir, language=language, subtitles=[
         SubtitleSpec(
             subtitle_id=tid, text=f"text-{i}",
             start_us=i * 1_500_000, end_us=(i + 1) * 1_500_000,
-            language="zh" if tid.startswith("text-zh-") else "en",  # type: ignore[arg-type]
+            language=language,  # type: ignore[arg-type]
         )
         for i, tid in enumerate(ids)
     ])
+    set_spec_language(draft_dir, language)
 
 
 def _tmp_draft_dir(root: Path) -> Path:
@@ -100,9 +103,20 @@ def test_dual_draft_flower_consistent_and_audited(tmp_path: Path, flower_env: Pa
     for deco in (*zh_decos, *en_decos):
         assert (deco.text_effect.name, deco.text_effect.effect_id) == ("互动立体", _EFFECT_ID)
         assert deco.text_effect.verification == "cache_verified"
-    # status_log 标签:双稿各自带花字选中审计
+        assert deco.text_effect.md5 == _MD5
+        assert deco.text_effect.category_id == "panel-text-flower"
+        assert deco.text_effect.cache_manifest_sha256
+    # status_log 标签:双稿各自带花字选中审计 + 结构化摘要(语言身份明确)
     assert any("node_10_text_flower_selected:" in t for t in log1)
     assert any("node_10b_text_flower_selected:" in t for t in log2)
+    zh_event = [t for t in log1 if t.startswith("node_10_text_fx_summary:")][0]
+    en_event = [t for t in log2 if t.startswith("node_10b_text_fx_summary:")][0]
+    zh_payload = json.loads(zh_event.split(":", 1)[1])
+    en_payload = json.loads(en_event.split(":", 1)[1])
+    assert zh_payload["language"] == "zh" and en_payload["language"] == "en"
+    assert zh_payload["text_flower"]["selected"]["md5"] == _MD5
+    assert en_payload["text_flower"]["selected"]["md5"] == _MD5
+    assert zh_payload["text_flower"]["selection_audit"]["cache_root"] == "<local_cache_root>"
     assert "zh_done" in log1 and "en_done" in log2
 
     # 幂等重放:草稿与 spec 字节级稳定,装饰不翻倍

@@ -1,0 +1,23 @@
+{
+  "_source": "剪映 rp.db http_cache(花字面板响应)只读查询;脱敏:仅保留 item 自身字段,URL/签名/封面链接不落盘",
+  "_collected_at": "2026-12-21",
+  "authoritative_own_item_records": [
+    {
+      "rowid": 2048,
+      "url_head": "/artist/v1/effect/get_resources_by_category_id_6F7BA6E74C7830EB22A96AD91E372D42_flower_all",
+      "cache_timestamp": "2026-12-21 11:50:41",
+      "common_attr": {
+        "id": "7371391474404986150",
+        "effect_id": "7371391474404986150",
+        "title": "火焰燃烧花字",
+        "md5": "d52e735b99d974586cac1d861d8c0d65",
+        "source": 1,
+        "effect_type": 1,
+        "business_info": {
+          "json_str": "{\"is_vip\": true, \"is_expired\": false, \"paid_type\": \"subscribe\", \"commercial_strategy\": {\"resource_export\": {\"paid_strategy_list\": [{\"paid_mode\": \"subscribe\", \"subscribe_package\": \"Pro\"}]}}}"
+        },
+        "extra": "{\"ip_image_detect_result\":{\"hit\":false},\"is_vip\":true,\"is_business\":false,\"item_effect_type\":1}"
+      }
+    }
+  ]
+}

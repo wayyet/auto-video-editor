@@ -838,8 +838,8 @@ def check_no_zh_voiceover_in_en_draft(
 # ---------------------------------------------------------------------------
 # 阶段 6(2026-11-09 效果缺失修复):required-feature gate
 # ---------------------------------------------------------------------------
-#: 必需功能 9 类(计划 §7.3.G)。创建台表单显式声明,缺省由
-#: :func:`default_required_features` 按运行时能力推导。
+#: 必需功能 10 类(计划 §7.3.G;第17期新增 text_flower)。
+#: 创建台表单显式声明,缺省由 :func:`default_required_features` 按运行时能力推导。
 REQUIRED_FEATURE_KEYS: tuple[str, ...] = (
     "subtitles_zh",
     "subtitles_en",
@@ -848,11 +848,12 @@ REQUIRED_FEATURE_KEYS: tuple[str, ...] = (
     "bgm",
     "transitions",
     "text_animation",
+    "text_flower",
     "stickers",
     "volume_fades",
 )
 
-#: QA 分类全集 = 9 类必需功能 + 恒检查但不 gate 的交付类别
+#: QA 分类全集 = 10 类必需功能(第17期新增 text_flower)+ 恒检查但不 gate 的交付类别
 #: (video_effects 不进 required:特效属"加分效果",缺资源时降级不阻断交付)。
 #: voice_language_isolation(2026-11-17 P0)不在 REQUIRED_FEATURE_KEYS 里,
 #: 但 v2 分支下在 gate 判定中无条件视为必需(结构不变量,不受配置关闭)。
@@ -873,6 +874,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "bgm": "BGM",
     "transitions": "转场",
     "text_animation": "字幕动画",
+    "text_flower": "字幕花字",
     "stickers": "贴纸",
     "volume_fades": "音量淡入淡出",
     "video_effects": "视频特效",
@@ -922,7 +924,9 @@ def default_required_features() -> dict[str, bool]:
       云端)为生产默认后端(console-50cd4c6af941:FireRed :8010 本机从未
       部署导致交付阻断);
     - BGM = 关卡② 人工可选,默认不阻断;贴纸 = 资源 ID 未实机回填
-      (fail-closed 降级),默认不阻断。
+      (fail-closed 降级),默认不阻断;
+    - 花字(第17期) = 开关开启但无可用资源时至少记录 degraded,但仅在表单
+      显式 required 时阻断交付(缺省 False,避免资源池维护/新机器下拉红)。
     """
     tts_backend = str(os.environ.get("TTS_BACKEND", "") or "").strip().lower()
     voiceover_required = tts_backend in ("firered", "jianying")
@@ -934,6 +938,7 @@ def default_required_features() -> dict[str, bool]:
         "bgm": False,
         "transitions": True,
         "text_animation": True,
+        "text_flower": False,
         "stickers": False,
         "volume_fades": True,
     }
@@ -1051,6 +1056,10 @@ def _text_animation_state_from_spec(
     Returns:
         (planned_animations, planned_subtitles, degraded_entries);
         ``None`` = 非编译稿/无 spec/读取失败(调用方回退 legacy 口径)。
+
+    第17期:QA 新逻辑改走 :func:`_text_decoration_state` +
+    :func:`_text_decoration_draft_facts`(计划/应用/降级/草稿素材四方对账),
+    本函数保留兼容旧调用方。
     """
     spec = _load_compiled_spec(draft_dir)
     if spec is None:
@@ -1086,6 +1095,7 @@ def _compile_digest(draft_dir: str | None) -> dict[str, Any] | None:
         if isinstance(entry, dict):
             kind = str(entry.get("kind") or "unknown")
             by_kind[kind] = by_kind.get(kind, 0) + 1
+    decos = list(spec.text_decorations or [])
     return {
         "applied": {
             "transitions": int(counts.get("transitions_applied") or 0),
@@ -1093,14 +1103,111 @@ def _compile_digest(draft_dir: str | None) -> dict[str, Any] | None:
             "video_animations": int(counts.get("video_animations_applied") or 0),
             "stickers": int(counts.get("stickers_applied") or 0),
             "text_decorations": int(counts.get("text_decorations_applied") or 0),
+            # 第17期:文本装饰分类计数(旧回执缺键按 0,QA 按计划/降级对账)
+            "animations": int(counts.get("animations_applied") or 0),
+            "flowers": int(counts.get("flowers_applied") or 0),
+            "bubbles": int(counts.get("bubbles_applied") or 0),
         },
         "planned": {
             "transitions": len(spec.transitions or []),
             "video_effects": len(spec.video_effects or []),
             "video_animations": len(spec.video_animations or []),
             "stickers": len(spec.stickers or []),
+            "animations": sum(len(d.animations or []) for d in decos),
+            "flowers": sum(1 for d in decos if d.text_effect is not None),
+            "bubbles": sum(1 for d in decos if d.text_bubble is not None),
         },
         "degraded_by_kind": by_kind,
+    }
+
+
+def _text_decoration_state(draft_dir: str | None) -> dict[str, Any] | None:
+    """编译稿文本装饰预期/回执状态(第17期 QA 对账用;仅编译成功态返回)。"""
+    spec = _load_compiled_spec(draft_dir)
+    if spec is None:
+        return None
+    decos = list(spec.text_decorations or [])
+    last = spec.compile.last_result or {}
+    counts = last.get("counts") or {}
+    degradations = [d for d in (last.get("degradations") or []) if isinstance(d, dict)]
+    anim_degs = [d for d in degradations if str(d.get("kind")) == "text_animation"]
+    flower_degs = [d for d in degradations if str(d.get("kind")) == "text_flower"]
+    planned_flower_ids = sorted(
+        {
+            str(d.text_effect.effect_id)
+            for d in decos
+            if d.text_effect is not None and str(d.text_effect.effect_id)
+        }
+    )
+    return {
+        "planned_subtitles": len(spec.subtitles or []),
+        "planned_animations": sum(len(d.animations or []) for d in decos),
+        "planned_flowers": sum(1 for d in decos if d.text_effect is not None),
+        "planned_flower_ids": planned_flower_ids,
+        "animations_applied": int(counts.get("animations_applied") or 0),
+        "flowers_applied": int(counts.get("flowers_applied") or 0),
+        "text_decorations_applied": int(counts.get("text_decorations_applied") or 0),
+        "animation_degradations": anim_degs,
+        "flower_degradations": flower_degs,
+    }
+
+
+def _text_decoration_draft_facts(
+    draft: dict | None,
+    planned_flower_ids: list[str] | None = None,
+) -> dict[str, Any]:
+    """草稿侧文本装饰事实(素材是否存在/被文本轨段引用/refs 是否悬空)。
+
+    我方花字识别:私有 ``autovideo_role=text-flower`` 标记,或 effect_id 属于
+    本任务 spec 计划 ID;纯 GUI 手工花字(无计划、无标记)不计入"流水线已应用"。
+    """
+    draft = draft or {}
+    planned = {str(x) for x in (planned_flower_ids or []) if str(x)}
+    materials = draft.get("materials") or {}
+    all_ids = _material_ids(draft)
+    effects = [
+        e for e in (materials.get("effects") or [])
+        if isinstance(e, dict) and str(e.get("type") or "") == "text_effect"
+    ]
+    our_flowers = [
+        e for e in effects
+        if str(e.get("autovideo_role") or "") == "text-flower"
+        or str(e.get("effect_id") or "") in planned
+    ]
+    anim_materials = {
+        str(am.get("id")): am
+        for am in (materials.get("material_animations") or [])
+        if isinstance(am, dict) and am.get("id")
+    }
+    refs_all: list[str] = []
+    for track in draft.get("tracks") or []:
+        if not isinstance(track, dict):
+            continue
+        for seg in track.get("segments") or []:
+            if isinstance(seg, dict):
+                refs_all.extend(str(r) for r in (seg.get("extra_material_refs") or []))
+    ref_set = set(refs_all)
+    referenced_flowers = [e for e in our_flowers if str(e.get("id") or "") in ref_set]
+    orphan_flowers = [e for e in our_flowers if str(e.get("id") or "") not in ref_set]
+    referenced_flower_effect_ids = sorted(
+        {str(e.get("effect_id") or "") for e in referenced_flowers if e.get("effect_id")}
+    )
+    referenced_anim_ids = [aid for aid in anim_materials if aid in ref_set]
+    referenced_anim_entries = sum(
+        len(anim_materials[aid].get("animations") or []) for aid in referenced_anim_ids
+    )
+    orphan_anim_ids = sorted(aid for aid in anim_materials if aid not in ref_set)
+    missing_refs = sum(1 for ref in refs_all if ref and ref not in all_ids)
+    return {
+        "our_flower_materials": len(our_flowers),
+        "referenced_flower_materials": len(referenced_flowers),
+        "referenced_flower_effect_ids": referenced_flower_effect_ids,
+        "missing_planned_flower_ids": sorted(planned - set(referenced_flower_effect_ids)),
+        "orphan_flower_ids": sorted(str(e.get("id")) for e in orphan_flowers if e.get("id")),
+        "referenced_animation_materials": len(referenced_anim_ids),
+        "referenced_animation_entries": referenced_anim_entries,
+        "orphan_animation_ids": orphan_anim_ids,
+        "missing_refs": missing_refs,
     }
 
 
@@ -1349,36 +1456,184 @@ def build_qa_categories(
     # G2:video_effects 小块(特效恒可选不进 gate)——把编译期特效降级并入 counts+note
     _merge_compile_counts("video_effects", "video_effects", "video_effects", ("video_effect",))
 
-    # 8) text_animation:2026-11-22 SDK 链转正后编译稿文本 material id 是 uuid、
-    #    动画素材落 materials.animations(vendor script_material),legacy 的
-    #    "前缀 id + material_animations 绑定"双口径均失效(尾链检查恒跳过)。
-    #    编译回执 ok 时改读 spec sidecar:kind=text_animation 降级项逐条 issue
-    #    (fail-closed 通道);零选取(node_10 非破坏设计路径)不造新闸门失败,
-    #    仅留 counts 供诊断;spec 无字幕计划 = n/a。非编译稿维持前缀 n/a 口径。
+    # 8) text_animation + text_flower(第17期):SDK 编译稿以 spec 装饰计划 +
+    #    编译回执 + 草稿素材/refs 三方对账:
+    #    - 计划降级逐条 issue;
+    #    - 动画被要求但 planned_animations=0 → degraded(required 时阻断);
+    #      未要求动画且无计划 → n/a(不误报);
+    #    - 花字开关开启但无花字计划 → 至少 degraded(不伪装已应用);
+    #      显式 required 花字但无计划/计划缺失素材/refs 缺失 → 失败;
+    #    - 计划/应用/降级不一致、花字/动画素材存在但未被文本轨段引用 → issue。
     if not zh_texts and not en_texts:
-        ta_state = _text_animation_state_from_spec(zh_draft_dir)
-        if ta_state is not None:
-            planned_anim, planned_subs, ta_degraded = ta_state
-            if planned_subs == 0:
+        td_states: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
+        for lang, ddir, draft_obj in (
+            ("zh", zh_draft_dir, zh_draft),
+            ("en", state.get("draft_dir_en_branch"), en_draft),
+        ):
+            st = _text_decoration_state(ddir)
+            if st is not None:
+                td_states.append(
+                    (lang, st, _text_decoration_draft_facts(draft_obj, st["planned_flower_ids"]))
+                )
+        if td_states:
+            total_subs = sum(st["planned_subtitles"] for _l, st, _f in td_states)
+            planned_anim = sum(st["planned_animations"] for _l, st, _f in td_states)
+            applied_anim = sum(st["animations_applied"] for _l, st, _f in td_states)
+            anim_deg_count = sum(
+                len(st["animation_degradations"]) for _l, st, _f in td_states
+            )
+            categories["text_animation"]["counts"] = {
+                "planned_animations": planned_anim,
+                "planned_subtitles": total_subs,
+                "animations_applied": applied_anim,
+                "degraded": anim_deg_count,
+                "source": "sdk_compile",
+            }
+            if total_subs == 0:
                 if _status_of("text_animation") == CAT_PASSED:
                     categories["text_animation"]["status"] = CAT_NOT_APPLICABLE
                     categories["text_animation"]["note"] = "spec 无字幕计划"
             else:
-                categories["text_animation"]["counts"] = {
-                    "planned_animations": planned_anim,
-                    "planned_subtitles": planned_subs,
-                    "degraded": len(ta_degraded),
-                    "source": "sdk_compile",
-                }
-                for entry in ta_degraded:
-                    _append_issue(
-                        "text_animation",
-                        "字幕动画",
-                        f"SDK 编译动画降级: {entry.get('reason') or entry}",
-                    )
-        elif _status_of("text_animation") == CAT_PASSED:
-            categories["text_animation"]["status"] = CAT_NOT_APPLICABLE
-            categories["text_animation"]["note"] = "无我方字幕"
+                anim_deg_issues = 0
+                for lang, st, _facts in td_states:
+                    for entry in st["animation_degradations"]:
+                        _append_issue(
+                            "text_animation",
+                            "字幕动画",
+                            f"SDK 编译动画降级({lang}): {entry.get('reason') or entry}",
+                            draft=lang,
+                        )
+                        anim_deg_issues += 1
+                if planned_anim == 0:
+                    if anim_deg_issues == 0:
+                        if required.get("text_animation"):
+                            _append_issue(
+                                "text_animation",
+                                "字幕动画",
+                                f"字幕动画被要求但 spec 字幕 {total_subs} 条均无动画计划"
+                                "(资源池无可用项或上游跳过)",
+                                severity=SEV_WARNING,
+                            )
+                        elif _status_of("text_animation") == CAT_PASSED:
+                            categories["text_animation"]["status"] = CAT_NOT_APPLICABLE
+                            categories["text_animation"]["note"] = "未要求字幕动画(无动画计划)"
+                else:
+                    unexplained = planned_anim - applied_anim - anim_deg_count
+                    if unexplained > 0:
+                        _append_issue(
+                            "text_animation",
+                            "字幕动画",
+                            f"字幕动画计划/应用/降级不一致:计划 {planned_anim} / "
+                            f"应用 {applied_anim} / 降级 {anim_deg_count}",
+                        )
+                    if applied_anim > 0:
+                        for lang, st, facts in td_states:
+                            if st["planned_animations"] <= 0:
+                                continue
+                            if facts["referenced_animation_materials"] == 0:
+                                _append_issue(
+                                    "text_animation",
+                                    "字幕动画",
+                                    f"编译回执已应用 {st['animations_applied']} 条动画,"
+                                    f"但{lang}草稿无文本轨段引用 material_animations 素材",
+                                    draft=lang,
+                                )
+                            elif facts["missing_refs"] > 0:
+                                _append_issue(
+                                    "text_animation",
+                                    "字幕动画",
+                                    f"{lang}草稿文本装饰链存在 {facts['missing_refs']} 个"
+                                    "悬空 extra_material_refs",
+                                    draft=lang,
+                                )
+
+            from config import TEXT_FLOWER_ENABLED as _FLOWER_ENABLED
+
+            flower_enabled = bool(_FLOWER_ENABLED)
+            planned_flowers = sum(st["planned_flowers"] for _l, st, _f in td_states)
+            applied_flowers = sum(st["flowers_applied"] for _l, st, _f in td_states)
+            flower_deg_count = sum(
+                len(st["flower_degradations"]) for _l, st, _f in td_states
+            )
+            categories["text_flower"]["counts"] = {
+                "planned_flowers": planned_flowers,
+                "planned_subtitles": total_subs,
+                "flowers_applied": applied_flowers,
+                "degraded": flower_deg_count,
+                "source": "sdk_compile",
+                "flower_enabled": flower_enabled,
+            }
+            if total_subs == 0:
+                if _status_of("text_flower") == CAT_PASSED:
+                    categories["text_flower"]["status"] = CAT_NOT_APPLICABLE
+                    categories["text_flower"]["note"] = "spec 无字幕计划"
+            elif not flower_enabled and planned_flowers == 0:
+                if _status_of("text_flower") == CAT_PASSED:
+                    categories["text_flower"]["status"] = CAT_NOT_APPLICABLE
+                    categories["text_flower"]["note"] = "花字功能关闭"
+            else:
+                for lang, st, _facts in td_states:
+                    for entry in st["flower_degradations"]:
+                        _append_issue(
+                            "text_flower",
+                            "字幕花字",
+                            f"SDK 编译花字降级({lang}): {entry.get('reason') or entry}",
+                            draft=lang,
+                        )
+                if planned_flowers == 0:
+                    if required.get("text_flower"):
+                        _append_issue(
+                            "text_flower",
+                            "字幕花字",
+                            "必需花字但 spec 无任何花字计划(资源不可用或上游跳过)",
+                        )
+                    elif flower_enabled:
+                        _append_issue(
+                            "text_flower",
+                            "字幕花字",
+                            "花字开关开启但本轮未选择任何花字资源(无可用项或上游跳过);"
+                            "未判定为流水线已应用",
+                            severity=SEV_WARNING,
+                        )
+                    elif _status_of("text_flower") == CAT_PASSED:
+                        categories["text_flower"]["status"] = CAT_NOT_APPLICABLE
+                        categories["text_flower"]["note"] = "花字功能关闭"
+                else:
+                    unexplained_flowers = planned_flowers - applied_flowers - flower_deg_count
+                    if unexplained_flowers > 0:
+                        _append_issue(
+                            "text_flower",
+                            "字幕花字",
+                            f"花字计划/应用/降级不一致:计划 {planned_flowers} / "
+                            f"应用 {applied_flowers} / 降级 {flower_deg_count}",
+                        )
+                    for lang, st, facts in td_states:
+                        if st["planned_flowers"] <= 0:
+                            continue
+                        if facts["missing_planned_flower_ids"]:
+                            _append_issue(
+                                "text_flower",
+                                "字幕花字",
+                                f"spec 计划花字 {facts['missing_planned_flower_ids']} "
+                                f"但{lang}草稿无对应 text_effect 素材被文本轨段引用"
+                                "(素材不存在或 refs 缺失)",
+                                draft=lang,
+                            )
+                        if facts["orphan_flower_ids"]:
+                            _append_issue(
+                                "text_flower",
+                                "字幕花字",
+                                f"{lang}草稿存在未被文本轨段引用的流水线花字素材: "
+                                f"{facts['orphan_flower_ids']}",
+                                draft=lang,
+                            )
+        else:
+            if _status_of("text_animation") == CAT_PASSED:
+                categories["text_animation"]["status"] = CAT_NOT_APPLICABLE
+                categories["text_animation"]["note"] = "无我方字幕"
+            if _status_of("text_flower") == CAT_PASSED:
+                categories["text_flower"]["status"] = CAT_NOT_APPLICABLE
+                categories["text_flower"]["note"] = "无编译稿 spec"
 
     # 9) stickers:required 且占位降级 = degraded(fail-closed 未落草稿);
     #    required 且无任何贴纸 = failed;非 required 无贴纸 = n/a

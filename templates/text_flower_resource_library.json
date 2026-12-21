@@ -1,15 +1,16 @@
 {
-  "_source": "docs/第七期开发/花字审计证据_20261118/rpdb_flower_record.json authoritative_own_item_records(脱敏证据离线导入,运行时不依赖 rp.db;按 (effect_id, resource_id, md5) 资源身份去重)",
-  "_generated_at": "2026-11-20T18:07:40+00:00",
+  "_source": "docs/第七期开发/花字审计证据_20261118/rpdb_flower_record.json + docs/第17期开发/花字审计证据_20261221/rpdb_flower_record.json authoritative_own_item_records(脱敏证据离线导入,运行时不依赖 rp.db;按 (effect_id, resource_id, md5) 资源身份去重;verified 仅授予 _VERIFIED_RESOURCES 登记的身份)",
+  "_generated_at": "2026-12-21T12:48:15+00:00",
   "_counts": {
-    "records_raw": 2,
-    "flowers_unique": 1,
-    "verified": 1
+    "records_raw": 3,
+    "flowers_unique": 2,
+    "verified": 2
   },
   "flowers": [
     {
       "name": "互动立体",
       "category_id": "panel-text-flower",
+      "category_name": "花字",
       "effect_id": "7407340226189757733",
       "resource_id": "7407340226189757733",
       "md5": "c093f229a5b9529beab4d27c00bc0c4f",
@@ -33,7 +34,39 @@
         },
         "evidence_path": "docs/第七期开发/花字审计证据_20261118/",
         "cache_manifest_sha256": "a2d0e07830cf2a21471afe77a4a865387148beb12f1e78135b100d0d68597fcb",
+        "cache_manifest_source": "historical_pool_record",
         "note": "草稿52373c6f9e11中文稿GUI应用「互动立体」(effect_id 7407340226189757733):materials.effects type=text_effect + text轨段refs实证,经两次UI保存存活;缓存Cache/artistEffect/7407340226189757733/c093f229a5b9529beab4d27c00bc0c4f 5文件就位(核验文档20261118,采集说明.md时间线)"
+      }
+    },
+    {
+      "name": "火焰燃烧花字",
+      "category_id": "panel-text-flower",
+      "category_name": "花字",
+      "effect_id": "7371391474404986150",
+      "resource_id": "7371391474404986150",
+      "md5": "d52e735b99d974586cac1d861d8c0d65",
+      "is_vip": true,
+      "paid_type": "subscribe",
+      "enabled": true,
+      "verified": true,
+      "source_snapshot": {
+        "rowid": 2048,
+        "url_head": "/artist/v1/effect/get_resources_by_category_id_6F7BA6E74C7830EB22A96AD91E372D42_flower_all",
+        "cache_timestamp": "2026-12-21 11:50:41"
+      },
+      "verification": {
+        "status": "verified",
+        "verified_at": "2026-12-21",
+        "jianying_version": "5.9.0",
+        "resource_identity": {
+          "resource_id": "7371391474404986150",
+          "effect_id": "7371391474404986150",
+          "md5": "d52e735b99d974586cac1d861d8c0d65"
+        },
+        "evidence_path": "docs/第17期开发/花字审计证据_20261221/",
+        "cache_manifest_sha256": "1c3f8411f6727b3e45b22a32602b52b97f9a921efe0d7a72c6adf6207f029035",
+        "cache_manifest_source": "local_cache_scan",
+        "note": "真实草稿AutoVideo_console-fe98a8d3c2f7:用户2026-12-21在剪映GUI手工应用「火焰燃烧花字」并保存,落盘草稿仍保留text_effect素材与effectStyle;缓存Cache/artistEffect/7371391474404986150/d52e735b99d974586cac1d861d8c0d65 6文件manifest实证(证据目录花字审计证据_20261221;客户端重开视觉复验待人工)"
       }
     }
   ]

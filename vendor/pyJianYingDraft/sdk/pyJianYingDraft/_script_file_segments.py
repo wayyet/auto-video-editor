@@ -96,6 +96,9 @@ class _ScriptFileSegmentOps:
             self.materials.speeds.append(segment.speed)
         elif isinstance(segment, StickerSegment):
             self.materials.stickers.append(segment.export_material())
+            # 第17期(2026-12-21):贴纸段 extra_material_refs 含 speed.global_id,
+            # 与 Video/Audio/Text 分支对齐登记 speed 素材,避免发布前引用校验判悬空。
+            self.materials.speeds.append(segment.speed)
         elif isinstance(segment, AudioSegment):
             if segment.fade is not None and segment.fade not in self.materials:
                 self.materials.audio_fades.append(segment.fade)
@@ -110,6 +113,10 @@ class _ScriptFileSegmentOps:
                 self.materials.filters.append(segment.bubble)
             if segment.effect is not None:
                 self.materials.filters.append(segment.effect)
+            # 第17期(2026-12-21):文本段 extra_material_refs 含 speed.global_id,
+            # 但此前未登记 materials.speeds → 发布前引用校验会判悬空 ref。
+            # 与 VideoSegment/AudioSegment 分支对齐,登记文本段的 speed 素材。
+            self.materials.speeds.append(segment.speed)
             self.materials.texts.append(segment.export_material())
 
         if isinstance(segment, (VideoSegment, AudioSegment)):

@@ -349,21 +349,39 @@ def _apply_text_decorations(
     refs: dict[str, Any],
     built_subs: list[tuple],
     degradations: list[dict[str, Any]],
-) -> int:
+) -> dict[str, int]:
     """文本装饰(动画/花字/气泡)→ 续加到已建 TextSegment(阶段4,§6.2)。
 
-    - 动画顺序遵守 SDK 约束:先入场/出场,后循环(§4.4);
-    - 花字走 ``TextSegment.add_effect(effect_id)``:仅当 ``effect_id ==
-      resource_id``(SDK 双 ID 合一约束)且验证状态达 cache_verified;
-    - 不支持的装饰资源 **降级不阻断**(记录 degradations;§6.2 非破坏性降级,
-      不因单个资源失败关闭全部装饰)。
+    第17期治理:
+    - 编译前校验同一 subtitle_id 不重复(重复计划降级跳过,避免整稿失败);
+    - 动画顺序遵守 SDK 约束:先入场/出场,后循环;同字幕重复动画类型记录
+      ``text_animation_duplicate_type`` 降级;SDK ``ValueError`` 捕获为降级;
+    - 花字经 ``text_effect_adapter.resolve_flower_metadata`` 生成 GUI 样本同款
+      原生字段,再调 ``TextSegment.add_effect(effect_id, resource_id, metadata)``;
+      仅当 ``effect_id == resource_id``、cache_verified、交叉表 supported;
+    - 不支持的装饰资源 **降级不阻断**(记录 degradations;§6.2 非破坏性降级),
+      每条降级含 subtitle_id / effect_id(或动画类型)/ kind / reason。
+
+    Returns:
+        分类计数 ``{"total", "animations", "flowers", "bubbles"}``(total 与旧
+        ``text_decorations_applied`` 口径一致)。
     """
-    jy = sdk()
     from jianying_sdk import resource_registry
+    from jianying_sdk.text_effect_adapter import resolve_flower_metadata
+    from jianying_sdk.text_animation_adapter import resolve_text_animation_metadata
 
     seg_by_id = {sub.subtitle_id: seg for sub, seg in built_subs}
-    applied = 0
+    counts = {"total": 0, "animations": 0, "flowers": 0, "bubbles": 0}
+    seen_deco_subtitles: set[str] = set()
     for deco in spec.text_decorations:
+        if deco.subtitle_id in seen_deco_subtitles:
+            degradations.append({
+                "kind": "text_decoration",
+                "subtitle_id": deco.subtitle_id,
+                "reason": "duplicate_subtitle_decoration",
+            })
+            continue
+        seen_deco_subtitles.add(deco.subtitle_id)
         segment = seg_by_id.get(deco.subtitle_id)
         if segment is None:
             degradations.append({
@@ -373,22 +391,45 @@ def _apply_text_decorations(
             })
             continue
         # 动画:in/out 先于 loop(SDK SegmentAnimations 约束)
+        applied_kinds: set[str] = set()
         for anim in sorted(deco.animations, key=lambda a: (0 if a.kind in ("in", "out") else 1, a.effect_id)):
+            if anim.kind in applied_kinds:
+                degradations.append({
+                    "kind": "text_animation",
+                    "subtitle_id": deco.subtitle_id,
+                    "effect_id": anim.effect_id,
+                    "animation_kind": anim.kind,
+                    "reason": "text_animation_duplicate_type",
+                })
+                continue
             resolved = resource_registry.resolve_text_animation(anim.effect_id, require_supported=True)
             if resolved is None:
                 degradations.append({
                     "kind": "text_animation",
                     "subtitle_id": deco.subtitle_id,
                     "effect_id": anim.effect_id,
+                    "animation_kind": anim.kind,
                     "reason": "unsupported_or_unverified",
                 })
                 continue
-            segment.add_animation(
-                resolved.member,
-                int(anim.duration_us) if anim.duration_us else None,
-            )
-            applied += 1
-        # 花字:SDK 双 ID 合一约束(§4.2)+ 验证门禁(§6.2)
+            try:
+                segment.add_animation(
+                    resolved.member,
+                    int(anim.duration_us) if anim.duration_us else None,
+                    metadata=resolve_text_animation_metadata(anim),
+                )
+            except (ValueError, TypeError) as exc:
+                degradations.append({
+                    "kind": "text_animation",
+                    "subtitle_id": deco.subtitle_id,
+                    "effect_id": anim.effect_id,
+                    "animation_kind": anim.kind,
+                    "reason": f"sdk_rejected: {exc}",
+                })
+                continue
+            applied_kinds.add(anim.kind)
+            counts["animations"] += 1
+        # 花字:SDK 双 ID 合一约束(§4.2)+ 验证门禁(§6.2)+ 原生字段适配
         flower = deco.text_effect
         if flower is not None:
             if (
@@ -396,8 +437,22 @@ def _apply_text_decorations(
                 and flower.verification in ("cache_verified", "client_preview_verified")
                 and resource_registry.compat_status("flower", flower.effect_id) == "supported"
             ):
-                segment.add_effect(flower.effect_id)
-                applied += 1
+                try:
+                    metadata = resolve_flower_metadata(flower)
+                    segment.add_effect(
+                        flower.effect_id,
+                        resource_id=flower.resource_id,
+                        metadata=metadata,
+                    )
+                except ValueError as exc:
+                    degradations.append({
+                        "kind": "text_flower",
+                        "subtitle_id": deco.subtitle_id,
+                        "effect_id": flower.effect_id,
+                        "reason": f"sdk_rejected: {exc}",
+                    })
+                else:
+                    counts["flowers"] += 1
             else:
                 degradations.append({
                     "kind": "text_flower",
@@ -409,8 +464,17 @@ def _apply_text_decorations(
         bubble = deco.text_bubble
         if bubble is not None:
             if bubble.verification in ("cache_verified", "client_preview_verified"):
-                segment.add_bubble(bubble.effect_id, bubble.resource_id)
-                applied += 1
+                try:
+                    segment.add_bubble(bubble.effect_id, bubble.resource_id)
+                except ValueError as exc:
+                    degradations.append({
+                        "kind": "text_bubble",
+                        "subtitle_id": deco.subtitle_id,
+                        "effect_id": bubble.effect_id,
+                        "reason": f"sdk_rejected: {exc}",
+                    })
+                else:
+                    counts["bubbles"] += 1
             else:
                 degradations.append({
                     "kind": "text_bubble",
@@ -418,7 +482,8 @@ def _apply_text_decorations(
                     "effect_id": bubble.effect_id,
                     "reason": "unverified",
                 })
-    return applied
+    counts["total"] = counts["animations"] + counts["flowers"] + counts["bubbles"]
+    return counts
 
 
 def _build_transitions(
@@ -672,9 +737,10 @@ def compile_spec(
         script, spec, refs, audio_material_factory=audio_material_factory
     )
     built_subs = _build_subtitles(script, spec, refs)
-    decorations_applied = _apply_text_decorations(
+    decoration_counts = _apply_text_decorations(
         script, spec, refs, built_subs, degradations
     )
+    decorations_applied = decoration_counts["total"]
     # 装饰挂完再统一落轨(SDK 在 add_segment 时注册动画/花字/气泡素材)
     for _sub, _seg in built_subs:
         script.add_segment(_seg, refs["text"])
@@ -695,6 +761,10 @@ def compile_spec(
         "audio_clips": len(audio_clips),
         "subtitles": len(built_subs),
         "text_decorations_applied": decorations_applied,
+        # 第17期:分类计数(计划数/应用数/降级数由 QA 对账)
+        "animations_applied": decoration_counts["animations"],
+        "flowers_applied": decoration_counts["flowers"],
+        "bubbles_applied": decoration_counts["bubbles"],
         "transitions_applied": transitions_applied,
         "video_effects_applied": video_effects_applied,
         "video_animations_applied": video_animations_applied,

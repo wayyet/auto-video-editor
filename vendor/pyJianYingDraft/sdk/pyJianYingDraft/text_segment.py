@@ -201,12 +201,70 @@ class TextBubble:
         }
 
 class TextEffect(TextBubble):
-    """文本花字素材, 与滤镜素材本质上也一致"""
+    """文本花字素材, 与滤镜素材本质上也一致
+
+    第17期(2026-12-21):按真实剪映 GUI 样本(26 字段)输出原生 text_effect
+    素材;``metadata`` 由 ``jianying_sdk.text_effect_adapter`` 生成(path 为
+    ``<artistEffect cache_root>/<effect_id>/<md5>``)。为兼容旧调用,
+    ``metadata`` 可省略(此时 path/name/category 等写空/默认值,不再输出
+    占位符 ``C:``)。``request_id`` 不伪造(默认空串)。
+    """
+
+    metadata: Dict[str, Any]
+    path: str
+
+    def __init__(
+        self,
+        effect_id: str,
+        resource_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ):
+        super().__init__(effect_id, resource_id if resource_id is not None else effect_id)
+        self.metadata = dict(metadata or {})
+        self.path = str(self.metadata.get("path") or "")
 
     def export_json(self) -> Dict[str, Any]:
-        ret = super().export_json()
-        ret["type"] = "text_effect"
-        ret["source_platform"] = 1
+        meta = self.metadata
+        ret: Dict[str, Any] = {
+            "adjust_params": list(meta.get("adjust_params") or []),
+            "algorithm_artifact_path": str(meta.get("algorithm_artifact_path") or ""),
+            "apply_target_type": int(meta.get("apply_target_type", 0)),
+            "bloom_params": meta.get("bloom_params"),
+            "category_id": str(meta.get("category_id") or ""),
+            "category_name": str(meta.get("category_name") or ""),
+            "color_match_info": dict(
+                meta.get("color_match_info")
+                or {
+                    "source_feature_path": "",
+                    "target_feature_path": "",
+                    "target_image_path": "",
+                }
+            ),
+            "effect_id": self.effect_id,
+            "enable_skin_tone_correction": bool(meta.get("enable_skin_tone_correction", False)),
+            "exclusion_group": list(meta.get("exclusion_group") or []),
+            "face_adjust_params": list(meta.get("face_adjust_params") or []),
+            "formula_id": str(meta.get("formula_id") or ""),
+            "id": self.global_id,
+            "intensity_key": str(meta.get("intensity_key") or ""),
+            "multi_language_current": str(meta.get("multi_language_current") or ""),
+            "name": str(meta.get("name") or ""),
+            "panel_id": str(meta.get("panel_id") or ""),
+            "path": self.path,
+            "platform": str(meta.get("platform") or "all"),
+            # request_id 属客户端追踪字段,不伪造(待更多样本确认必填性)
+            "request_id": str(meta.get("request_id") or ""),
+            "resource_id": self.resource_id,
+            "source_platform": int(meta.get("source_platform", 1)),
+            "sub_type": str(meta.get("sub_type") or "none"),
+            "time_range": meta.get("time_range"),
+            "type": "text_effect",
+            "value": float(meta.get("value", 1.0)),
+            "version": str(meta.get("version") or ""),
+        }
+        role = meta.get("autovideo_role")
+        if role:
+            ret["autovideo_role"] = str(role)
         return ret
 
 class TextShadow:
@@ -321,12 +379,17 @@ class TextSegment(VisualSegment):
         if template.bubble:
             new_segment.add_bubble(template.bubble.effect_id, template.bubble.resource_id)
         if template.effect:
-            new_segment.add_effect(template.effect.effect_id)
+            new_segment.add_effect(
+                template.effect.effect_id,
+                template.effect.resource_id,
+                metadata=deepcopy(template.effect.metadata),
+            )
 
         return new_segment
 
     def add_animation(self, animation_type: Union[TextIntro, TextOutro, TextLoopAnim],
-                      duration: Union[str, float, None] = None) -> "TextSegment":
+                      duration: Union[str, float, None] = None,
+                      metadata: Optional[Dict[str, Any]] = None) -> "TextSegment":
         """将给定的入场/出场/循环动画添加到此片段的动画列表中, 出入场动画的持续时间可以自行设置, 循环动画则会自动填满其余无动画部分
 
         注意: 若希望同时使用循环动画和入出场动画, 请**先添加出入场动画再添加循环动画**
@@ -335,6 +398,8 @@ class TextSegment(VisualSegment):
             animation_type (`TextIntro`, `TextOutro` or `TextLoopAnim`): 文本动画类型.
             duration (`str` or `float`, optional): 动画持续时间, 单位为微秒, 仅对入场/出场动画有效.
                 若传入字符串则会调用`tim()`函数进行解析. 默认使用动画的时长
+            metadata (`dict`, optional): 原生素材补充字段(md5/category_id/category_name/path/
+                trailable/visible/has_virtual/matting_backwards, 由适配器生成)
         """
         if duration is None:
             duration = animation_type.value.duration
@@ -356,7 +421,7 @@ class TextSegment(VisualSegment):
             self.animations_instance = SegmentAnimations()
             self.extra_material_refs.append(self.animations_instance.animation_id)
 
-        self.animations_instance.add_animation(Text_animation(animation_type, start, duration))
+        self.animations_instance.add_animation(Text_animation(animation_type, start, duration, metadata=metadata))
 
         return self
 
@@ -371,13 +436,41 @@ class TextSegment(VisualSegment):
         self.extra_material_refs.append(self.bubble.global_id)
         return self
 
-    def add_effect(self, effect_id: str) -> "TextSegment":
+    def add_effect(
+        self,
+        effect_id: str,
+        resource_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> "TextSegment":
         """根据素材信息添加花字效果, 相应素材信息可通过`ScriptFile.inspect_material`从模板中获取
 
+        幂等/冲突语义(第17期):
+        - 同片段未挂花字 → 新建 TextEffect 并把 global_id 追加到 extra_material_refs;
+        - 再次添加**同 effect_id/resource_id** → 幂等返回 self(不新建对象、不重复追加 refs;
+          如带 metadata 则同步刷新);
+        - 添加**不同花字** → 抛 ValueError(同一文本段只允许一种花字, 不静默覆盖/双挂)。
+
         Args:
-            effect_id (`str`): 花字效果的effect_id, 也同时是其resource_id
+            effect_id (`str`): 花字效果的effect_id
+            resource_id (`str`, optional): 花字效果的resource_id, 缺省与 effect_id 相同(双 ID 合一)
+            metadata (`dict`, optional): 原生素材元数据(path/name/category 等, 由适配器生成)
         """
-        self.effect = TextEffect(effect_id, effect_id)
+        target_resource_id = resource_id if resource_id is not None else effect_id
+        if self.effect is not None:
+            if (
+                self.effect.effect_id == effect_id
+                and self.effect.resource_id == target_resource_id
+            ):
+                if metadata:
+                    self.effect.metadata = dict(metadata)
+                    self.effect.path = str(metadata.get("path") or "")
+                return self
+            raise ValueError(
+                "文本片段已挂载不同花字 "
+                f"(existing effect_id={self.effect.effect_id}, "
+                f"requested effect_id={effect_id}); 同一文本段只允许一个花字"
+            )
+        self.effect = TextEffect(effect_id, target_resource_id, metadata=metadata)
         self.extra_material_refs.append(self.effect.global_id)
         return self
 
@@ -421,9 +514,11 @@ class TextSegment(VisualSegment):
                 "path": "D:"  # 并不会真正在此处放置字体文件
             }
         if self.effect:
+            # 第17期:effectStyle.path 与花字素材 path 保持一致(GUI 真实样本实证;
+            # 禁止占位值 "C:"),由适配器按缓存根 + effect_id + md5 生成。
             content_json["styles"][0]["effectStyle"] = {
                 "id": self.effect.effect_id,
-                "path": "C:"  # 并不会真正在此处放置素材文件
+                "path": self.effect.path,
             }
         if self.shadow:
             content_json["styles"][0]["shadows"] = [self.shadow.export_json()]

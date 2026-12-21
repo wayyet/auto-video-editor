@@ -1,0 +1,89 @@
+{
+  "_source": "jy_common.cache_manifest.build_cache_manifest(只读扫描本机剪映缓存)",
+  "_collected_at": "2026-12-21",
+  "resource": {
+    "name": "火焰燃烧花字",
+    "effect_id": "7371391474404986150",
+    "resource_id": "7371391474404986150",
+    "md5": "d52e735b99d974586cac1d861d8c0d65"
+  },
+  "cache_dir_relative": "Cache/artistEffect/7371391474404986150/d52e735b99d974586cac1d861d8c0d65",
+  "manifest": {
+    "effect_id": "7371391474404986150",
+    "md5": "d52e735b99d974586cac1d861d8c0d65",
+    "cache_root": "%LOCALAPPDATA%/JianyingPro/User Data/Cache/artistEffect",
+    "file_count": 6,
+    "total_size": 639028,
+    "config_version": "13.9.0",
+    "files": [
+      {
+        "path": "1716115998045.jpg",
+        "size": 170608,
+        "sha256": "6c859473a2d78a66bd6119fbfcb29bbe075627ddf5b1531bab206525a10c1572"
+      },
+      {
+        "path": "1716116256584.jpg",
+        "size": 302253,
+        "sha256": "d5e201723b72312e3d7e9aa6861b2b21f13447c54f18641f421794d4292a673b"
+      },
+      {
+        "path": "1716116792770.png",
+        "size": 141483,
+        "sha256": "f0211a24128189c94595730e5de8b2bc521f8c1795aa18a672e09786ad489bea"
+      },
+      {
+        "path": "config.json",
+        "size": 143,
+        "sha256": "c16a6efddcda303a246cf7ce7be7e4826cb2049c8d5fb87d8cc3516ee4df3e81"
+      },
+      {
+        "path": "cover_icon.png",
+        "size": 23167,
+        "sha256": "f1486bdf99b3d8fadafd265641ef22b8bb0cab75b4fbdf2d8c57b8197e01e699"
+      },
+      {
+        "path": "effectStyle.json",
+        "size": 1374,
+        "sha256": "d9e01b3a9b62b7896a337fc3badc509dbea28bcec0b4640512f20e76c8d390de"
+      }
+    ],
+    "manifest_sha256": "1c3f8411f6727b3e45b22a32602b52b97f9a921efe0d7a72c6adf6207f029035"
+  },
+  "other_artist_effect_dirs": [
+    {
+      "effect_id": "6896138122774498567",
+      "md5": "893df30edadda8bf6a3f26b7e3024c39",
+      "file_count": 15,
+      "config_version": "6.1.0",
+      "status": "缓存存在但无 GUI 实证,不授予 verified"
+    },
+    {
+      "effect_id": "6896138254819527950",
+      "md5": "df9c4cdf08d93e82ea17768a0d825b4a",
+      "file_count": 15,
+      "config_version": "6.3.0",
+      "status": "缓存存在但无 GUI 实证,不授予 verified"
+    }
+  ],
+  "existing_pool_resource_local_check": {
+    "name": "互动立体",
+    "effect_id": "7407340226189757733",
+    "md5": "c093f229a5b9529beab4d27c00bc0c4f",
+    "local_cache_exists": false,
+    "note": "本机当前无该目录;池中历史 manifest_sha256 保留自 2026-11-18 验证记录,重建脚本不得清空。"
+  },
+  "intro_verified_cache_local_check": [
+    {
+      "name": "兔子弹跳",
+      "effect_id": "8398145",
+      "md5": "5d157129853f479ea15f75075c1ef070",
+      "cache_exists": false
+    },
+    {
+      "name": "逐字旋入",
+      "effect_id": "13137035",
+      "md5": "9838c6772ddbd48126f30baf74200f99",
+      "cache_exists": false
+    }
+  ]
+}

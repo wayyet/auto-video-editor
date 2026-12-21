@@ -33,9 +33,9 @@ def _tmp_spec_dir(tmp_path: Path) -> Path:
 
 def _seed_spec_subtitles(tmp_path: Path, ids: tuple[str, ...] = ("text-zh-1", "text-zh-2"), language: str = "zh") -> None:
     from jianying_sdk.spec import SubtitleSpec
-    from nodes._draft_build_spec import replace_spec_sections
+    from nodes._draft_build_spec import replace_spec_sections, set_spec_language
 
-    replace_spec_sections(tmp_path, subtitles=[
+    replace_spec_sections(tmp_path, language=language, subtitles=[
         SubtitleSpec(
             subtitle_id=tid, text=f"字幕{i + 1}",
             start_us=i * 1_500_000, end_us=(i + 1) * 1_500_000,
@@ -43,6 +43,7 @@ def _seed_spec_subtitles(tmp_path: Path, ids: tuple[str, ...] = ("text-zh-1", "t
         )
         for i, tid in enumerate(ids)
     ])
+    set_spec_language(tmp_path, language)
 
 
 def _state(draft_dir: Path) -> dict:
@@ -136,10 +137,109 @@ def test_inject_text_fx_emits_animation_spec(tmp_path: Path) -> None:
 
 
 def test_inject_text_fx_no_spec_subtitles(tmp_path: Path) -> None:
-    """无 spec 字幕(空产物)→ 零装饰、done 标签,不崩。"""
+    """有效 spec 但无字幕 → no_subtitles,不写空装饰、不崩(第17期)."""
     d = _tmp_spec_dir(tmp_path)
+    _seed_spec_subtitles(d, ids=())
     out = inject_text_fx(_state(d))
     assert _emitted_animations(d) == []
+    assert "node_10_text_fx_no_subtitles" in out["status_log"]
+    assert "node_10_inject_text_fx_done" in out["status_log"]
+    from nodes._draft_build_spec import load_build_spec
+
+    spec = load_build_spec(d)
+    assert spec is not None and spec.text_decorations == []
+
+
+def test_inject_text_fx_missing_spec_fails_closed(tmp_path: Path) -> None:
+    """选中资源但 spec 缺失 → 严格失败,不新建空 spec、不写 done。"""
+    d = _tmp_spec_dir(tmp_path)
+    out = inject_text_fx(_state(d))
+    assert not (d / ".autovideo_draft_build_spec.json").exists(), "不得创建 spec"
+    assert "node_10_inject_text_fx_failed:missing" in out["status_log"]
+    assert "node_10_inject_text_fx_done" not in out["status_log"]
+    assert any("文本装饰计划未写入(missing)" in m for m in out["error_log"])
+
+
+def test_inject_text_fx_invalid_json_spec_fails_closed(tmp_path: Path) -> None:
+    """spec 损坏 → failed:invalid_json,不覆盖旧文件、不写 done。"""
+    d = _tmp_spec_dir(tmp_path)
+    spec_path = d / ".autovideo_draft_build_spec.json"
+    spec_path.write_text("{broken json", encoding="utf-8")
+    out = inject_text_fx(_state(d))
+    assert spec_path.read_text(encoding="utf-8") == "{broken json"
+    assert "node_10_inject_text_fx_failed:invalid_json" in out["status_log"]
+    assert "node_10_inject_text_fx_done" not in out["status_log"]
+
+
+def test_inject_text_fx_language_mismatch_rejects(tmp_path: Path) -> None:
+    """中文节点收到 en spec(分支身份污染)→ language_mismatch,不写装饰/不写 done。"""
+    d = _tmp_spec_dir(tmp_path)
+    _seed_spec_subtitles(d, ids=("text-en-1",), language="en")
+    out = inject_text_fx(_state(d))
+    assert "node_10_inject_text_fx_failed:language_mismatch" in out["status_log"]
+    assert "node_10_inject_text_fx_done" not in out["status_log"]
+    from nodes._draft_build_spec import load_build_spec
+
+    spec = load_build_spec(d)
+    assert spec is not None and spec.text_decorations == []
+
+
+def test_inject_text_fx_subtitle_prefix_rejects(tmp_path: Path) -> None:
+    """spec.language=zh 但 subtitle_id 非 text-zh-* → subtitle_id_invalid 失败。"""
+    d = _tmp_spec_dir(tmp_path)
+    _seed_spec_subtitles(d, ids=("text-en-1",), language="zh")
+    out = inject_text_fx(_state(d))
+    assert "node_10_inject_text_fx_failed:subtitle_id_invalid" in out["status_log"]
+    assert "node_10_inject_text_fx_done" not in out["status_log"]
+
+
+def test_inject_text_fx_duplicate_subtitle_id_rejects(tmp_path: Path) -> None:
+    """spec.subtitles 重复 subtitle_id → subtitle_id_duplicate 失败。"""
+    d = _tmp_spec_dir(tmp_path)
+    _seed_spec_subtitles(d, ids=("text-zh-1", "text-zh-1"))
+    out = inject_text_fx(_state(d))
+    assert "node_10_inject_text_fx_failed:subtitle_id_duplicate" in out["status_log"]
+    assert "node_10_inject_text_fx_done" not in out["status_log"]
+
+
+def test_inject_text_fx_en_rejects_zh_spec_and_no_done(tmp_path: Path) -> None:
+    """fork 复制的中文 spec 未被接管 → 10b 拒绝,skipped_wrong_spec_language,无 done。"""
+    d = tmp_path / "en_branch"
+    d.mkdir()
+    (d / "draft_content.json").write_text(
+        json.dumps({"canvas_config": {"width": 1080, "height": 1920}}), encoding="utf-8"
+    )
+    _seed_spec_subtitles(d, ids=("text-zh-1",), language="zh")
+    out = inject_text_fx_en(
+        {"draft_dir_en_branch": str(d), "session_id": "console-en-wrong-lang"}
+    )
+    assert "node_10b_inject_text_fx_en_skipped" in out["status_log"]
+    assert "node_10b_inject_text_fx_en_skipped:language_mismatch" in out["status_log"]
+    assert "node_10b_inject_text_fx_en_skipped_wrong_spec_language" in out["status_log"]
+    assert "node_10b_inject_text_fx_en_done" not in out["status_log"]
+    from nodes._draft_build_spec import load_build_spec
+
+    spec = load_build_spec(d)
+    assert spec is not None and spec.text_decorations == []
+
+
+def test_inject_text_fx_structured_summary_event(tmp_path: Path) -> None:
+    """中英文统一结构化摘要事件:含语言/选择审计/redacted 缓存根/无 done 伪装。"""
+    d = _tmp_spec_dir(tmp_path)
+    _seed_spec_subtitles(d)
+    out = inject_text_fx(_state(d))
+    events = [t for t in out["status_log"] if t.startswith("node_10_text_fx_summary:")]
+    assert len(events) == 1
+    payload = json.loads(events[0].split(":", 1)[1])
+    assert payload["language"] == "zh"
+    assert payload["spec_status"] == "written"
+    assert payload["subtitles_planned"] == 2
+    assert payload["text_animation"]["status"] == "selected"
+    assert payload["text_animation"]["selected"]["verification"] == "cache_verified"
+    assert payload["text_animation"]["selected"]["md5"]
+    assert payload["text_animation"]["selection_audit"]["cache_root"] == "<local_cache_root>"
+    raw = events[0]
+    assert "pytest-of-" not in raw and "\\" not in raw.split(":", 1)[1]
     assert "node_10_inject_text_fx_done" in out["status_log"]
 
 

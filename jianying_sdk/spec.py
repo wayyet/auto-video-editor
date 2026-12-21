@@ -108,6 +108,9 @@ class TextAnimationEntry(BaseModel):
     resource_id: str
     name: str = ""
     duration_us: int | None = None
+    #: 资源池 md5(第17期,2026-12-21;原生素材字段补齐依据,见
+    #: jianying_sdk/text_animation_adapter.py;空串 = 旧 spec/未提供)
+    md5: str = ""
 
 
 class ResourceRef(BaseModel):
@@ -116,6 +119,11 @@ class ResourceRef(BaseModel):
     ``verification`` 共六个取值:``structure_verified / cache_verified /
     license_verified / client_preview_verified / degraded / unsupported``
     (2026-12 说明修正:旧注释写"四态",与 Literal 定义不符)。
+
+    第17期(2026-12-21):花字选取摘要携带的资源元数据随 ResourceRef 透传给
+    编译器(``md5`` / ``category_id`` / ``category_name`` / ``platform`` /
+    ``source_platform`` / ``version`` / ``cache_manifest_sha256``),供原生
+    花字素材适配器生成与 GUI 黄金样本一致的字段;全部带默认值,旧 spec 兼容。
     """
 
     effect_id: str
@@ -129,6 +137,15 @@ class ResourceRef(BaseModel):
         "degraded",
         "unsupported",
     ] = "unsupported"
+    #: 资源池 md5(花字素材 path 与缓存校验依据;空串 = 旧 spec/未提供)
+    md5: str = ""
+    category_id: str = ""
+    category_name: str = ""
+    platform: str = "all"
+    source_platform: int = 1
+    version: str = ""
+    #: 选取阶段归一化依据(ready 时固化的 manifest 摘要;空串 = 旧 spec)
+    cache_manifest_sha256: str = ""
 
 
 class TextDecorationSpec(BaseModel):

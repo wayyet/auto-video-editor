@@ -94,17 +94,32 @@ def test_entry_status_matrix(flower_cache_root: Path) -> None:
 # ------------------------------------------------ 选取(TF-08/17)
 
 
+def _expected_selected(flower_cache_root: Path) -> dict:
+    manifest = build_cache_manifest(flower_cache_root, _EFFECT_ID, _MD5)
+    return {
+        "name": "互动立体",
+        "effect_id": _EFFECT_ID,
+        "resource_id": _EFFECT_ID,
+        "md5": _MD5,
+        "category_id": "panel-text-flower",
+        "category_name": "花字",
+        "platform": "all",
+        "source_platform": 1,
+        "verification": "cache_verified",
+        "verification_status": "ready",
+        "cache_manifest_sha256": str(manifest["manifest_sha256"]),
+    }
+
+
 def test_select_returns_ready_resource(flower_cache_root: Path) -> None:
-    """ready 条目 → status=selected;selected 携带双 ID(编译器三重门禁复检)。"""
+    """ready 条目 → status=selected;selected 携带双 ID + 第17期资源元数据。"""
     warnings, summary = select_text_flower(
         _lib(_verified_row(flower_cache_root)),
         job_id="job-a", enabled=True, tag="node_10", cache_root=flower_cache_root,
     )
     assert warnings == []
     assert summary["status"] == "selected"
-    assert summary["selected"] == {
-        "name": "互动立体", "effect_id": _EFFECT_ID, "resource_id": _EFFECT_ID,
-    }
+    assert summary["selected"] == _expected_selected(flower_cache_root)
 
 
 def test_disabled_selects_nothing(flower_cache_root: Path) -> None:
@@ -148,9 +163,7 @@ def test_same_job_same_resource_zh_en(flower_cache_root: Path) -> None:
     lib = _lib(_verified_row(flower_cache_root))
     zh = select_text_flower(lib, job_id="job-x", enabled=True, tag="n", cache_root=flower_cache_root)[1]
     en = select_text_flower(lib, job_id="job-x", enabled=True, tag="n", cache_root=flower_cache_root)[1]
-    assert zh["selected"] == en["selected"] == {
-        "name": "互动立体", "effect_id": _EFFECT_ID, "resource_id": _EFFECT_ID,
-    }
+    assert zh["selected"] == en["selected"] == _expected_selected(flower_cache_root)
 
 
 def test_selection_audit_seed_formula(flower_cache_root: Path) -> None:
@@ -224,10 +237,26 @@ def test_apply_text_fx_wires_flower_and_status_label(
 
     spec = load_build_spec(tmp_path)
     assert len(spec.text_decorations) == 2, "spec 全部字幕各得一条装饰"
+    expected_sha = build_cache_manifest(flower_cache_root, _EFFECT_ID, _MD5)["manifest_sha256"]
     for deco in spec.text_decorations:
         assert deco.text_effect is not None
         assert deco.text_effect.effect_id == _EFFECT_ID
+        assert deco.text_effect.md5 == _MD5
+        assert deco.text_effect.category_id == "panel-text-flower"
+        assert deco.text_effect.category_name == "花字"
+        assert deco.text_effect.platform == "all"
+        assert deco.text_effect.source_platform == 1
+        assert deco.text_effect.verification == "cache_verified"
+        assert deco.text_effect.cache_manifest_sha256 == expected_sha
     assert summary["text_flower"]["status"] == "selected"
+    assert summary["text_flower"]["selected"]["md5"] == _MD5
+    assert summary["spec_status"] == "written"
+    event = [t for t in log if t.startswith("node_10_text_fx_summary:")][0]
+    payload = json.loads(event.split(":", 1)[1])
+    assert payload["text_flower"]["selected"]["name"] == "互动立体"
+    assert payload["text_flower"]["selected"]["verification"] == "cache_verified"
+    assert payload["text_flower"]["selected"]["cache_manifest_sha256"] == expected_sha
+    assert payload["text_flower"]["selection_audit"]["cache_root"] == "<local_cache_root>"
     tags = [t for t in log if t.startswith("node_10_text_flower_selected:")]
     assert len(tags) == 1
     assert "互动立体@7407340226189757733" in tags[0]
