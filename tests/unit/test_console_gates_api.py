@@ -13,6 +13,7 @@ aget_state 接缝(``_fetch_gate_data_sync``)在 API 测试里整体 monkeypatch,
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from pathlib import Path
@@ -24,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
 import config  # noqa: E402
 import web.api_console as api_console  # noqa: E402
+from web import console_service  # noqa: E402
 from monitor_fastapi import app  # noqa: E402
 from web.human_gate_payload import build_gate_views  # noqa: E402
 
@@ -275,3 +277,145 @@ class TestOpenDraftDir:
         monkeypatch.setattr(api_console, "_fetch_gate_data_sync", boom)
         resp = client.post(f"/api/console/runs/{TID}/open-draft-dir", json={"draft": "zh"})
         assert resp.status_code == 503
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-22:登录关卡卡片附加「海外话题搜索(英文线)」只读状态
+# ---------------------------------------------------------------------------
+class TestLoginGateWebTopicEnStatus:
+    @staticmethod
+    def _write_en_artifact(tmp_path: Path, doc: dict | None, *, thread_id: str = TID) -> Path:
+        task_dir = tmp_path / thread_id
+        storyline = task_dir / "storyline"
+        storyline.mkdir(parents=True, exist_ok=True)
+        artifact = storyline / "search_web_topic_en.json"
+        if doc is not None:
+            artifact.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+        return artifact
+
+    def test_skipped_switch_off_shows_explicit_switch_closed_state(self, tmp_path: Path) -> None:
+        artifact = self._write_en_artifact(tmp_path, {
+            "status": "skipped",
+            "message": "英文线开关关闭(STORYLINE_ENABLE_WEB_TOPIC_EN=false)",
+            "query": "", "searched_at": "", "search_web_topic": [],
+        })
+        view = console_service.web_topic_en_gate_view(
+            TID, {"storyline_web_topic_en_artifact": str(artifact)}
+        )
+        assert view["status"] == "skipped"
+        assert view["available"] is False
+        assert view["switch_enabled"] is False
+        assert view["switch_label"] == "英文线开关关闭"
+        assert "STORYLINE_ENABLE_WEB_TOPIC_EN=false" in view["reason"]
+        assert view["result_count"] == 0
+
+    def test_ok_with_entries_is_available_and_switch_on(self, tmp_path: Path) -> None:
+        artifact = self._write_en_artifact(tmp_path, {
+            "status": "ok", "engine": "reach_mcp", "provider": "reach_mcp",
+            "query": "melaka mosque", "searched_at": "2026-12-22T01:20:00Z",
+            "search_web_topic": [
+                {"title": "t", "url": "https://example.com/a", "snippet": "s", "reach_source": "web"},
+            ],
+        })
+        view = console_service.web_topic_en_gate_view(
+            TID, {"storyline_web_topic_en_artifact": str(artifact)}
+        )
+        assert view["status"] == "ok"
+        assert view["available"] is True
+        assert view["switch_enabled"] is True
+        assert view["switch_label"] == "英文线开关开启"
+        assert view["result_count"] == 1
+
+    def test_skipped_for_empty_query_is_not_reported_as_switch_off(self, tmp_path: Path) -> None:
+        artifact = self._write_en_artifact(tmp_path, {
+            "status": "skipped", "message": "检索词为空(无可检索输入)",
+            "query": "", "searched_at": "", "search_web_topic": [],
+        })
+        view = console_service.web_topic_en_gate_view(
+            TID, {"storyline_web_topic_en_artifact": str(artifact)}
+        )
+        assert view["status"] == "skipped"
+        assert view["switch_enabled"] is True
+        assert view["switch_label"] == "英文线开关开启"
+
+    def test_log_only_skipped_does_not_guess_switch_state(self, tmp_path: Path) -> None:
+        artifact = self._write_en_artifact(tmp_path, None)
+        values = {
+            "storyline_web_topic_en_artifact": str(artifact),
+            "status_log": ["storyline_search_web_topic_en_skipped"],
+        }
+        view = console_service.web_topic_en_gate_view(TID, values)
+        assert view["status"] == "skipped"
+        assert view["switch_enabled"] is None
+        assert view["switch_label"] is None
+
+    def test_helper_never_raises_when_task_dir_unresolvable(self, monkeypatch) -> None:
+        monkeypatch.setattr(config, "CONSOLE_OUTPUTS_ROOT", "/nonexistent-root-xyz")
+
+        def boom(_tid):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr(console_service, "_load_record_and_dir", boom)
+        view = console_service.web_topic_en_gate_view("console-missing0000", {})
+        assert view["status"] == "unavailable"
+        assert view["available"] is False
+        assert "无法定位任务输出目录" in (view["reason"] or "")
+
+    def test_gates_view_attaches_readonly_status_without_touching_actions(
+        self, monkeypatch, tmp_path: Path
+    ) -> None:
+        artifact = self._write_en_artifact(tmp_path, {
+            "status": "skipped",
+            "message": "英文线开关关闭(STORYLINE_ENABLE_WEB_TOPIC_EN=false)",
+            "query": "", "searched_at": "", "search_web_topic": [],
+        })
+        login_gate = {
+            "checkpoint": "login_gate", "gate_kind": "login_gate",
+            "node": "storyline_login_gate", "title": "登录态人工确认",
+            "available_actions": ["confirm", "retry_check", "cancel"],
+            "required_platforms": ["xhs"],
+        }
+        monkeypatch.setattr(
+            api_console, "_fetch_gate_data_sync",
+            lambda tid: ([dict(login_gate)], {"storyline_web_topic_en_artifact": str(artifact)}),
+        )
+        gates = api_console._fetch_gate_views_sync(TID)
+        gate = gates[0]
+        assert gate["web_topic_en"]["status"] == "skipped"
+        assert gate["web_topic_en"]["switch_enabled"] is False
+        assert gate["web_topic_en"]["switch_label"] == "英文线开关关闭"
+        # 只读附加字段:原登录关卡字段与动作白名单原样不变
+        assert gate["available_actions"] == login_gate["available_actions"]
+        assert gate["required_platforms"] == ["xhs"]
+        assert gate["title"] == "登录态人工确认"
+        assert set(gate["available_actions"]) == {"confirm", "retry_check", "cancel"}
+
+    def test_gates_endpoint_exposes_web_topic_en_for_login_gate(self, monkeypatch, tmp_path: Path) -> None:
+        artifact = self._write_en_artifact(tmp_path, {
+            "status": "skipped",
+            "message": "英文线开关关闭(STORYLINE_ENABLE_WEB_TOPIC_EN=false)",
+            "query": "", "searched_at": "", "search_web_topic": [],
+        })
+        login_gate = {
+            "checkpoint": "login_gate", "gate_kind": "login_gate",
+            "node": "storyline_login_gate", "title": "登录态人工确认",
+            "available_actions": ["confirm", "retry_check", "cancel"],
+        }
+        monkeypatch.setattr(
+            api_console, "_fetch_gate_data_sync",
+            lambda tid: ([dict(login_gate)], {"storyline_web_topic_en_artifact": str(artifact)}),
+        )
+        resp = client.get(f"/api/console/runs/{TID}/gates")
+        assert resp.status_code == 200, resp.text
+        gate = resp.json()["gates"][0]
+        assert gate["web_topic_en"]["status"] == "skipped"
+        assert gate["web_topic_en"]["switch_enabled"] is False
+        assert gate["web_topic_en"]["switch_label"] == "英文线开关关闭"
+        assert gate["web_topic_en"]["available"] is False
+        assert gate["available_actions"] == login_gate["available_actions"]
+
+    def test_non_login_gate_has_no_web_topic_en_field(self, monkeypatch) -> None:
+        qc_gate = {"checkpoint": "①", "gate_kind": "qc_review", "node": "node_06_human_reorder"}
+        monkeypatch.setattr(api_console, "_fetch_gate_data_sync", lambda tid: ([dict(qc_gate)], {}))
+        gates = api_console._fetch_gate_views_sync(TID)
+        assert "web_topic_en" not in gates[0]

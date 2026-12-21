@@ -1786,6 +1786,107 @@ def _web_topic_en_section(
     }
 
 
+#: 登录关卡卡片展示英文线(海外话题搜索)状态时的开关判定依据(2026-12-22)。
+#: 只认产物/状态证据,不读 monitor 进程当前环境:历史任务的 skipped 产物是当时
+#: 执行现场,若按当前 env 会被误报为「开启」。
+_WEB_TOPIC_EN_SWITCH_OFF_MARKER = "STORYLINE_ENABLE_WEB_TOPIC_EN=false"
+_WEB_TOPIC_EN_SWITCH_OFF_LABEL = "英文线开关关闭"
+_WEB_TOPIC_EN_SWITCH_ON_LABEL = "英文线开关开启"
+
+
+def _web_topic_en_switch_enabled(status: str, reason: Any) -> bool | None:
+    """推断英文线开关在执行时的状态:True=开启 / False=关闭 / None=无证据。
+
+    仅凭 status_log 回退的「开关关闭或检索词不可用」无法判定,返回 None,不臆断。
+    """
+    text = str(reason or "")
+    if status == "skipped":
+        if _WEB_TOPIC_EN_SWITCH_OFF_MARKER in text or _WEB_TOPIC_EN_SWITCH_OFF_LABEL in text:
+            return False
+        if text.startswith("检索词为空") or text.startswith("英文检索词不可用"):
+            return True
+        return None
+    if status in ("ok", "cache_hit", "no_results", "failed"):
+        return True
+    return None
+
+
+def _web_topic_en_gate_task_dir(thread_id: str, values: dict[str, Any]) -> Path | None:
+    """定位任务目录:优先 state 里落盘的产物路径(零 IO),再 outputs 根/记录解析。"""
+    raw = values.get("storyline_web_topic_en_artifact")
+    if isinstance(raw, str) and raw.strip():
+        p = Path(raw)
+        if p.name == "search_web_topic_en.json" and p.parent.name == "storyline":
+            return p.parent.parent
+    try:
+        cand = Path(config.CONSOLE_OUTPUTS_ROOT) / thread_id
+    except Exception:  # noqa: BLE001 — 配置异常时回退记录解析
+        cand = None
+    if cand is not None and cand.is_dir():
+        return cand
+    try:
+        _record, resolved = _load_record_and_dir(thread_id)
+        return resolved
+    except Exception:  # noqa: BLE001 — 展示辅助路径,定位失败返回 None
+        return None
+
+
+def web_topic_en_gate_view(thread_id: str, values: dict[str, Any] | None) -> dict[str, Any]:
+    """登录关卡卡片用的海外话题搜索(英文线)只读状态视图;永不抛异常。
+
+    只补充展示:不改变登录关卡 available_actions/恢复载荷/流程;字段缺失时前端不渲染。
+    ``available`` 与下游 ``load_web_topic_en_reference`` 同口径:仅 ok/cache_hit 且有结果。
+    """
+    base: dict[str, Any] = {
+        "status": "unavailable",
+        "available": False,
+        "switch_enabled": None,
+        "switch_label": None,
+        "reason": None,
+        "query": None,
+        "searched_at": None,
+        "result_count": 0,
+    }
+    try:
+        vals = values if isinstance(values, dict) else {}
+        status_log = [str(x) for x in (vals.get("status_log") or []) if str(x)]
+        error_log = [str(x) for x in (vals.get("error_log") or []) if str(x)]
+        task_dir = _web_topic_en_gate_task_dir(thread_id, vals)
+        if task_dir is None:
+            return {**base, "reason": "无法定位任务输出目录"}
+        # 进行态取本地 console_run.json(轻量读;不查事件库,不阻塞 gates 轮询)
+        task_state = "unknown"
+        try:
+            rec = json.loads(console_run_json_path(task_dir).read_text(encoding="utf-8"))
+            if isinstance(rec, dict) and rec.get("status"):
+                task_state = str(rec.get("status"))
+        except Exception:  # noqa: BLE001 — 记录缺失/损坏时沿用 unknown
+            pass
+        section = _web_topic_en_section(task_dir, task_state, status_log, error_log)
+        status = str(section.get("status") or "missing")
+        reason = section.get("reason")
+        entries = section.get("entries") if isinstance(section.get("entries"), list) else []
+        switch_enabled = _web_topic_en_switch_enabled(status, reason)
+        switch_label = (
+            _WEB_TOPIC_EN_SWITCH_OFF_LABEL
+            if switch_enabled is False
+            else (_WEB_TOPIC_EN_SWITCH_ON_LABEL if switch_enabled is True else None)
+        )
+        return {
+            **base,
+            "status": status,
+            "available": status in ("ok", "cache_hit") and len(entries) > 0,
+            "switch_enabled": switch_enabled,
+            "switch_label": switch_label,
+            "reason": _clamp_str(reason, 300) or None,
+            "query": section.get("query"),
+            "searched_at": section.get("searched_at"),
+            "result_count": len(entries),
+        }
+    except Exception as exc:  # noqa: BLE001 — 附加展示读取失败不得影响登录关卡可用性
+        return {**base, "reason": f"读取海外话题搜索状态失败: {type(exc).__name__}"}
+
+
 def _template_section(task_dir: Path, task_state: str) -> dict[str, Any]:
     """02 文案模板推荐:节点任何情况都落盘,状态 ok/no_match/unavailable 透传。"""
     base: dict[str, Any] = {

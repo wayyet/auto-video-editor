@@ -1152,6 +1152,22 @@ def _text_decoration_state(draft_dir: str | None) -> dict[str, Any] | None:
     }
 
 
+def is_pipeline_owned_flower(
+    role: str, effect_id: str, planned_flower_ids: set[str] | frozenset[str] | None
+) -> bool:
+    """判断花字素材是否为本流水线产出(第17期待办 P1:抽取为共享纯函数)。
+
+    规则:``autovideo_role`` 显式标记为 ``text-flower``,或 ``effect_id`` 命中本次
+    spec 计划的花字 ID 集合;两者皆否则视为手工/未归属花字。
+
+    本函数被 :mod:`web.jianying_content_service`(Web 侧只读同步的归属判定)与
+    本模块 :func:`_text_decoration_draft_facts`(QA 侧流水线花字识别)共同调用,
+    避免同一条"是否判定为我方花字"规则在两处各自重写、后续维护期漂移。
+    """
+    planned = planned_flower_ids or frozenset()
+    return role == "text-flower" or effect_id in planned
+
+
 def _text_decoration_draft_facts(
     draft: dict | None,
     planned_flower_ids: list[str] | None = None,
@@ -1171,8 +1187,7 @@ def _text_decoration_draft_facts(
     ]
     our_flowers = [
         e for e in effects
-        if str(e.get("autovideo_role") or "") == "text-flower"
-        or str(e.get("effect_id") or "") in planned
+        if is_pipeline_owned_flower(str(e.get("autovideo_role") or ""), str(e.get("effect_id") or ""), planned)
     ]
     anim_materials = {
         str(am.get("id")): am

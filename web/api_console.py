@@ -47,13 +47,19 @@ from typing import Any, Literal, Optional
 
 from fastapi import APIRouter, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict, ValidationError
 from starlette.concurrency import run_in_threadpool
 
 import config  # 运行时读 config.CONSOLE_*(可 monkeypatch),不在 import 期固化值
 from web.api_workflow import _verify_same_origin
 from web.bgm_gate_resume import is_bgm_checkpoint
-from web import cache_cleaner, console_service, jianying_content_service
+from web import (
+    bgm_harvest_service,
+    cache_cleaner,
+    console_service,
+    jianying_content_jobs,
+    jianying_content_service,
+)
 from web.console_service import (
     CONSOLE_GATE_AGENTS,
     ConsoleLaunchError,
@@ -599,6 +605,9 @@ def _fetch_gate_views_sync(thread_id: str) -> list[dict[str, Any]]:
 
     身份信息(Thread/草稿角色/草稿名/完整路径/BGM 计数/mtime)全部由服务端
     checkpoint state 派生,不信任前端;预检视图不决定放行,只用于展示。
+
+    2026-12-22:登录关卡附只读「海外话题搜索(英文线)」状态 ``web_topic_en``
+    (同样只做展示,不参与 available_actions/恢复载荷的计算)。
     """
     from web.bgm_gate_resume import bgm_gate_view, is_bgm_checkpoint
 
@@ -608,6 +617,11 @@ def _fetch_gate_views_sync(thread_id: str) -> list[dict[str, Any]]:
         for gate in gates:
             if is_bgm_checkpoint(gate.get("checkpoint")):
                 gate["bgm_precheck"] = view
+    login_gates = [g for g in gates if g.get("gate_kind") == "login_gate"]
+    if login_gates:
+        web_topic_en = console_service.web_topic_en_gate_view(thread_id, values)
+        for gate in login_gates:
+            gate["web_topic_en"] = web_topic_en
     return gates
 
 
@@ -1045,6 +1059,42 @@ def clear_cache(request: Request) -> JSONResponse:
 # ---------------------------------------------------------------------------
 # 2026-12-21 补充:剪映内容只读同步(第17期)
 # ---------------------------------------------------------------------------
+class JianyingContentSyncRequest(BaseModel):
+    """``POST /api/console/jianying-content/sync`` 请求体(只允许 thread_id)。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    thread_id: Optional[str] = None
+
+
+async def _parse_jianying_thread_id(request: Request) -> str | None:
+    """解析 /jianying-content/* 请求体(只允许 thread_id)。"""
+    raw_body = await request.body()
+    if raw_body.strip():
+        try:
+            body = json.loads(raw_body)
+        except ValueError as e:
+            raise _bad_request("请求体不是合法 JSON") from e
+    else:
+        body = {}
+    if not isinstance(body, dict):
+        raise _bad_request("请求体必须为 JSON 对象")
+    try:
+        payload = JianyingContentSyncRequest.model_validate(body)
+    except ValidationError as e:
+        raise _bad_request("请求体仅允许 thread_id 字符串字段") from e
+    tid = (payload.thread_id or "").strip()
+    if tid:
+        try:
+            tid = validate_thread_id(tid)
+        except ConsoleUploadError as e:
+            # 不回显原始输入,避免把任意路径/敏感串带入错误详情
+            raise _bad_request("thread_id 形状非法") from e
+    else:
+        tid = None
+    return tid
+
+
 @router.post("/jianying-content/sync")
 async def sync_jianying_content(request: Request) -> JSONResponse:
     """只读读取当前任务的剪映草稿/花字/动画状态并返回快照。
@@ -1057,7 +1107,62 @@ async def sync_jianying_content(request: Request) -> JSONResponse:
     """
     _verify_same_origin(request)
     _enforce_csrf(request)
+    tid = await _parse_jianying_thread_id(request)
+    try:
+        snapshot = await run_in_threadpool(jianying_content_service.build_snapshot, tid)
+    except ConsoleUploadError as e:
+        raise _upload_error(e) from e
+    except ConsoleLaunchError as e:
+        raise _launch_error(e) from e
+    except Exception as e:  # noqa: BLE001 - 只读接口兜底,不泄露内部堆栈/路径
+        raise HTTPException(status_code=500, detail="同步剪映内容失败:内部错误") from e
+    return JSONResponse(status_code=200, content=snapshot)
 
+
+# ---------------------------------------------------------------------------
+# 2026-12-21 追加:文字/花字/动画计算作业(左下方面板轮询)
+# ---------------------------------------------------------------------------
+@router.post("/jianying-content/refresh")
+async def start_jianying_content_refresh(request: Request) -> JSONResponse:
+    """启动只读计算作业;同一 thread_id 运行中时幂等返回现有 job_id。"""
+    _verify_same_origin(request)
+    _enforce_csrf(request)
+    tid = await _parse_jianying_thread_id(request)
+    try:
+        job = jianying_content_jobs.start_or_attach(tid)
+    except jianying_content_jobs.JobBusyError as e:
+        raise HTTPException(status_code=409, detail=e.message) from e
+    return JSONResponse(status_code=202, content={**job, "ok": True})
+
+
+@router.get("/jianying-content/refresh/latest")
+def latest_jianying_content_refresh(request: Request) -> JSONResponse:
+    """返回最近一次计算作业(页面初始化恢复;无作业时 job=null)。"""
+    _verify_same_origin(request)
+    return JSONResponse(status_code=200, content={"ok": True, "job": jianying_content_jobs.latest_job()})
+
+
+@router.get("/jianying-content/refresh/{job_id}")
+def get_jianying_content_refresh(request: Request, job_id: str) -> JSONResponse:
+    """轮询计算作业进度/终态;未知或已淘汰 job_id 返回 404。"""
+    _verify_same_origin(request)
+    job = jianying_content_jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="计算任务不存在或已过期")
+    return JSONResponse(status_code=200, content={**job, "ok": True})
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-21 第17期:背景音乐收割(扫描剪映草稿 BGM → 原子导出 → 刷新清单)
+# ---------------------------------------------------------------------------
+class BgmHarvestRequest(BaseModel):
+    """``POST /api/console/bgm/harvest`` 请求体:只允许空对象,不接受任何路径参数。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+
+async def _parse_bgm_harvest_body(request: Request) -> None:
+    """解析请求体:空体或 ``{}`` 合法;非对象 JSON / 额外字段一律 400。"""
     raw_body = await request.body()
     if raw_body.strip():
         try:
@@ -1068,28 +1173,59 @@ async def sync_jianying_content(request: Request) -> JSONResponse:
         body = {}
     if not isinstance(body, dict):
         raise _bad_request("请求体必须为 JSON 对象")
-    extra = set(body) - {"thread_id"}
-    if extra:
-        raise _bad_request("请求体仅允许 thread_id 字段")
-    raw_tid = body.get("thread_id")
-    if raw_tid is not None and not isinstance(raw_tid, str):
-        raise _bad_request("thread_id 必须为字符串")
-    tid = (raw_tid or "").strip()
-    if tid:
-        try:
-            tid = validate_thread_id(tid)
-        except ConsoleUploadError as e:
-            # 不回显原始输入,避免把任意路径/敏感串带入错误详情
-            raise _bad_request("thread_id 形状非法") from e
-    else:
-        tid = None
-
     try:
-        snapshot = await run_in_threadpool(jianying_content_service.build_snapshot, tid)
-    except ConsoleUploadError as e:
-        raise _upload_error(e) from e
-    except ConsoleLaunchError as e:
-        raise _launch_error(e) from e
-    except Exception as e:  # noqa: BLE001 - 只读接口兜底,不泄露内部堆栈/路径
-        raise HTTPException(status_code=500, detail="同步剪映内容失败:内部错误") from e
-    return JSONResponse(status_code=200, content=snapshot)
+        BgmHarvestRequest.model_validate(body)
+    except ValidationError as e:
+        raise _bad_request("请求体不接受任何路径或自定义字段") from e
+
+
+@router.post("/bgm/harvest")
+async def start_bgm_harvest(request: Request) -> JSONResponse:
+    """启动或接管 BGM 收割作业(同源 + CSRF 门禁)。
+
+    - 新建作业 202;已有运行中作业接管返回 200 与同一 job_id;
+    - 不接收任何目录/文件/缓存/索引路径参数,只使用服务端固定配置。
+    """
+    _verify_same_origin(request)
+    _enforce_csrf(request)
+    await _parse_bgm_harvest_body(request)
+    try:
+        info = bgm_harvest_service.start_or_attach()
+    except Exception as e:  # noqa: BLE001 - 不泄露内部堆栈/路径
+        raise HTTPException(status_code=500, detail="启动 BGM 收割作业失败:内部错误") from e
+    content = {
+        "ok": True,
+        "job_id": info.get("job_id"),
+        "status": info.get("status"),
+        "already_running": bool(info.get("already_running")),
+        "started_at": info.get("started_at"),
+    }
+    return JSONResponse(
+        status_code=202 if info.get("created") else 200,
+        content=content,
+    )
+
+
+@router.get("/bgm/harvest/latest")
+def latest_bgm_harvest(request: Request) -> JSONResponse:
+    """返回最近一次 BGM 收割作业快照(页面初始化恢复;无作业时 job=null)。"""
+    _verify_same_origin(request)
+    try:
+        job = bgm_harvest_service.build_public_job(bgm_harvest_service.latest_job())
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail="读取 BGM 收割作业失败:内部错误") from e
+    return JSONResponse(status_code=200, content={"ok": True, "job": job})
+
+
+@router.get("/bgm/harvest/{job_id}")
+def get_bgm_harvest(request: Request, job_id: str) -> JSONResponse:
+    """查询指定 BGM 收割作业快照;未知或已淘汰 job_id 返回 404。"""
+    _verify_same_origin(request)
+    try:
+        job = bgm_harvest_service.get_job(job_id)
+        public_job = bgm_harvest_service.build_public_job(job)
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail="读取 BGM 收割作业失败:内部错误") from e
+    if public_job is None:
+        raise HTTPException(status_code=404, detail="收割作业不存在或已过期")
+    return JSONResponse(status_code=200, content={"ok": True, "job": public_job})

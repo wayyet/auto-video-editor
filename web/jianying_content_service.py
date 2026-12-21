@@ -20,7 +20,7 @@ import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import config
 
@@ -85,6 +85,35 @@ def _dedupe(items: list[str]) -> list[str]:
         seen.add(text)
         out.append(text)
     return out
+
+
+def _row_identity_key(row: Any, key_fields: tuple[str, ...]) -> tuple[str, ...] | None:
+    if not isinstance(row, dict):
+        return None
+    key = tuple(str(row.get(field) or "").strip() for field in key_fields)
+    return key if any(key) else None
+
+
+def _dedupe_rows(rows: list[Any], key_fields: tuple[str, ...]) -> tuple[list[Any], int]:
+    """按身份字段去重(保留首次出现);返回 ``(去重后行, 跳过重复数)``。"""
+    out: list[Any] = []
+    seen: set[tuple[str, ...]] = set()
+    skipped = 0
+    for row in rows:
+        key = _row_identity_key(row, key_fields)
+        if key is not None:
+            if key in seen:
+                skipped += 1
+                continue
+            seen.add(key)
+        out.append(row)
+    return out, skipped
+
+
+def _dedupe_fact_rows(
+    rows: list[dict[str, Any]], key_fields: tuple[str, ...]
+) -> list[dict[str, Any]]:
+    return _dedupe_rows(list(rows), key_fields)[0]
 
 
 def _clamp_text(value: Any, limit: int = MAX_TEXT_CHARS) -> tuple[str, bool]:
@@ -154,7 +183,7 @@ def _read_manifest(task_dir: Path) -> dict[str, Any]:
         if not path.is_file():
             return {}
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     return data if isinstance(data, dict) else {}
 
@@ -310,7 +339,7 @@ def _read_json_stable(path: Path) -> tuple[Any | None, str, bool]:
         return None, "unavailable", False
     try:
         doc = json.loads(raw)
-    except ValueError:
+    except (ValueError, RecursionError):
         doc = None
     try:
         after = path.stat()
@@ -350,7 +379,7 @@ def _parse_text_content(raw: Any) -> tuple[dict[str, Any] | None, str, str]:
         if raw.lstrip().startswith("{"):
             try:
                 data = json.loads(raw)
-            except ValueError:
+            except (ValueError, RecursionError):
                 return None, "invalid_json", ""
             if not isinstance(data, dict):
                 return None, "invalid_json", ""
@@ -486,8 +515,10 @@ def _match_draft_items(
 
         variants = next(v for s, v in norm_subs if id(s) == id(chosen))
         item["subtitle_id"] = str(chosen.subtitle_id)
-        item["spec_text"] = str(chosen.text)
-        item["wrap_content"] = chosen.wrap_content
+        item["spec_text"] = _clamp_text(chosen.text)[0]
+        item["wrap_content"] = (
+            _clamp_text(chosen.wrap_content)[0] if chosen.wrap_content is not None else None
+        )
         item["spec_start_us"] = int(chosen.start_us)
         item["spec_end_us"] = int(chosen.end_us)
         item["spec_text_differs"] = text_norm not in variants
@@ -566,9 +597,11 @@ def _spec_fallback_items(spec: Any, language: str) -> list[dict[str, Any]]:
             "match_status": "unmatched_spec_subtitle",
             "subtitle_id": str(sub.subtitle_id),
             "candidate_subtitle_ids": [],
-            "spec_text": str(sub.text),
+            "spec_text": _clamp_text(sub.text)[0],
             "spec_text_differs": False,
-            "wrap_content": sub.wrap_content,
+            "wrap_content": (
+                _clamp_text(sub.wrap_content)[0] if sub.wrap_content is not None else None
+            ),
             "spec_start_us": int(sub.start_us),
             "spec_end_us": int(sub.end_us),
             "time_differs": False,
@@ -740,6 +773,8 @@ def _collect_decorations(
     language: str,
 ) -> dict[str, Any]:
     """解析文本段 refs → 花字/气泡/动画素材事实(实际应用/归属/孤立)。"""
+    from draft_ops.draft_integrity import is_pipeline_owned_flower
+
     warnings: list[str] = []
     planned_flowers: set[str] = set()
     planned_bubbles: set[str] = set()
@@ -848,7 +883,7 @@ def _collect_decorations(
             identity_complete = bool(effect_id and resource_id)
             if text_material is None or not identity_complete or refs_incomplete:
                 ownership = "unknown"
-            elif role == "text-flower" or effect_id in planned_flowers:
+            elif is_pipeline_owned_flower(role, effect_id, planned_flowers):
                 ownership = "pipeline_owned"
             else:
                 ownership = "manual_or_unattributed"
@@ -1035,7 +1070,7 @@ def _collect_decorations(
             resource_id = str(mat.get("resource_id") or "")
             role = str(mat.get("autovideo_role") or "")
             if mtype == "text_effect":
-                if role == "text-flower" or effect_id in planned_flowers:
+                if is_pipeline_owned_flower(role, effect_id, planned_flowers):
                     ownership = "pipeline_owned"
                 elif effect_id and resource_id:
                     ownership = "manual_or_unattributed"
@@ -1198,6 +1233,8 @@ def _parse_draft_payload(
         warnings.append("text_items_truncated")
         kept_ids = {id(item) for item in items}
         regular_records = [rec for rec in regular_records if id(rec["item"]) in kept_ids]
+    if any(item.get("text_truncated") for item in items):
+        truncated = True
 
     spec_subs: list[Any] = []
     if spec is not None:
@@ -1360,6 +1397,8 @@ def _collect_branch(
             items = items[:MAX_TEXT_ITEMS_PER_BRANCH]
             truncated = True
             warnings.append("text_items_truncated")
+        if any(item.get("text_truncated") for item in items):
+            truncated = True
         unmatched = [
             {
                 "kind": "spec_subtitle",
@@ -1465,7 +1504,17 @@ def _safe_branch(
 
 def _collect_draft_facts(context: TaskReadContext) -> dict[str, Any]:
     zh = _safe_branch("zh", context.zh_draft_dir, context.zh_draft_reason)
-    en = _safe_branch("en", context.en_draft_dir, context.en_draft_reason)
+    # 文件筛选与去重:同一个草稿目录同时被 zh/en 指向时只解析一次(以中文为准),
+    # 避免同一批文件被重复读取并在文字/装饰计数中重复累计。
+    if (
+        context.zh_draft_dir is not None
+        and context.en_draft_dir is not None
+        and context.zh_draft_dir.resolve() == context.en_draft_dir.resolve()
+    ):
+        en = _empty_branch("en", "not_present")
+        en["warnings"] = ["draft_dir_duplicate_of_zh"]
+    else:
+        en = _safe_branch("en", context.en_draft_dir, context.en_draft_reason)
     context_warnings: list[str] = []
     if context.checkpoint_error:
         context_warnings.append(context.checkpoint_error)
@@ -1607,7 +1656,7 @@ def _read_pool_json(path: Path) -> tuple[Any | None, str]:
         if not path.is_file():
             return None, "missing"
         return json.loads(path.read_text(encoding="utf-8")), "ok"
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None, "invalid"
 
 
@@ -1634,7 +1683,8 @@ def _load_compat_index() -> tuple[dict[str, dict[str, str]], str | None]:
         bucket: dict[str, str] = {}
         for item in items:
             if isinstance(item, dict) and item.get("effect_id") is not None:
-                bucket[str(item["effect_id"])] = str(item.get("status") or "")
+                # 与 resource_registry.compat_status() 同语义:同 effect_id 首条生效
+                bucket.setdefault(str(item["effect_id"]), str(item.get("status") or ""))
         out[str(cat)] = bucket
     return out, None
 
@@ -1799,9 +1849,30 @@ def _collect_flower_config(
     if not bubble_ok:
         warnings.append("bubble_library_unavailable")
 
-    applied_facts = (
+    # 文件筛选与去重:资源库同一身份(effect_id+md5 / effect_id+resource_id)只计一次
+    flower_duplicates = 0
+    if flower_ok and isinstance(flower_data, dict):
+        deduped_flowers, flower_duplicates = _dedupe_rows(
+            list(flower_data.get("flowers") or []), ("effect_id", "md5")
+        )
+        flower_data = dict(flower_data)
+        flower_data["flowers"] = deduped_flowers
+    bubble_duplicates = 0
+    if bubble_ok and isinstance(bubble_data, dict):
+        deduped_bubbles, bubble_duplicates = _dedupe_rows(
+            list(bubble_data.get("bubbles") or []), ("effect_id", "resource_id")
+        )
+        bubble_data = dict(bubble_data)
+        bubble_data["bubbles"] = deduped_bubbles
+    if flower_duplicates:
+        warnings.append("flower_library_duplicate_row")
+    if bubble_duplicates:
+        warnings.append("bubble_library_duplicate_row")
+
+    applied_facts = _dedupe_fact_rows(
         list(draft_facts["zh"].get("applied_flowers") or [])
-        + list(draft_facts["en"].get("applied_flowers") or [])
+        + list(draft_facts["en"].get("applied_flowers") or []),
+        ("language", "material_id", "effect_id", "resource_id", "md5", "draft_applied"),
     )
     has_thread = context is not None
     items: list[dict[str, Any]] = []
@@ -1943,11 +2014,12 @@ def _collect_flower_config(
         "selection_preview": selection_preview,
         "bubble_preview": bubble_preview,
         "draft_applied": applied_facts,
-        "orphan_materials": (
+        "orphan_materials": _dedupe_fact_rows(
             list(zh.get("orphan_flowers") or [])
             + list(zh.get("orphan_bubbles") or [])
             + list(en.get("orphan_flowers") or [])
-            + list(en.get("orphan_bubbles") or [])
+            + list(en.get("orphan_bubbles") or []),
+            ("language", "material_id", "effect_id", "resource_id"),
         ),
         "warnings": _dedupe(warnings),
     }
@@ -1983,6 +2055,20 @@ def _collect_animation_config(
                 text_data = dict(text_data)
                 text_data[section] = []
 
+    # 文件筛选与去重:资源库同一身份(effect_id+md5)只计一次
+    animation_duplicates = 0
+    if text_ok:
+        cleaned = dict(text_data)
+        for section in ("intro", "loop", "outro"):
+            rows = cleaned.get(section)
+            if isinstance(rows, list):
+                deduped, skipped = _dedupe_rows(rows, ("effect_id", "md5"))
+                cleaned[section] = deduped
+                animation_duplicates += skipped
+        if animation_duplicates:
+            warnings.append("text_animation_library_duplicate_row")
+        text_data = cleaned
+
     lib = TemplateLibrary({}, text_lib=text_data)
     intro_rows = lib.list_text_animation_rows("intro", vip_only=True)
     loop_rows = lib.list_text_animation_rows("loop", vip_only=True)
@@ -1991,9 +2077,10 @@ def _collect_animation_config(
     # 延迟导入节点模块(仅此处需要 _intro_usable / _pick_intro_animation 同源守卫)
     from nodes import node_10_inject_text_fx as node10
 
-    applied_anim_facts = (
+    applied_anim_facts = _dedupe_fact_rows(
         list(draft_facts["zh"].get("applied_animations") or [])
-        + list(draft_facts["en"].get("applied_animations") or [])
+        + list(draft_facts["en"].get("applied_animations") or []),
+        ("language", "material_id", "entry_id", "effect_id", "resource_id", "md5", "type", "draft_applied"),
     )
     has_thread = context is not None
     intro_items: list[dict[str, Any]] = []
@@ -2068,8 +2155,13 @@ def _collect_animation_config(
         }
 
     hook_candidates: list[dict[str, Any]] = []
+    seen_hook_ids: set[str] = set()
     for cand in HOOK_ANIMATION_CANDIDATES:
         effect_id = str(cand.get("effect_id") or "")
+        if effect_id and effect_id in seen_hook_ids:
+            continue
+        if effect_id:
+            seen_hook_ids.add(effect_id)
         verified = bool(cand.get("verified"))
         cache_available = bool(text_animation_cache_available(cand, cache_root))
         compat = _normalize_compat(
@@ -2093,7 +2185,10 @@ def _collect_animation_config(
     opening_title_animation = {
         "status": "ok",
         "candidates": hook_candidates,
-        "draft_applied": list(zh.get("hook_animations") or []) + list(en.get("hook_animations") or []),
+        "draft_applied": _dedupe_fact_rows(
+            list(zh.get("hook_animations") or []) + list(en.get("hook_animations") or []),
+            ("language", "material_id", "entry_id", "effect_id", "resource_id", "md5"),
+        ),
     }
 
     if not text_ok:
@@ -2115,20 +2210,409 @@ def _collect_animation_config(
         "outro_verified_count": outro_verified_count,
         "items": intro_items,
         "selection_preview": selection_preview,
-        "draft_applied": list(zh.get("applied_animations") or []) + list(en.get("applied_animations") or []),
-        "orphan_materials": list(zh.get("orphan_animations") or []) + list(en.get("orphan_animations") or []),
+        "draft_applied": _dedupe_fact_rows(
+            list(zh.get("applied_animations") or []) + list(en.get("applied_animations") or []),
+            ("language", "material_id", "entry_id", "effect_id", "resource_id", "md5", "type", "draft_applied"),
+        ),
+        "orphan_materials": _dedupe_fact_rows(
+            list(zh.get("orphan_animations") or []) + list(en.get("orphan_animations") or []),
+            ("language", "material_id", "entry_id", "effect_id", "resource_id"),
+        ),
         "opening_title_animation": opening_title_animation,
         "warnings": _dedupe(warnings),
     }
 
 
 # ---------------------------------------------------------------------------
+# 计算进度分类汇总(供左下方进度面板与 /refresh 作业使用;不改变快照 DTO 白名单)
+# ---------------------------------------------------------------------------
+_CATEGORY_LABELS: dict[str, str] = {"text": "文字", "flowers": "花字", "animations": "动画"}
+
+
+def _make_issue(level: str, category: str, code: str, message: str) -> dict[str, str]:
+    return {"level": level, "category": category, "code": str(code), "message": str(message)}
+
+
+def _text_issue_message(code: str) -> tuple[str, str]:
+    """把文字区 warning 码映射为 (level, 中文提示);未知码回退为可读标签。"""
+    code_l = code.lower()
+    if "draft_dir_duplicate_of_zh" in code_l:
+        return "warning", "英文分支与中文草稿目录相同，已去重跳过"
+    if "draft_not_present" in code_l:
+        return "warning", "中文草稿未生成" if code_l.startswith("zh:") else "英文草稿未生成"
+    if "draft_partial" in code_l:
+        return "warning", "中文草稿部分可用" if code_l.startswith("zh:") else "英文草稿部分可用"
+    if "draft_unavailable" in code_l:
+        return "error", "中文草稿不可读" if code_l.startswith("zh:") else "英文草稿不可读"
+    if "spec_fallback_used" in code_l:
+        return "warning", "草稿不可读，文字已回退到 spec 计划文本"
+    if "spec_language_mismatch" in code_l:
+        return "warning", "spec 语言与草稿分支不一致，未合并对账"
+    if "draft_changed_during_sync" in code_l:
+        return "warning", "读取期间草稿发生变化，快照可能不是同一时刻"
+    if "spec_changed_during_sync" in code_l:
+        return "warning", "读取期间 spec 发生变化，快照可能不是同一时刻"
+    if "opening_title" in code_l and "unavailable" in code_l:
+        return "warning", "开场标题不可读"
+    if "checkpoint_unreadable" in code_l:
+        return "warning", "checkpoint 不可读，已尝试 manifest 回退"
+    if "manifest_fallback_used" in code_l:
+        return "warning", "已使用 manifest 回退定位草稿"
+    if "ambiguous" in code_l:
+        return "warning", "存在歧义条目，未按顺序猜测匹配"
+    if "invalid_text_content" in code_l:
+        return "warning", "存在无法解析的字幕文本内容"
+    if "spec_fallback" in code_l:
+        return "warning", "文字来自 spec 回退，不是草稿当前内容"
+    return "warning", f"文字区提示：{code}"
+
+
+def _text_category_block(
+    text_content: dict[str, Any], *, context_warnings: list[str] | None = None
+) -> dict[str, Any]:
+    raw_status = str(text_content.get("status") or "unavailable")
+    if raw_status == "no_thread":
+        status = "skipped"
+    elif raw_status in ("not_present", "unavailable"):
+        status = "failed"
+    else:
+        status = raw_status
+    zh = text_content.get("zh") or {}
+    en = text_content.get("en") or {}
+    items = list(zh.get("items") or []) + list(en.get("items") or [])
+    success_count = 0
+    failure_count = 0
+    for branch in (zh, en):
+        for it in branch.get("items") or []:
+            if not isinstance(it, dict):
+                continue
+            content_ok = it.get("content_status") == "ok" or it.get("source") == "spec_fallback"
+            if content_ok and it.get("match_status") != "ambiguous":
+                success_count += 1
+            else:
+                failure_count += 1
+        if branch.get("status") == "unavailable" and not (branch.get("items") or []):
+            failure_count += 1
+    unmatched_count = len(zh.get("unmatched") or []) + len(en.get("unmatched") or [])
+    opening = text_content.get("opening_title") or {}
+    issues: list[dict[str, str]] = []
+    seen_codes: set[str] = set()
+
+    def _add(level: str, code: str, message: str) -> None:
+        key = str(code)
+        if key in seen_codes:
+            return
+        seen_codes.add(key)
+        issues.append(_make_issue(level, "text", code, message))
+
+    for code in list(text_content.get("warnings") or []):
+        level, message = _text_issue_message(str(code))
+        _add(level, str(code), message)
+    for code in context_warnings or []:
+        level, message = _text_issue_message(str(code))
+        _add(level, str(code), message)
+    for lang, branch in (("zh", zh), ("en", en)):
+        label = "中文" if lang == "zh" else "英文"
+        draft_status = str(branch.get("draft_status") or "")
+        if draft_status == "invalid_json":
+            _add("error", f"{lang}:draft_invalid_json", f"{label}草稿 JSON 损坏，无法解析")
+        elif draft_status == "invalid_schema":
+            _add("error", f"{lang}:draft_invalid_schema", f"{label}草稿结构异常")
+        elif draft_status == "unavailable":
+            _add("error", f"{lang}:draft_unavailable", f"{label}草稿不可读")
+        spec_status = str(branch.get("spec_status") or "")
+        if spec_status in ("invalid_json", "schema_invalid", "language_mismatch", "unavailable"):
+            spec_label = {
+                "invalid_json": "JSON 损坏",
+                "schema_invalid": "schema 校验失败",
+                "language_mismatch": "语言与分支不一致",
+                "unavailable": "不可读",
+            }[spec_status]
+            _add("warning", f"{lang}:spec_{spec_status}", f"{label} spec {spec_label}，仅使用草稿文本")
+        amb = sum(
+            1
+            for it in (branch.get("items") or [])
+            if isinstance(it, dict) and it.get("match_status") == "ambiguous"
+        )
+        if amb:
+            _add("warning", f"{lang}:ambiguous_items", f"{label}存在 {amb} 条歧义字幕（未按顺序猜测）")
+        branch_unmatched = len(branch.get("unmatched") or [])
+        if spec_status == "ok" and branch_unmatched:
+            _add("warning", f"{lang}:unmatched_items", f"{label}有 {branch_unmatched} 条文字未与 spec 字幕匹配")
+    if opening.get("status") == "unavailable":
+        _add("warning", "opening_title:unavailable", "开场标题不可读")
+    if raw_status == "no_thread":
+        summary = "未选择任务（仅全局资源池）"
+    else:
+        parts = [
+            f"中文 {len(zh.get('items') or [])} 条",
+            f"英文 {len(en.get('items') or [])} 条",
+            f"未匹配 {unmatched_count} 条",
+        ]
+        if text_content.get("source"):
+            parts.append(f"来源 {text_content.get('source')}")
+        summary = f"共 {len(items)} 条 · " + " · ".join(parts)
+    return {
+        "key": "text",
+        "label": _CATEGORY_LABELS["text"],
+        "status": status,
+        "raw_status": raw_status,
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "issue_count": len(issues),
+        "issues": issues,
+        "summary": summary,
+    }
+
+
+def _flower_category_block(flowers: dict[str, Any]) -> dict[str, Any]:
+    raw_status = str(flowers.get("status") or "unavailable")
+    status = raw_status if raw_status in ("ok", "partial") else "failed"
+    items = [it for it in (flowers.get("items") or []) if isinstance(it, dict)]
+    ready_count = sum(1 for it in items if it.get("cache_ready"))
+    disabled_count = sum(1 for it in items if it.get("cache_status") == "disabled")
+    compiler_eligible_count = sum(1 for it in items if it.get("compiler_eligible"))
+    applied_true = sum(
+        1
+        for f in (flowers.get("draft_applied") or [])
+        if isinstance(f, dict) and f.get("draft_applied") is True
+    )
+    issues: list[dict[str, str]] = []
+    warning_messages = {
+        "flower_library_unavailable": ("error", "花字资源库不可读，花字计算已降级"),
+        "bubble_library_unavailable": ("warning", "气泡资源库不可读"),
+        "flower_library_invalid_row": ("warning", "花字资源库存在无效条目，已跳过"),
+        "flower_library_duplicate_row": ("warning", "花字资源库存在重复条目，已去重"),
+        "bubble_library_duplicate_row": ("warning", "气泡资源库存在重复条目，已去重"),
+        "compat_table_unavailable": ("warning", "SDK 兼容表不可用，兼容状态按 unknown 处理"),
+        "compat_table_invalid": ("warning", "SDK 兼容表格式异常，兼容状态按 unknown 处理"),
+        "flower_collector_error": ("error", "花字采集异常，已独立降级（不影响文字/动画）"),
+    }
+    for code in (flowers.get("warnings") or []):
+        code_s = str(code)
+        level, message = warning_messages.get(code_s, ("warning", f"花字区提示：{code_s}"))
+        issues.append(_make_issue(level, "flowers", code_s, message))
+    non_ready = max(0, len(items) - ready_count - disabled_count)
+    if non_ready:
+        issues.append(_make_issue(
+            "warning",
+            "flowers",
+            "flowers_cache_unavailable",
+            f"{non_ready} 条启用花字本机缓存未就绪（就绪 {ready_count}/{len(items)}）",
+        ))
+    inconsistent = sum(
+        1
+        for f in (flowers.get("draft_applied") or [])
+        if isinstance(f, dict) and f.get("consistency") not in (None, "ok")
+    )
+    if inconsistent:
+        issues.append(_make_issue(
+            "warning", "flowers", "flower_draft_inconsistent",
+            f"草稿中有 {inconsistent} 条花字引用与样式不一致",
+        ))
+    orphan_count = len(flowers.get("orphan_materials") or [])
+    if orphan_count:
+        issues.append(_make_issue(
+            "warning", "flowers", "flower_orphan_materials",
+            f"草稿中存在 {orphan_count} 条孤立花字/气泡素材（未被文本段引用）",
+        ))
+    degraded = str((flowers.get("selection_preview") or {}).get("degraded_reason") or "")
+    if degraded:
+        issues.append(_make_issue(
+            "warning", "flowers", "flower_selection_degraded", f"花字选择预览降级：{degraded}"
+        ))
+    if raw_status == "unavailable":
+        success_count = 0
+        failure_count = max(1, len(items))
+    else:
+        success_count = ready_count
+        failure_count = non_ready
+    summary = (
+        f"资源池 {len(items)} 条 · 就绪 {ready_count} · 可编译 {compiler_eligible_count} · "
+        f"草稿已应用 {applied_true}"
+        + (f" · 停用 {disabled_count}" if disabled_count else "")
+    )
+    return {
+        "key": "flowers",
+        "label": _CATEGORY_LABELS["flowers"],
+        "status": status,
+        "raw_status": raw_status,
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "issue_count": len(issues),
+        "issues": issues,
+        "summary": summary,
+    }
+
+
+def _animation_category_block(animations: dict[str, Any]) -> dict[str, Any]:
+    raw_status = str(animations.get("status") or "unavailable")
+    status = raw_status if raw_status in ("ok", "partial") else "failed"
+    intro_pool = int(animations.get("intro_pool_size") or 0)
+    cache_available = int(animations.get("cache_available_count") or 0)
+    verified_count = int(animations.get("verified_count") or 0)
+    sdk_compatible = int(animations.get("sdk_compatible_count") or 0)
+    applied_true = sum(
+        1
+        for f in (animations.get("draft_applied") or [])
+        if isinstance(f, dict) and f.get("draft_applied") is True
+    )
+    hook = animations.get("opening_title_animation") or {}
+    hook_cands = [c for c in (hook.get("candidates") or []) if isinstance(c, dict)]
+    hook_usable = sum(1 for c in hook_cands if c.get("usable"))
+    issues: list[dict[str, str]] = []
+    warning_messages = {
+        "text_animation_library_unavailable": ("error", "文字动画资源库不可读，动画计算已降级"),
+        "text_animation_library_invalid_structure": ("error", "文字动画资源库结构异常，异常分区按空处理"),
+        "text_animation_library_duplicate_row": ("warning", "文字动画资源库存在重复条目，已去重"),
+        "text_animation_collector_error": ("error", "文字动画采集异常，已独立降级（不影响文字/花字）"),
+        "compat_table_unavailable": ("warning", "SDK 兼容表不可用，兼容状态按 unknown 处理"),
+        "compat_table_invalid": ("warning", "SDK 兼容表格式异常，兼容状态按 unknown 处理"),
+    }
+    for code in (animations.get("warnings") or []):
+        code_s = str(code)
+        level, message = warning_messages.get(code_s, ("warning", f"动画区提示：{code_s}"))
+        issues.append(_make_issue(level, "animations", code_s, message))
+    non_available = max(0, intro_pool - cache_available)
+    if non_available:
+        issues.append(_make_issue(
+            "warning",
+            "animations",
+            "animation_cache_unavailable",
+            f"{non_available} 条 intro 动画本机缓存不可用（可用 {cache_available}/{intro_pool}）",
+        ))
+    inconsistent = sum(
+        1
+        for f in (animations.get("draft_applied") or [])
+        if isinstance(f, dict) and (f.get("draft_applied") is False or f.get("consistency") not in (None, "ok"))
+    )
+    if inconsistent:
+        issues.append(_make_issue(
+            "warning", "animations", "animation_draft_inconsistent",
+            f"草稿中有 {inconsistent} 条动画引用异常或不一致",
+        ))
+    orphan_count = len(animations.get("orphan_materials") or [])
+    if orphan_count:
+        issues.append(_make_issue(
+            "warning", "animations", "animation_orphan_materials",
+            f"草稿中存在 {orphan_count} 条孤立动画素材（未被文本段引用）",
+        ))
+    degraded = str((animations.get("selection_preview") or {}).get("degraded_reason") or "")
+    if degraded:
+        issues.append(_make_issue(
+            "warning", "animations", "animation_selection_degraded", f"动画选择预览降级：{degraded}"
+        ))
+    if raw_status == "unavailable":
+        success_count = 0
+        failure_count = max(1, intro_pool)
+    else:
+        success_count = cache_available
+        failure_count = non_available
+    summary = (
+        f"intro 池 {intro_pool} 条 · 缓存可用 {cache_available} · verified {verified_count} · "
+        f"SDK 兼容 {sdk_compatible} · 草稿已应用 {applied_true} · "
+        f"Hook 候选可用 {hook_usable}/{len(hook_cands)}"
+    )
+    return {
+        "key": "animations",
+        "label": _CATEGORY_LABELS["animations"],
+        "status": status,
+        "raw_status": raw_status,
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "issue_count": len(issues),
+        "issues": issues,
+        "summary": summary,
+    }
+
+
+def build_compute_view(snapshot: dict[str, Any]) -> dict[str, Any]:
+    """从标准快照派生三分类计算结果(进度面板/作业终态;纯函数,不含本机路径)。"""
+    text_content = snapshot.get("text_content") or {}
+    context_warnings = [
+        str(code)
+        for code in (snapshot.get("warnings") or [])
+        if str(code) in ("checkpoint_unreadable", "manifest_fallback_used")
+    ]
+    categories = [
+        _text_category_block(text_content, context_warnings=context_warnings),
+        _flower_category_block(snapshot.get("flowers") or {}),
+        _animation_category_block(snapshot.get("text_animations") or {}),
+    ]
+    issues: list[dict[str, str]] = []
+    seen_issues: set[tuple[str, str, str]] = set()
+    for cat in categories:
+        for issue in cat.get("issues") or []:
+            key = (issue["category"], issue["code"], issue["message"])
+            if key in seen_issues:
+                continue
+            seen_issues.add(key)
+            issues.append(issue)
+    success_count = sum(int(c["success_count"]) for c in categories)
+    failure_count = sum(int(c["failure_count"]) for c in categories)
+    raw_status = str(snapshot.get("status") or "partial")
+    status = "ok" if raw_status == "ok" else "partial"
+    text_cat, flower_cat, anim_cat = categories[0], categories[1], categories[2]
+    flower_items = (snapshot.get("flowers") or {}).get("items") or []
+    flower_ready = sum(1 for it in flower_items if isinstance(it, dict) and it.get("cache_ready"))
+    anims = snapshot.get("text_animations") or {}
+    intro_pool = int(anims.get("intro_pool_size") or 0)
+    cache_available = int(anims.get("cache_available_count") or 0)
+    if snapshot.get("thread_id") is None:
+        result_summary = (
+            f"仅更新全局资源池 · 花字 就绪 {flower_ready}/{len(flower_items)} · "
+            f"动画 缓存可用 {cache_available}/{intro_pool}"
+        )
+    else:
+        zh = text_content.get("zh") or {}
+        en = text_content.get("en") or {}
+        text_total = len(zh.get("items") or []) + len(en.get("items") or [])
+        head = "已完成" if status == "ok" else "部分成功"
+        parts = [
+            head,
+            f"文字 {text_total} 条",
+            f"花字 就绪 {flower_ready}/{len(flower_items)}",
+            f"动画 缓存可用 {cache_available}/{intro_pool}",
+        ]
+        if not status == "ok" and issues:
+            parts.append(f"异常/警告 {len(issues)} 条")
+        result_summary = " · ".join(parts)
+    return {
+        "status": status,
+        "categories": categories,
+        "success_count": success_count,
+        "failure_count": failure_count,
+        "issues": issues,
+        "issue_count": len(issues),
+        "result_summary": result_summary,
+    }
+
+
+# ---------------------------------------------------------------------------
 # 阶段 5:聚合快照
 # ---------------------------------------------------------------------------
+def _emit_progress(progress_cb: Callable[[dict[str, Any]], None] | None, event: dict[str, Any]) -> None:
+    """进度回调失败不得影响只读快照计算。"""
+    if progress_cb is None:
+        return
+    try:
+        progress_cb(event)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def build_snapshot(
-    thread_id: str | None = None, *, outputs_root: Path | None = None
+    thread_id: str | None = None,
+    *,
+    outputs_root: Path | None = None,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
 ) -> dict[str, Any]:
-    """构建只读剪映内容快照(同步函数,由路由经 run_in_threadpool 调用)。"""
+    """构建只读剪映内容快照(同步函数,由路由经 run_in_threadpool / 作业线程调用)。
+
+    ``progress_cb`` 可选:按阶段上报 ``stage_started`` / ``category_done`` / ``done`` 事件,
+    用于左下方计算进度面板;不影响返回值与只读语义。
+    """
+    _emit_progress(progress_cb, {"type": "stage_started", "stage": "prepare", "percent": 5})
     tid = str(thread_id).strip() if thread_id is not None else ""
     context: TaskReadContext | None = None
     if tid:
@@ -2137,6 +2621,7 @@ def build_snapshot(
     with _SYNC_SEMAPHORE:
         synced_at = _now_iso()
         snapshot_id = uuid.uuid4().hex
+        _emit_progress(progress_cb, {"type": "stage_started", "stage": "text", "percent": 10})
         if context is None:
             draft_facts = _empty_draft_facts()
             text_content = _no_thread_text_content()
@@ -2145,7 +2630,20 @@ def build_snapshot(
             draft_facts = _collect_draft_facts(context)
             text_content = _build_text_content(draft_facts)
             job_id = draft_facts.get("job_id")
+        text_block = _text_category_block(
+            text_content, context_warnings=list(draft_facts.get("context_warnings") or [])
+        )
+        _emit_progress(
+            progress_cb,
+            {
+                "type": "category_done",
+                "category": "text",
+                "percent": 40,
+                "block": _copy_jsonable(text_block),
+            },
+        )
 
+        _emit_progress(progress_cb, {"type": "stage_started", "stage": "flowers", "percent": 45})
         compat_index, compat_error = _load_compat_index()
         flower_warnings: list[str] = []
         try:
@@ -2159,6 +2657,17 @@ def build_snapshot(
             )
         except Exception:  # noqa: BLE001 - 独立 collector 降级,不阻断文字/动画区
             flowers = _empty_flower_block(compat_error)
+        _emit_progress(
+            progress_cb,
+            {
+                "type": "category_done",
+                "category": "flowers",
+                "percent": 70,
+                "block": _copy_jsonable(_flower_category_block(flowers)),
+            },
+        )
+
+        _emit_progress(progress_cb, {"type": "stage_started", "stage": "animations", "percent": 75})
         animation_warnings: list[str] = []
         try:
             text_animations = _collect_animation_config(
@@ -2171,6 +2680,15 @@ def build_snapshot(
             )
         except Exception:  # noqa: BLE001 - 独立 collector 降级,不阻断文字/花字区
             text_animations = _empty_animation_block(compat_error)
+        _emit_progress(
+            progress_cb,
+            {
+                "type": "category_done",
+                "category": "animations",
+                "percent": 95,
+                "block": _copy_jsonable(_animation_category_block(text_animations)),
+            },
+        )
 
         top_warnings: list[str] = []
         if context is not None:
@@ -2193,7 +2711,7 @@ def build_snapshot(
             "sdk_registry_cache": "process_lru_cache",
             "compat_table_status": "ok" if compat_error is None else "unavailable",
         }
-        return {
+        snapshot = {
             "ok": True,
             "status": status,
             "snapshot_id": snapshot_id,
@@ -2206,6 +2724,13 @@ def build_snapshot(
             "warnings": top_warnings,
             "meta": meta,
         }
+        _emit_progress(progress_cb, {"type": "done", "percent": 100})
+        return snapshot
+
+
+def _copy_jsonable(value: Any) -> Any:
+    """确保进度事件里的分类块是独立副本,避免作业状态与快照共享可变对象。"""
+    return json.loads(json.dumps(value, ensure_ascii=False))
 
 
 __all__ = [
@@ -2214,6 +2739,7 @@ __all__ = [
     "MAX_WARNINGS",
     "TIME_TOLERANCE_US",
     "TaskReadContext",
+    "build_compute_view",
     "build_snapshot",
     "read_task_context",
 ]

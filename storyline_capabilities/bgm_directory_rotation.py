@@ -52,33 +52,47 @@ DEFAULT_BGMS_DIR = _REPO_ROOT / "resource" / "bgms"
 DEFAULT_LAST_SELECTION_PATH = _REPO_ROOT / "runtime" / "bgm_last_selection.local.json"
 
 
-def _load_bgm_info_index(bgms_dir: Path) -> dict[str, dict[str, Any]]:
-    """读取 ``bgms_dir/bgm_info.json``(若存在),按文件名建索引,用于补充元数据。
+def _load_bgm_info_maps(
+    bgms_dir: Path,
+) -> tuple[dict[str, dict[str, Any]], dict[str, str]]:
+    """读取 ``bgms_dir/bgm_info.json``(若存在),返回两张映射:
 
-    找不到 / 解析失败时返回空 dict(fail-soft,不影响目录扫描本身 —— 元数据只是
-    锦上添花,候选列表的"存在性"永远以磁盘实际文件为准)。
+    1. 文件名 -> 元数据条目(用于补充候选字段);
+    2. music_id -> manifest 规范文件名(第17期:目录扫描按 music_id 去重的优先依据)。
+
+    找不到 / 解析失败时返回空 dict(fail-soft,不影响目录扫描本身)。
     """
     info_path = bgms_dir / "bgm_info.json"
     if not info_path.is_file():
-        return {}
+        return {}, {}
     try:
         raw = json.loads(info_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as e:
         logger.warning(
             "bgm_directory_rotation: bgm_info.json 解析失败,忽略元数据: %r", e
         )
-        return {}
+        return {}, {}
     if not isinstance(raw, list):
-        return {}
-    out: dict[str, dict[str, Any]] = {}
+        return {}, {}
+    by_filename: dict[str, dict[str, Any]] = {}
+    canonical_by_music_id: dict[str, str] = {}
     for entry in raw:
         if not isinstance(entry, dict):
             continue
         fp = str(entry.get("file_path") or "")
         name = Path(fp).name if fp else ""
         if name:
-            out[name] = entry
-    return out
+            by_filename[name] = entry
+        music_id = str(entry.get("music_id") or "").strip()
+        if music_id and name:
+            canonical_by_music_id[music_id] = name
+    return by_filename, canonical_by_music_id
+
+
+def _load_bgm_info_index(bgms_dir: Path) -> dict[str, dict[str, Any]]:
+    """兼容入口:只返回文件名 -> 元数据条目映射。"""
+    by_filename, _ = _load_bgm_info_maps(bgms_dir)
+    return by_filename
 
 
 def scan_bgm_directory(bgms_dir: Optional[Path] = None) -> list[dict[str, Any]]:
@@ -88,13 +102,17 @@ def scan_bgm_directory(bgms_dir: Optional[Path] = None) -> list[dict[str, Any]]:
     category_name 等);没有对应记录时退化为"仅凭文件名"的最小候选(bgm_id 取
     文件名下划线前缀,duration_ms=0,tempo="unknown")。目录不存在时返回空列表
     (不抛异常)。
+
+    第17期:同一 ``music_id`` 可能因曲名变化在根目录留下多个历史文件名。扫描以
+    manifest 指定的规范文件优先;缺少 manifest 记录时按文件名字典序稳定保留一个,
+    确保下游每个 ``music_id`` 只有一个候选。
     """
     d = Path(bgms_dir) if bgms_dir is not None else DEFAULT_BGMS_DIR
     if not d.is_dir():
         return []
-    info_by_filename = _load_bgm_info_index(d)
+    info_by_filename, canonical_by_music_id = _load_bgm_info_maps(d)
 
-    candidates: list[dict[str, Any]] = []
+    collected: list[dict[str, Any]] = []
     for p in sorted(d.iterdir()):
         if not p.is_file() or p.suffix.lower() not in AUDIO_EXTENSIONS:
             continue
@@ -105,6 +123,31 @@ def scan_bgm_directory(bgms_dir: Optional[Path] = None) -> list[dict[str, Any]]:
             continue
         meta = info_by_filename.get(p.name) or {}
         music_id = str(meta.get("music_id") or p.stem.split("_", 1)[0] or p.stem)
+        collected.append(
+            {
+                "path": p,
+                "file_name": p.name,
+                "meta": meta,
+                "music_id": music_id,
+            }
+        )
+
+    chosen_by_id: dict[str, dict[str, Any]] = {}
+    for item in collected:
+        music_id = item["music_id"]
+        current = chosen_by_id.get(music_id)
+        if current is None:
+            chosen_by_id[music_id] = item
+            continue
+        canonical = canonical_by_music_id.get(music_id)
+        if canonical and current["file_name"] != canonical and item["file_name"] == canonical:
+            chosen_by_id[music_id] = item
+
+    candidates: list[dict[str, Any]] = []
+    for item in sorted(chosen_by_id.values(), key=lambda x: x["file_name"]):
+        p = item["path"]
+        meta = item["meta"]
+        music_id = item["music_id"]
         candidates.append(
             {
                 "bgm_id": music_id,

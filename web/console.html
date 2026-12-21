@@ -1348,6 +1348,52 @@
         (path ? `<button class="btn" type="button" data-copy-path="${esc(path)}" style="margin-top:6px">复制完整路径</button>` : "") +
         `</div>`;
     }
+    // 2026-12-22:登录关卡卡片补充「海外话题搜索(英文线)」只读状态块。
+    // 只展示服务端附加的 gate.web_topic_en,不参与登录动作/恢复值构造;
+    // 字段缺失或不可读时不渲染,不影响原有登录态人工确认流程。
+    const WEB_TOPIC_EN_STATUS_LABELS = {
+      ok: "已完成·可用",
+      cache_hit: "已完成·可用(缓存命中)",
+      no_results: "已完成·无结果",
+      failed: "已完成·业务失败",
+      skipped: "已完成·已跳过",
+      pending: "等待执行",
+      missing: "无产物记录",
+      invalid: "产物异常",
+      unavailable: "状态不可读",
+    };
+    function webTopicEnStatusBlock(g) {
+      const s = g && g.web_topic_en;
+      if (!s || typeof s !== "object") return "";
+      const status = String(s.status || "missing");
+      const available = s.available === true;
+      const switchOff = s.switch_enabled === false;
+      const label = (status === "ok" || status === "cache_hit") && !available
+        ? "已完成·无可用条目"
+        : (WEB_TOPIC_EN_STATUS_LABELS[status] || status);
+      const tone = status === "failed" || status === "invalid" ? "fail"
+        : (status === "ok" || status === "cache_hit" ? "done" : "wait");
+      const reason = s.reason ? esc(String(s.reason)) : "";
+      const count = Number.isFinite(Number(s.result_count)) ? Number(s.result_count) : 0;
+      let html = `<div style="margin-top:6px;padding:6px;border:1px dashed var(--st-${switchOff ? "wait" : tone});border-radius:4px" data-web-topic-en-status="${esc(status)}">` +
+        `<div><strong>海外话题搜索(英文线)</strong> <span class="hint">storyline_search_web_topic_en</span></div>` +
+        `<div class="hint">执行状态:<strong style="color:var(--st-${tone})">${esc(label)}</strong>` +
+        (available ? ` · 可用(海外参考 ${esc(count)} 条)` : "") +
+        (s.searched_at ? ` · 检索时间:${esc(String(s.searched_at))}` : "") +
+        `</div>`;
+      if (switchOff) {
+        html += `<div class="hint" style="color:var(--st-wait)"><strong>英文线开关关闭</strong></div>` +
+          (reason ? `<div class="hint">节点提示:${reason}</div>` : `<div class="hint">节点提示:英文线开关关闭(STORYLINE_ENABLE_WEB_TOPIC_EN=false)</div>`) +
+          `<div class="hint">本轮不发起海外检索,不影响登录态人工确认与继续流程;` +
+          `如需启用,请在启动环境设置 STORYLINE_ENABLE_WEB_TOPIC_EN=1 后重启服务并重跑任务。</div>`;
+      } else if (s.switch_enabled === true) {
+        html += `<div class="hint">英文线开关开启</div>`;
+      }
+      if (reason && !switchOff && status !== "ok" && status !== "cache_hit") {
+        html += `<div class="hint">说明:${reason}</div>`;
+      }
+      return html + `</div>`;
+    }
     // 第14期:login_gate 专用渲染状态(控件 → 结构化 resume value)
     let loginGateMeta = null;
     const resumeErrBanner = $("resumeErrBanner");
@@ -1498,6 +1544,7 @@
         `</div>` +
         metaRow +
         unavailableHint +
+        webTopicEnStatusBlock(g) +
         rows +
         `<div style="margin-top:6px">` +
         `<label>操作员(仅审计,可留空)<input class="lg-operator" maxlength="120" placeholder="operator" value="${esc(g.operator_label || "operator")}" /></label>` +

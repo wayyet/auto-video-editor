@@ -283,3 +283,68 @@ def test_select_defaults_are_safe_when_optional_paths_absent(
     )
     assert result["stub"] is False
     assert last_path.is_file()
+
+
+# ---------------------------------------------------------------------------
+# 第17期:同一 music_id 多个文件名时的稳定去重(优先 manifest 规范文件)
+# ---------------------------------------------------------------------------
+def test_scan_dedupes_same_music_id_prefers_manifest_canonical(tmp_path: Path) -> None:
+    """升级曲名后旧文件仍在根目录时,只纳入 manifest 指定的规范文件。"""
+    _touch_mp3(tmp_path, "7553871402870491155_旧名字.mp3")
+    _touch_mp3(tmp_path, "7553871402870491155_新名字.mp3")
+    (tmp_path / "bgm_info.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "新名字",
+                    "music_id": "7553871402870491155",
+                    "mood": ["calm"],
+                    "duration_ms": 123456,
+                    "file_path": "resource/bgms/7553871402870491155_新名字.mp3",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    result = scan_bgm_directory(tmp_path)
+    assert len(result) == 1
+    assert result[0]["file_name"] == "7553871402870491155_新名字.mp3"
+    assert result[0]["music_id"] == "7553871402870491155"
+    assert result[0]["music_name"] == "新名字"
+    assert result[0]["duration_ms"] == 123456
+
+
+def test_scan_dedupes_same_music_id_stably_without_manifest(tmp_path: Path) -> None:
+    """缺少 manifest 记录时按文件名字典序稳定保留一个,重复扫描结果一致。"""
+    _touch_mp3(tmp_path, "7553871402870491155_zzz.mp3")
+    _touch_mp3(tmp_path, "7553871402870491155_aaa.mp3")
+
+    first = scan_bgm_directory(tmp_path)
+    second = scan_bgm_directory(tmp_path)
+    assert [c["file_name"] for c in first] == ["7553871402870491155_aaa.mp3"]
+    assert first == second
+    assert len({c["music_id"] for c in first}) == len(first)
+
+
+def test_scan_manifest_canonical_missing_falls_back_to_existing_file(tmp_path: Path) -> None:
+    """manifest 指定文件缺失但同 ID 旧文件存在时,回退保留一个可用候选。"""
+    _touch_mp3(tmp_path, "7553871402870491155_旧文件.mp3")
+    (tmp_path / "bgm_info.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "规范名",
+                    "music_id": "7553871402870491155",
+                    "file_path": "resource/bgms/7553871402870491155_不存在.mp3",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    result = scan_bgm_directory(tmp_path)
+    assert len(result) == 1
+    assert result[0]["file_name"] == "7553871402870491155_旧文件.mp3"

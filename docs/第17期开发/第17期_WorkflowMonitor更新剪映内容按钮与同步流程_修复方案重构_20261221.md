@@ -7,7 +7,8 @@
 > **审查基线**：`23878603245613c5d4057e484cb1ac70f4775b21`  
 > **原始方案**：`docs/第17期开发/第17期_WorkflowMonitor左上角更新剪映内容按钮与同步流程实现计划方案_20261221.md`  
 > **关联报告**：`docs/第17期开发/第17期_剪映草稿花字与文字动画未生效及未自动选中根因分析_20261221.md`、`docs/第17期开发/第17期_剪映花字与文字动画修复方案重构_20261221.md`  
-> **本次审查性质**：只读读取 GitHub `main` 分支文档与源码；未修改仓库、未执行项目测试、未访问运行中的 Windows/剪映机器、未读取其本机缓存或真实草稿。
+> **本次审查性质**：只读读取 GitHub `main` 分支文档与源码；未修改仓库、未执行项目测试、未访问运行中的 Windows/剪映机器、未读取其本机缓存或真实草稿。  
+> **追加修订（2026-12-21，已实施）**：按钮显示文案由「更新剪映内容」改为「更新文字/花字/动画」；在页面左下方新增「文字/花字/动画计算状态」面板，展示进度、当前状态、成功/失败数量、异常提示与最终结果；计算改走可轮询的分阶段作业接口。完整方案、数据来源、文件筛选与去重、异常处理、结果展示、验证要点与改动清单见 §14；元素 ID 与旧 `/sync` 接口保留兼容。
 
 ---
 
@@ -64,6 +65,7 @@ Workflow Monitor
 - 响应 DTO 不含本机绝对路径、缓存文件清单中的敏感字段、堆栈和完整异常对象。
 - 同步前后草稿、spec、模板文件字节级不变；工作流状态、事件数、SSE 游标不变。
 - 单测、路由测试、前端状态机测试、浏览器手工验收均通过。
+- （2026-12-21 追加）左下方计算状态面板实时展示文字/花字/动画的进度、当前状态、成功/失败数量、异常提示与最终结果；按钮显示文案为「更新文字/花字/动画」，仍只读计算、不写草稿、不触发工作流（详见 §14）。
 
 ---
 
@@ -73,7 +75,7 @@ Workflow Monitor
 
 | 编号 | 原方案需求 | 目标行为 | 本重构结论 |
 |---|---|---|---|
-| R1 | 左上方增加「更新剪映内容」按钮 | 放在 `#topbar` 的 `h1` 之后、`threadInput` 之前 | 保留 |
+| R1 | 左上方增加「更新剪映内容」按钮 | 放在 `#topbar` 的 `h1` 之后、`threadInput` 之前 | 保留；2026-12-21 追加：显示文案改为「更新文字/花字/动画」，位置/元素 ID 不变（§14） |
 | R2 | 点击后更新剪映相关内容 | 读取当前任务与全局资源配置，返回 JSON 快照 | 保留；修订任务选择优先级 |
 | R3 | 更新文字、花字、动画 | 同时返回真实草稿事实和资源池可用性 | 保留；拆分数据层级和来源 |
 | R4 | 不刷新页面 | 局部更新 JS 状态与状态区，不重载页面、不重连 SSE | 保留 |
@@ -149,7 +151,7 @@ Workflow Monitor
 
 1. `api_console.py` 的 router 前缀为 `/api/console`。
 2. 写请求常规使用 `_verify_same_origin(request)` 和 `_enforce_csrf(request)`；浏览器带 `Origin` 时必须有有效 `X-CSRF-Token`，缺失/失效返回 403。
-3. `validate_thread_id()` 在 `web/console_uploads.py`，限制格式为 `[A-Za-z0-9_.:-]{1,128}`，非法值应返回 400。
+3. `validate_thread_id()` 在 `web/console_uploads.py`，实际正则为 `CONSOLE_THREAD_ID_RE = re.compile(r"^console-[0-9a-f]{12}$")`（即仅接受 `console-` 前缀加 12 位十六进制；早于本期已存在，本期新路由仅复用，未新增校验问题），非法值应返回 400。
 4. `web/api_console.py` 已有 `GET /runs/{thread_id}/content-details`，经 `run_in_threadpool()` 调用 `console_service.get_ai_content_details()`。
 5. `console_service.get_ai_content_details()` 已负责：任务存在性判断、查询历史库任务目录、读取 checkpoint state values、读取若干 storyline 内容产物、归一化中英文字幕信息，并对 checkpoint/文件局部失败做降级处理。
 6. `console_service._fetch_checkpoint_values()` 复用 `web.gate_state.fetch_state_values()`；后者使用独立事件循环读取 checkpoint，Windows 下采取 Selector loop 规避主循环差异。新功能不应在请求链中再自行构建 graph 或重复读取同一个 checkpoint。
@@ -782,6 +784,8 @@ idle
 6. **删除原方案“成功后可选调用 `loadHistory(false)`”**，历史列表不是剪映同步的依赖。
 7. 不把全量内容写入 `window` 全局变量；若需要模块间消费，使用模块级状态或显式的只读事件，但事件应只暴露确实需要的 DTO，不附带服务端路径/异常。
 
+> **2026-12-21 追加修订**：页面实际实现改走 `POST /api/console/jianying-content/refresh` 启动作业 + `GET /api/console/jianying-content/refresh/{job_id}` 轮询进度 + `GET .../refresh/latest` 页面初始化恢复；旧 `POST /api/console/jianying-content/sync` 与 `syncJianyingContent` 路径保留兼容。按钮文案为「更新文字/花字/动画」，加载中文案为「计算中…」。左下方新增 `#jyComputePanel` 常驻状态面板，右侧 `#jianyingContentDetails` 可展开详情保留。详见 §14。
+
 #### 7.4 完整内容如何被用户看到
 
 原方案的“顶栏摘要 + `title` 详情 + 未来 `data-jianying-content` 节点”无法满足“当前界面看到最新文字内容”的完整含义。推荐 MVP：
@@ -811,7 +815,7 @@ idle
 测试项：
 
 1. 初始状态为 `idle`。
-2. 点击进入 `syncing`，按钮禁用、文案变为「同步中…」。
+2. 点击进入 `syncing`，按钮禁用、文案变为「计算中…」（原方案为「同步中…」，2026-12-21 追加修订）。
 3. syncing 再点击被忽略，不产生第二次 fetch。
 4. 200 + `status=ok` → success，摘要包含文字/花字/动画分项。
 5. 200 + `status=partial` → partial，warnings 数与具体失败区可见。
@@ -1116,9 +1120,343 @@ node --test web/tests/jianying_content_sync.test.mjs
 - [x] 已识别草稿 text material ID 与 spec subtitle_id 关联风险。
 - [x] 已明确本机缓存、实际剪映草稿、运行时 worker 数和时间单位等无法通过 GitHub 核实的信息。
 - [x] 已将原方案全部关键执行步骤映射到本重构文档。
-- [ ] 尚未修改项目代码、模板或任务草稿。
-- [ ] 尚未在项目 Python 环境执行 pytest/Node 测试。
-- [ ] 尚未在浏览器启动 7860 验证 UI。
+- [ ] 尚未修改项目代码、模板或任务草稿。（审查阶段状态；2026-12-21 追加需求实施见下方）
+- [ ] 尚未在项目 Python 环境执行 pytest/Node 测试。（审查阶段状态；追加需求已执行相关测试，但不覆盖真实剪映现场）
+- [ ] 尚未在浏览器启动 7860 验证 UI。（追加需求仍待真实浏览器手工验收）
 - [ ] 尚未访问真实 Windows 剪映缓存与实际草稿现场。
+- [x] （2026-12-21 追加）已完成按钮改名、左下方计算状态面板、分阶段作业接口与文件/资源去重代码实现（§14）。
+- [x] （2026-12-21 追加）已在本地夹具执行后端服务/API 单测与前端 Node 单测，全部通过（§14.7）。
+- [ ] （2026-12-21 追加）尚未在浏览器 7860 对真实任务做手工验收与深浅主题截图比对。
 
 **最终结论**：原方案可以作为需求起点，但应按本重构版修订后再实施。最高优先级是先复用任务上下文、确认真实草稿解析与 spec 关联模型，并明确页面上实际展示哪些数据；否则即使接口返回 200、按钮显示“同步成功”，也可能只是把资源池统计写入 JS 内存，无法证明当前任务文字与剪映实际装饰已正确同步。整个功能应始终保持只读，不与第17期花字/动画底层修复混为一项开发任务。
+
+---
+
+## 14. 追加需求（2026-12-21，已实施）：按钮改名与左下方「文字/花字/动画」计算进度面板
+
+> 本节为新追加需求及实际落地口径；与 §1–§13 冲突处，以本节为准。  
+> 追加需求原文：① 在截图左下方区域展示计算文字/花字/动画的进度、当前状态、成功/失败数量、异常提示和最终结果，方案需包含功能范围、交互流程、数据来源、文件筛选与去重、异常处理、结果展示和验证要点；② 按钮名字改名为「更新文字/花字/动画」；③ 更新到本文档；④ 按方案修改代码。  
+> 兼容约定：按钮元素 `id="btnSyncJianyingContent"`、状态区 `id="jianyingSyncStatus"`、右侧详情 `id="jianyingContentDetails"`、旧接口 `POST /api/console/jianying-content/sync` 与既有快照 DTO 白名单均保持不变；新增能力采用增量方式接入。
+
+### 14.0 落地结论对照表
+
+| 需求 | 落地实现 |
+|---|---|
+| 截图左下方区域展示进度/当前状态/成功失败数量/异常提示/最终结果 | 在 `#left` 列 `#history` 下方新增 `section#jyComputePanel`（左下方），通过 `getComputePanelView()` 渲染 10 个固定 DOM 节点；计算期间每 `600ms` 轮询作业进度，阶段推进时实时更新 |
+| 显示计算文字/花字/动画的进度 | 后端 `build_snapshot(..., progress_cb=...)` 在阶段边界上报 `stage_started`/`category_done`/`done`；进度 5%→10%→40%→45%→70%→75%→95%→100% 单调递增，三分类各自维护 `pending/running/ok/partial/failed/skipped` |
+| 当前状态 | 面板徽标（尚未计算/准备中/计算中/已完成/部分成功/失败）+ 阶段文案（如「计算花字 · 45%」）+ `#jyComputeCurrent` 当前状态行 |
+| 成功/失败数量 | 分类 chip 显示「成功 X / 失败 Y」+ 汇总行「成功 X · 失败 Y · 异常提示 Z 条」；计数口径见 §14.4.3 |
+| 异常提示 | 后端把 collectors 的 warning/status 转为结构化 `issues[{level,category,code,message}]`（固定中文文案、去重、不含路径），面板以 `[错误]/[警告]` 列表展示；无异常时显示「异常提示：无」 |
+| 最终结果 | 终态 `result_summary`（如「已完成 · 文字 N 条 · 花字 就绪 x/y · 动画 缓存可用 a/b」）显示在 `#jyComputeResult`；失败显示「计算失败：…」 |
+| 按钮改名为「更新文字/花字/动画」 | `JIANYING_SYNC_BUTTON_LABEL = "更新文字/花字/动画"`；`monitor.html` 按钮初始文案与 `title` 同步更新；计算中禁用并显示「计算中…」；`title` 仍明确「只读计算…不改草稿、不触发工作流」 |
+| 更新文档并保存 | 本节写入 `docs/第17期开发/第17期_WorkflowMonitor更新剪映内容按钮与同步流程_修复方案重构_20261221.md`，并在元信息、§0.3、§1.1 R1、§7.3、§8.1、§13 追加修订索引 |
+| 按方案修改代码 | 见 §14.8 文件改动清单；已补充后端/API/前端单测并通过（§14.7） |
+
+### 14.1 功能范围
+
+#### 14.1.1 本次范围（In Scope）
+
+1. **按钮显示文案改名**：顶栏 `h1` 后、`#threadInput` 前的按钮初始显示为「更新文字/花字/动画」；计算中禁用并显示「计算中…」；结束后恢复原文案。位置、尺寸、`.btn` 样式、`id` 不变，顶栏高度保持 `52px`。
+2. **左下方常驻计算状态面板**：位于左侧栏 `#left` 内、历史任务列表 `#history` 之下（对应截图左下方区域），不占用右侧节点区、不遮挡历史列表、不新增页级滚动。面板展示：
+   - 进度条（`role="progressbar"`，百分比 + `aria-valuetext`）；
+   - 当前状态与当前阶段（如「正在计算花字（资源池与缓存）…」）；
+   - 三个分类（文字/花字/动画）各自状态与成功/失败数量；
+   - 成功/失败汇总数量与异常提示条数；
+   - 异常提示列表（错误/警告分级）；
+   - 最终结果摘要与计算所属任务标识。
+3. **可观测的分阶段进度**：新增进程内后台作业表与轮询接口；点击按钮启动只读计算作业，前端每 `600ms` 轮询一次，阶段完成后实时刷新面板；页面刷新后通过 `latest` 接口恢复最近一次作业（运行中则接管轮询）。
+4. **计算口径结构化**：在服务层新增三分类汇总（`build_compute_view`）与进度回调（`progress_cb`），把原有一揽子快照拆成可观测的「准备 → 文字 → 花字 → 动画 → 完成」阶段；分类汇总只在进度事件与作业响应中暴露，不改变 `/sync` 快照 DTO。
+5. **文件筛选与去重**：显式落实草稿目录同路径去重、资源库行按身份去重、草稿已应用事实去重、警告去重（详见 §14.4）。
+6. **异常与降级展示**：任务不存在、存储不可用、草稿/资源库损坏、缓存未就绪、轮询失败、作业丢失等均转换为固定中文提示与面板状态；部分失败不覆盖上一次成功快照，按钮恢复可重试。
+7. **兼容与回归**：旧 `POST /api/console/jianying-content/sync`、`CONSOLE_API_PATHS.syncJianyingContent`、`applySyncResult` 保留；右侧可展开 `#jianyingContentDetails` 详情、顶栏 `#jianyingSyncStatus` 摘要继续工作；不重载页面、不重连 SSE、不调用 `loadHistory()`、不触发工作流。
+
+#### 14.1.2 明确不做（Out of Scope / 保持只读）
+
+- 不写入 `draft_content.json` / `draft_info.json` / `.autovideo_draft_build_spec.json` / `.autovideo_draft_mutations.jsonl`，不改动任何任务目录、manifest、checkpoint、事件流或运行记录。
+- 不修改 `templates/*.json`，不生成/重建资源库或兼容表，不读写剪映 `rp.db`，不下载/删除缓存。
+- 不启动、恢复、取消、重试、删除工作流；不调用 `console_service` 的写方法。
+- 不把「更新文字/花字/动画」与历史任务区的「刷新」混同；历史刷新仍只刷新任务列表。
+- 不改变顶栏 52px 高度、不重排现有控件顺序（`h1 → 按钮 → 状态区 → threadInput → chip → counts → meta → 链接 → 主题按钮`）、不改变右侧 `#nodes` 结构。
+- 不承诺跨进程作业互斥：作业表与单飞锁为**单 Python 进程内存口径**（与 CSRF token、活跃进程表一致）；多 worker 部署时每个 worker 各自持有作业表，需 sticky 或单 worker 才能命中同一作业（与当前 7860 单进程运行方式一致）。
+
+### 14.2 交互流程
+
+#### 14.2.1 状态机
+
+```text
+面板空闲(idle: 尚未计算)
+   │ 点击「更新文字/花字/动画」
+   ▼
+前端 phase=syncing / inFlight=true，按钮禁用显示「计算中…」，面板徽标「准备中」
+   │ POST /api/console/jianying-content/refresh   (同源+CSRF; body={"thread_id": ...})
+   ├─ 202 → 记录 job_id，进入轮询(600ms)
+   │        │ GET /refresh/{job_id}
+   │        │ ├─ running/queued → 更新面板：徽标「计算中」、百分比、阶段、当前状态、分类状态/计数
+   │        │ ├─ completed → 徽标「已完成」、100%、三分类结果、成功/失败汇总、异常提示、最终结果
+   │        │ ├─ partial   → 徽标「部分成功」、同上 + 未生成/不完整原因
+   │        │ └─ failed    → 徽标「失败」、保留上一次成功快照、显示异常与「计算失败：原因」，按钮恢复可重试
+   │        └─ 终态返回时若当前选择已变化 → 不覆盖当前显示，按 thread_id 缓存并提示
+   ├─ 400/403/409/500/网络错误 → phase=error，面板显示失败原因，按钮恢复
+   └─ 轮询失败：连续 3 次内按 1.5s 退避重试，显示「进度查询失败，正在重试…」；超限转 error
+```
+
+- **前端单飞**：`beginSync()` 在 `phase==="syncing"` 或 `inFlight` 时返回 `shouldFetch=false`，重复点击不产生第二次请求。
+- **后端同任务幂等接管**：同一 `thread_id` 已有运行中作业时，`POST /refresh` 返回 `202` 且复用现有 `job_id`，字段 `already_running=true`；不同 `thread_id` 返回 `409 {"detail":"已有其它任务的计算正在进行，请稍后再试"}`。
+- **轮询代次**：页面维护 `jianyingPollSeq`；重新点击、页面恢复或发现作业丢失时旧 `setTimeout` 回调因代次不匹配自动失效，避免旧响应写回。
+- **任务选择**：沿用 §7.2 的优先级（输入框 trim → `liveThreadId` → URL `thread_id` → `null` 全局资源池）；点击时冻结 `requestedThreadId`，响应/终态返回时与当前选择比较。
+- **页面初始化恢复**：加载页面后异步请求 `GET /refresh/latest`；有运行中作业则恢复禁用态与轮询；终态且任务与当前选择一致则恢复快照、摘要与面板结果；任务不一致只在面板显示上次结果并提示「上次计算属于任务 A；当前选择任务 B，未覆盖当前显示」；请求失败静默保持空闲，不阻塞页面。
+- **完成后**：更新 `jianyingSyncState.snapshot`（右侧详情可见）、顶栏摘要、按钮恢复；不调用 `loadHistory()`、不重连 SSE、不刷新页面。
+
+#### 14.2.2 阶段与进度模型
+
+| 顺序 | stage | 进度百分比 | 阶段文案 | 触发点 | 分类状态更新 |
+|---|---|---|---|---|---|
+| 1 | `prepare` | 5% | 准备中 | 作业启动，读取任务上下文（history/console record → checkpoint → manifest 回退） | 三分类保持 `pending`（等待中） |
+| 2 | `text` | 10% → 40% | 计算文字 | 解析中/英草稿与 spec、匹配字幕、开场标题 | 文字 `running` → 输出 `category_done` → `ok/partial/failed/skipped` |
+| 3 | `flowers` | 45% → 70% | 计算花字 | 读取花字/气泡资源库、缓存与兼容表、草稿引用事实 | 花字 `running` → `category_done` |
+| 4 | `animations` | 75% → 95% | 计算动画 | 读取动画资源库 intro/loop/outro、缓存与兼容表、Hook 候选、草稿引用 | 动画 `running` → `category_done` |
+| 5 | `done` | 100% | 完成 | 汇总 `build_compute_view()`，写入终态 | 作业 `completed` 或 `partial` |
+
+- 进度**单调不减**（服务层上报 + 作业层 `max` 保护）；失败时保留失败时所处阶段的百分比（不回退、不强拉 100%），徽标与最终结果明确显示「失败/计算失败：原因」。
+- 阶段失败分类规则：正在运行的分类置 `failed`；尚未开始的 `pending` 分类统一置 `skipped`（已跳过），不伪装成进行中；已完成分类保留结果；系统级失败（如任务不存在发生在准备阶段）追加 `category="system"` 的错误 issue，且失败数量至少记 1。
+
+#### 14.2.3 作业与接口契约
+
+| 方法 | 路径 | 门禁 | 请求体 | 成功响应 | 主要错误 |
+|---|---|---|---|---|---|
+| POST | `/api/console/jianying-content/refresh` | 同源 + CSRF + `thread_id` 形状校验 | `{"thread_id": string|null}`（可省略；空/空白/null → 全局资源池） | `202` 作业快照（含 `ok/job_id/thread_id/status/stage/stage_label/percent/current_text/categories/success_count/failure_count/issues/issue_count/result_summary/snapshot/error/started_at/finished_at/already_running`） | `400` 请求体非法 / `403` 跨源或 CSRF / `409` 其它任务作业进行中 / `500` 内部错误 |
+| GET | `/api/console/jianying-content/refresh/{job_id}` | 同源 | — | `200` 作业快照（同上，含 `ok=true`） | `404` `{"detail":"计算任务不存在或已过期"}` |
+| GET | `/api/console/jianying-content/refresh/latest` | 同源 | — | `200` `{"ok":true,"job": 作业快照或 null}` | — |
+| POST | `/api/console/jianying-content/sync`（保留兼容） | 同源 + CSRF | 同左 | `200` 原快照 DTO（键集合保持不变，不含 `compute`） | 原契约不变：`400/403/404/503/500` |
+
+作业对象关键字段：
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `job_id` | string(32 hex) | 进程内唯一作业 ID |
+| `thread_id` | string\|null | 本次计算任务；null 表示仅全局资源池 |
+| `status` | `queued/running/completed/partial/failed` | 业务终态为 `completed/partial/failed` |
+| `stage` / `stage_label` | string | 当前阶段键 / 中文名（准备中/计算文字/计算花字/计算动画/完成/失败） |
+| `percent` | int 0..100 | 进度百分比，单调不减 |
+| `current_text` | string | 当前状态文案（面板 `#jyComputeCurrent` 数据源） |
+| `categories` | object（键顺序 `text/flowers/animations`） | 每个分类含 `key,label,status,raw_status,success_count,failure_count,issue_count,issues,summary` |
+| `success_count` / `failure_count` | int | 三分类成功/失败计数之和；失败作业无分类运行时至少为 1 |
+| `issues` / `issue_count` | list / int | 顶层去重后的异常提示（`level=error/warning`、`category`、`code`、`message`） |
+| `result_summary` | string | 最终结果摘要；失败为 `计算失败：固定中文原因` |
+| `snapshot` | object\|null | 终态成功/部分成功时为原只读快照；失败或运行中为 null |
+| `error` | object\|null | 失败时 `{"status_code": 400/403/404/409/503/500, "message": 固定中文文案}` |
+| `started_at` / `finished_at` | ISO 时间字符串 | 作业起止时间 |
+| `already_running` | bool | 仅 POST `/refresh` 响应携带；同任务接管时为 true |
+
+- 作业保留最近 `MAX_JOBS=20` 个（运行中作业不淘汰）；进程重启或淘汰后轮询返回 404，前端提示「计算状态已丢失（服务可能已重启），请重新点击」。
+- 错误响应只暴露固定中文文案，不回显原始异常、堆栈、SQL、路径或服务端 `detail`。
+
+### 14.3 数据来源
+
+> 所有数据均为**只读读取**；计算结果仅存在于内存与 HTTP 响应，不写回任何文件。
+
+| 分类/环节 | 数据来源 | 具体文件/接口 | 说明 |
+|---|---|---|---|
+| 任务上下文 | 任务记录 + checkpoint + manifest 回退 | `outputs/<thread_id>/console_run.json`；history catalog（启用时）；`console_service._fetch_checkpoint_values()`（每次快照只调用一次）；`outputs/<thread_id>/manifest.json`（仅 checkpoint 不可读时回退）；`draft_path` / `draft_dir_en_branch` | 不扫描 `outputs/` 猜任务；路径必须位于允许的草稿根内，越界/符号链接逃逸拒绝并转 400；`manifest_fallback_used` / `checkpoint_unreadable` 进入异常提示 |
+| 文字 | 真实草稿优先，spec 补充计划元信息 | 中/英分支 `draft_content.json`、`.autovideo_draft_build_spec.json`；开场标题轨（`opening_title`） | 逐轨/逐段解析文本素材，按「轨道 + 时间范围 + 规范化文本」建立关联；无法唯一匹配报 unmatched/ambiguous，不按索引猜测；草稿损坏时按 §3/§5 规则回退 spec 文本；截断上限 `MAX_TEXT_CHARS/MAX_TEXT_ITEMS_PER_BRANCH` |
+| 花字 | 资源库 + 本机缓存 + 兼容表 + 草稿实际引用 | `templates/text_flower_resource_library.json`、`templates/text_bubble_resource_library.json`；`JIANYING_ARTIST_EFFECT_CACHE_ROOT/<effect_id>/<md5>` 及缓存清单 SHA-256；`templates/sdk_resource_compatibility.json`；草稿 `materials.effects` + segment `extra_material_refs` + spec `text_decorations` | 状态层级拆分：`cache_ready`（缓存就绪）/`compiler_eligible`（SDK 可编译）/`draft_applied`（本次草稿实际应用）/`consistency`（effectStyle 一致性）；`ready` 不等同于「已生效」 |
+| 动画 | 资源库 + 本机缓存 + 兼容表 + 草稿实际引用 + Hook 候选 | `templates/text_resource_library.json`（`intro/loop/outro`）；`JIANYING_CACHE_ROOT/<effect_id>/<md5>`；`templates/sdk_resource_compatibility.json`；草稿 `materials.material_animations` + `extra_material_refs`；`jy_common/hook_title.py` 的 `HOOK_ANIMATION_CANDIDATES` | intro 池选择仅 VIP；`verified` 与 `sdk_compatible` 分列；Hook 标题轨单独输出 `opening_title_animation`，不混入 intro 池 |
+| 配置 | 进程启动加载 | `config.*`（`JIANYING_DRAFT_ROOT`、`CONSOLE_OUTPUTS_ROOT`、缓存根、花字开关/池模式、动画池模式等） | 与既有快照一致：修改环境变量后需重启服务（`meta.config_note`）；作业不重新加载配置 |
+| 汇总 | 纯函数派生 | `web/jianying_content_service.py::build_compute_view(snapshot)` | 输入为最终快照，输出三分类块、成功/失败总数、去重 issues、最终结果摘要；不包含本机路径；`progress_cb` 事件中的分类块是独立 JSON 副本 |
+| 日志/脱敏 | 固定映射 | `web/jianying_content_jobs.py::_ERROR_MESSAGES` / `_map_error()` | 异常仅映射为 `400/403/404/409/503/500` 固定中文；不以日志或响应暴露原始异常文本/绝对路径/堆栈 |
+
+### 14.4 文件筛选与去重
+
+#### 14.4.1 文件筛选规则（白名单）
+
+| 范围 | 读取的文件（白名单） | 明确忽略/不读取 |
+|---|---|---|
+| 任务定位 | `outputs/<thread_id>/console_run.json`、history catalog 记录、checkpoint `draft_path`/`draft_dir_en_branch`、任务目录下 `manifest.json`（仅回退） | 不遍历 `outputs/` 根目录猜任务；不读取其它任务目录；不读取任务目录其余文件 |
+| 文字（每分支） | 草稿目录下 `draft_content.json`、`.autovideo_draft_build_spec.json` | `draft_info.json`（旧格式）、`.autovideo_draft_mutations.jsonl`、备份文件、日志、临时文件、缩略图/媒体资源、任何其它文件 |
+| 花字 | `templates/text_flower_resource_library.json`、`templates/text_bubble_resource_library.json`、`templates/sdk_resource_compatibility.json`、草稿内 `materials.effects` 与 text segment 引用 | 不读取模板目录下其它 JSON；不枚举缓存目录内文件清单（仅按 `effect_id+md5` 检查目录存在性与 manifest SHA-256）；不读 `rp.db` |
+| 动画 | `templates/text_resource_library.json`（`intro/loop/outro`）、`templates/sdk_resource_compatibility.json`、草稿内 `material_animations` 与引用、`HOOK_ANIMATION_CANDIDATES` 常量 | 同上；不枚举缓存目录其它文件；不读 `rp.db` |
+
+- 资源库 JSON 读取带**稳定读取**策略（同一次快照内对同一路径最多读取一次：先读文件状态/内容，再校验未在读取期间发生变化；发生变化记录 `draft_changed_during_sync`/`spec_changed_during_sync` 警告）。
+- 资源库不可读/结构异常时只降级对应分类（`unavailable`/`partial`），不阻断其它分类；异常提示中给出固定原因。
+
+#### 14.4.2 去重规则（已实现）
+
+| 编号 | 场景 | 去重/处理规则 | 告警/计数影响 |
+|---|---|---|---|
+| D1 | 同一草稿目录同时被 `draft_path`（zh）与 `draft_dir_en_branch`（en）指向 | `Path.resolve()` 相同 → 只解析一次（以 zh 为准）；en 置 `status=not_present`、`source=none`、`items=[]` | 追加 `en:draft_dir_duplicate_of_zh`；文字成功/失败数量、花字/动画草稿应用事实均不重复累计 |
+| D2 | 花字资源库重复行 | 按 `(effect_id, md5)` 去重，保留首次出现行 | `flower_library_duplicate_row`（warning） |
+| D3 | 气泡资源库重复行 | 按 `(effect_id, resource_id)` 去重，保留首次出现行 | `bubble_library_duplicate_row`（warning） |
+| D4 | 动画资源库 `intro/loop/outro` 重复行 | 各分区按 `(effect_id, md5)` 去重，保留首次出现行 | `text_animation_library_duplicate_row`（warning） |
+| D5 | Hook 候选动画重复 | 按 `effect_id` 去重 | 仅保留首个候选，不重复计入候选总数 |
+| D6 | 草稿已应用花字事实（zh+en 合并） | 按 `(language, material_id, effect_id, resource_id, md5, draft_applied)` 去重 | 已应用计数与一致性告警不重复 |
+| D7 | 草稿已应用动画事实（zh+en 合并） | 按 `(language, material_id, entry_id, effect_id, resource_id, md5, type, draft_applied)` 去重 | 同上 |
+| D8 | 草稿已应用开场标题动画（zh+en 合并） | 按 `(language, material_id, entry_id, effect_id, resource_id, md5)` 去重 | 同上 |
+| D9 | 孤立素材 `orphan_materials`（花字/气泡/动画） | 花字/气泡按 `(language, material_id, effect_id, resource_id)`；动画按 `(language, material_id, entry_id, effect_id, resource_id)` 去重 | 孤立素材告警计数去重 |
+| D10 | `warnings` 去重 | `_dedupe()` 保持首次出现顺序；顶层超过 `MAX_WARNINGS` 截断并追加 `warnings_truncated` | 异常提示 issue 亦按 `(category, code, message)` 去重 |
+| D11 | 重复文本条目 | **不丢弃**：同一轨内重复文本/同时间重复字幕是草稿事实，匹配歧义必须显式报告，不能静默合并或按索引猜测 | 匹配状态 `ambiguous` 计入失败数与异常提示 |
+| D12 | 作业表淘汰 | 仅保留最近 `MAX_JOBS=20` 个终态作业；运行中作业永不淘汰；前端轮询代次使旧轮询失效 | 被淘汰或进程重启后 `GET /refresh/{id}` 返回 404 |
+| D13 | 缓存清单 | 每个资源按 `effect_id+md5` 只检查一次；不重复读取同一缓存目录 | 结果写入该资源条目状态，不产生重复 issue（同 code 去重） |
+
+#### 14.4.3 成功/失败计数口径（与面板和 `result_summary` 一致）
+
+> 说明：面板中的「失败」是**计算/可用性口径**（解析失败、歧义、缓存未就绪、资源库不可读等），不等同于程序抛出异常；程序级失败由作业 `status=failed` 与 `error` 表达。
+
+| 分类 | 成功数 `success_count` | 失败数 `failure_count` | 分类 `summary` 展示项 |
+|---|---|---|---|
+| 文字 | 成功解析且非歧义的文本条目数（`content_status=="ok"` 或 `source=="spec_fallback"` 且 `match_status!="ambiguous"`） | 解析失败条目数（内容不可解析/非法）+ 歧义条目数；`unavailable` 且无条目的分支额外 +1 | 共 N 条 · 中文 a 条 · 英文 b 条 · 未匹配 k 条 · 来源 source；无任务时「未选择任务（仅全局资源池）」 |
+| 花字 | `cache_ready=true` 的资源条目数 | 启用但未就绪条目数（`pool_size - ready - disabled`）；资源库不可读时 `failure_count=max(1,pool_size)`、`success_count=0` | 资源池 N 条 · 就绪 r · 可编译 c · 草稿已应用 a · 停用 d（有停用才显示） |
+| 动画 | `cache_available_count`（intro 池本机缓存可用条数） | `intro_pool_size - cache_available_count`；资源库不可读时 `failure_count=max(1,intro_pool_size)`、`success_count=0` | intro 池 N 条 · 缓存可用 a · verified v · SDK 兼容 s · 草稿已应用 p · Hook 候选可用 h/H |
+| 作业汇总 | 三分类 `success_count` 之和 | 三分类 `failure_count` 之和；作业失败且为系统级失败（无运行中分类）时至少为 1 | `result_summary`：已完成/部分成功/仅更新全局资源池/计算失败：原因 |
+
+`issues` 生成规则：每个分类从 collector `warnings`、分支 `draft_status/spec_status`、歧义/未匹配、缓存未就绪、孤立素材、草稿引用不一致、选择预览降级等生成固定中文；`error` 级用于资源库/草稿不可读、结构异常、collector 异常、作业失败；其余为 `warning` 级。示例：`flowers_cache_unavailable`（N 条启用花字本机缓存未就绪）、`animation_cache_unavailable`（N 条 intro 动画本机缓存不可用）、`flower_library_duplicate_row`、`en:draft_dir_duplicate_of_zh`、`compute_failed` 等。
+
+### 14.5 异常处理
+
+| 场景 | 后端行为 | 前端表现 |
+|---|---|---|
+| 跨源 / 缺少或错误 CSRF（POST） | `403`；不启动作业 | 面板失败：`来源或 CSRF 校验失败，请刷新页面后重试`；按钮恢复可重试 |
+| 请求体非 JSON 对象 / 多余字段 / `thread_id` 形状非法 | `400`，不启动作业，不回显原始输入 | 面板失败：`请求参数不合法` |
+| 不同 `thread_id` 已有运行中作业 | `409 {"detail":"已有其它任务的计算正在进行，请稍后再试"}` | 面板失败并显示该提示；按钮恢复 |
+| 同一 `thread_id` 已有运行中作业 | `202` 复用现有 `job_id`，`already_running=true` | 接管轮询继续展示进度 |
+| 任务不存在（准备阶段 `ConsoleLaunchError 404`） | 作业 `failed`，`error={404,"任务不存在"}`，三分类 `skipped`，系统级错误 issue，`failure_count>=1`，`result_summary="计算失败：任务不存在"` | 徽标「失败」、当前状态「计算失败：任务不存在」、异常提示 `[错误] 任务不存在`、最终结果「计算失败：任务不存在」；旧的详情快照保留 |
+| history 存储不可用 / checkpoint 不可读且无 manifest 回退（503） | 作业 `failed`，固定文案「服务暂不可用（数据库/存储不可读）」；不泄露 DB/路径信息 | 同上，显示固定文案 |
+| 单分类 collector 异常 / 资源库不可读 / 结构异常 | 该分类独立降级（`unavailable`/`partial`），其它分类继续；异常 issue 为 `error/warning`；作业终态 `partial`（快照部分可用） | 面板徽标「部分成功」、对应分类 chip「失败/部分成功」、异常提示列出原因、最终结果以「部分成功」开头 |
+| 草稿 JSON 损坏 / spec 损坏 / 语言不匹配 / 读取期间变更 | 按既有规则回退 spec 或部分降级；分支级 warning/error issue | 异常提示列出中文原因；文字分类状态「部分成功/失败」 |
+| 缓存未就绪 / 草稿引用不一致 / 孤立素材 | 不阻断计算，汇总为 warning issue（同 code 去重） | 异常提示列表展示（如「N 条 intro 动画本机缓存不可用」） |
+| 前轮询网络错误/非 404 失败 | 后端作业继续运行不受影响 | 面板当前状态显示「进度查询失败，正在重试…」，1.5s 退避重试，连续 3 次失败转 `error`；期间保持已有进度/快照 |
+| 轮询 404（作业被淘汰/服务重启） | `404 {"detail":"计算任务不存在或已过期"}` | 前端提示「计算状态已丢失（服务可能已重启），请重新点击」；按钮恢复 |
+| 响应不是 JSON / 缺少 `job_id` / 快照非法 | — | 归一化为失败「响应格式异常」，不覆盖旧快照 |
+| 终态返回时已切换任务 | 作业仍按请求线程计算完成 | 不覆盖当前显示；按 `thread_id` 缓存快照，面板提示「任务 A 计算完成；当前已选择任务 B，未覆盖当前显示」；面板回到空闲但保留提示 |
+| 页面初始化 `latest` 请求失败 | — | 静默保持空闲态，不阻塞页面；用户仍可点击按钮重新计算 |
+| 作业失败/请求失败后重试 | 新作业使用新 `job_id`；旧作业终态保留供 `latest` 查询 | 按钮恢复「更新文字/花字/动画」；保留上一次成功快照与右侧详情，不把失败结果写成新快照 |
+| 前端注入安全 | DTO 仅返回固定文案与受控字段 | 面板全部动态文本经 `escapeHtml()` 输出，不拼接未转义 HTML；不把全量内容写入 `window` |
+
+### 14.6 结果展示（左下方计算状态面板）
+
+#### 14.6.1 位置与布局
+
+- DOM 位置：`<div id="left">` 内、`<div id="history">…</div>` 之后、`</div>`（`#left` 结束）之前，即截图左下方区域。
+- 布局：`#left` 保持纵向 flex；`#history` 继续 `flex:1 1 auto; min-height:0`；`#jyComputePanel` 为 `flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px; max-height:220px; overflow:auto`，不改变顶栏 `52px` 与右侧 `#nodes`。
+- 默认空闲态只显示标题 + 徽标「尚未计算」+ 一行引导提示，占用高度小；计算开始后展开进度条与结果区；终态保留结果直至下一次计算或页面刷新恢复。
+
+#### 14.6.2 DOM 契约
+
+| 元素 ID / 选择器 | 角色/属性 | 用途 |
+|---|---|---|
+| `section#jyComputePanel` | `aria-label="文字/花字/动画计算状态"` | 左下方计算状态面板容器 |
+| `h2` | 面板标题 | 「文字/花字/动画计算」 |
+| `#jyComputeBadge.st` | `role="status" aria-live="polite"` | 状态徽标：尚未计算 / 准备中 / 计算中 / 已完成 / 部分成功 / 失败（类 `jy-run/jy-ok/jy-warn/jy-err`） |
+| `#jyComputeStage.hint` | 文本 | 阶段与百分比（如「计算花字 · 45%」）；终态清空 |
+| `#jyComputeProgress.jy-progress` | `role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow aria-valuetext`，初始 `hidden` | 进度条轨道；`#jyComputeBar.jy-bar` 宽度按百分比更新 |
+| `#jyComputeCurrent.jy-line` | 文本，初始 `hidden` | 当前状态：如「当前状态：正在计算文字（草稿与 spec）…」 |
+| `#jyComputeCategories.jy-cats` | 文本/HTML，初始 `hidden` | 三分类 chip：`文字 成功 · 成功 X / 失败 Y` 等，`title` 展示分类摘要与异常条数 |
+| `#jyComputeCounts.jy-line` | 文本，初始 `hidden` | 「成功 X · 失败 Y · 异常提示 Z 条 · 任务 xxx / 仅全局资源池」 |
+| `#jyComputeIssues.jy-issues` | `ul`，初始 `hidden` | 异常提示列表：`[错误]/[警告] 文案`；无异常显示「异常提示：无」 |
+| `#jyComputeResult.jy-result` | 文本，初始 `hidden` | 「最终结果：<result_summary>」 |
+| `#jyComputeHint.hint` | 文本 | 空闲引导；终态任务不一致或旧响应未覆盖时展示提示文案 |
+
+#### 14.6.3 展示状态与文案示例
+
+| 阶段 | 徽标 | 进度条 | 当前状态 | 分类 chips | 计数行 | 异常提示 | 最终结果 |
+|---|---|---|---|---|---|---|---|
+| 空闲 | 尚未计算（灰） | 隐藏 | 隐藏 | 隐藏 | 隐藏 | 隐藏 | 隐藏；提示「点击顶部「更新文字/花字/动画」只读计算当前任务的文字、花字与动画状态。」 |
+| 准备中 | 准备中（蓝） | 5% | 正在读取任务上下文… | 文字 等待中 · 成功 0 / 失败 0；花字 等待中；动画 等待中 | 成功 0 · 失败 0 · 异常提示 0 条 · 任务 A | 隐藏（无） | — |
+| 计算中（文字完成/花字进行） | 计算中（蓝） | 45% | 当前状态：正在计算花字（资源池与缓存）… | 文字 成功 · 成功 2 / 失败 0；花字 计算中；动画 等待中 | 成功 2 · 失败 0 · 异常提示 0 条 · 任务 A | 已有条数实时显示 | — |
+| 已完成 | 已完成（绿） | 100% | 计算完成 | 三分类「成功」及各自成功/失败数量 | 成功 X · 失败 Y · 异常提示 Z 条 · 任务 A | 列出 warning/error 或「异常提示：无」 | 最终结果：已完成 · 文字 N 条 · 花字 就绪 x/y · 动画 缓存可用 a/b |
+| 部分成功 | 部分成功（黄） | 100% | 计算完成（部分成功） | 部分分类「部分成功/失败」 | 同上有计数 | 列出原因（如英文草稿未生成、资源库不可读） | 最终结果：部分成功 · 文字 N 条 · … · 异常/警告 Z 条 |
+| 失败 | 失败（红） | 保留失败时百分比（失败条红色） | 计算失败：任务不存在 | 当前运行分类「失败」，未开始「已跳过」，已完成保留 | 成功 0 · 失败 1 · 异常提示 1 条 · 任务 A | `[错误] 任务不存在` 等 | 最终结果：计算失败：任务不存在；上次成功快照仍在右侧详情/顶栏保留 |
+| 无任务（全局资源池） | 已完成/部分成功 | 100% | 计算完成 | 文字 已跳过；花字/动画 成功/部分成功 | 计数 · 仅全局资源池 | 如有 | 最终结果：仅更新全局资源池 · 花字 就绪 x/y · 动画 缓存可用 a/b |
+
+#### 14.6.4 视觉语义与主题
+
+| 语义 | 类名 | 颜色变量（双主题） |
+|---|---|---|
+| 进行中/等待 | `jy-run` / `jy-cat-running` | `--st-run`、`--chip-run-text` |
+| 成功/完成 | `jy-ok` / `jy-cat-ok` | `--st-done`、`--chip-done-text` |
+| 部分成功/警告 | `jy-warn` / `jy-cat-partial` | `--st-wait`、`--chip-wait-text` |
+| 失败/错误 | `jy-err` / `jy-cat-failed` | `--st-fail`、`--chip-fail-text`、`--err-text` |
+| 弱化文本/轨道 | `.jy-line` / `.jy-progress` | `--muted`、`--border`、`--chip-bg` |
+
+- 不新增写死色值；进度条高度 6px、圆角 999px；分类 chips 横向 wrap；异常列表 `max-height:72px` 内部滚动；面板整体 `max-height:220px` 内部滚动，不挤压历史列表到不可用。
+- 与既有信息分工：顶栏 `#jianyingSyncStatus` 保持**单行摘要**（计算中为「当前状态 · 百分比」，终态为 `computeSummary` 摘要或失败文案）；左下方 `#jyComputePanel` 展示**结构化进度、成功/失败数量、异常提示与最终结果**；右侧 `#jianyingContentDetails`（默认折叠、限高滚动）保留完整快照明细（文字/花字/动画分项）。三者共享同一 `jianyingSyncState`，不重复发请求。
+- 无障碍：徽标 `role="status" aria-live="polite"`；进度条 `role="progressbar"` 附带数值文本；按钮 `aria-busy` 反映是否计算中；异常提示用列表项文本（非仅颜色区分）。
+- 前端纯逻辑（可 Node 单测，`web/static/jianying_content_sync.mjs`）：`applyRefreshStarted`、`applyJobSnapshot`、`applySyncFailure`、`restoreJobState`、`isJobTerminal`、`getComputePanelView`、`getSyncButtonView`、`JIANYING_JOB_POLL_MS/JIANYING_JOB_TERMINAL_STATUSES/JIANYING_CATEGORY_ORDER` 等；页面只负责请求、轮询 `setTimeout` 与 DOM 渲染。
+
+### 14.7 验证要点
+
+#### 14.7.1 自动化测试（本地夹具，已执行通过）
+
+命令（仓库根）：
+
+```powershell
+.\.venv\Scripts\python.exe -m pytest tests/unit/test_jianying_content_sync_service.py tests/unit/test_api_jianying_content_sync.py -q
+node --test web/tests/jianying_content_sync.test.mjs
+```
+
+覆盖要点：
+
+1. **服务层新增（`TestComputeProgressAndDedupe`，5 项）**：
+   - 进度回调事件顺序 `prepare → text → flowers → animations → done`；百分比单调递增（5→40→70→95→100）；三分类 block 含 `key/label/status/success_count/failure_count/issues/summary`；事件与汇总不含本机路径；`build_snapshot` 返回键集合不变（无 `compute` 键）；
+   - 进度回调抛异常不影响快照计算；
+   - zh/en 指向同一草稿目录只读一次：en 置 `not_present`、仅中文 1 条、`en:draft_dir_duplicate_of_zh` 进入 warnings 与 issues；
+   - 花字/动画资源库重复行去重：池大小不膨胀、`flower_library_duplicate_row` / `text_animation_library_duplicate_row` 告警；
+   - 花字资源库不可读：分类 `failed`、`success=0/failure=1`、`flower_library_unavailable` 为 error issue、无任务总结果为「仅更新全局资源池…」。
+2. **API 层新增（`TestRefreshJobApi`，7 项）**：
+   - 门禁：跨源 403、缺 CSRF 403、坏 JSON/非对象/多余字段/非法 `thread_id` 400（不回显输入）；
+   - 正常任务：`POST /refresh` 202 → 轮询到 `completed`（`percent=100`、`stage=done`、三分类字段完整、成功/失败总数一致、`completed` 终态含快照）；响应无绝对路径/堆栈/盘符；`latest` 返回最近作业；未知 `job_id` 404；
+   - 任务不存在：作业 `failed`、固定 `error={404,"任务不存在"}`、三分类 `skipped`、`failure_count=1`、系统级 error issue、`result_summary="计算失败：任务不存在"`、不泄露路径；
+   - 无 `thread_id`：全局资源池作业 `partial`、文字 `skipped`、花字/动画可评估、结果以「仅更新全局资源池」开头；
+   - 单飞：同 `thread_id` 第二次 POST 返回同一 `job_id` 且 `already_running=true`；不同 `thread_id` 返回 409；释放后作业正常完成；
+   - 无作业时 `latest` 返回 `{"ok":true,"job":null}`；
+   - 作业全程不调用任何 `console_service` 工作流写方法（`start_run/resume_run/cancel_run/attach_run/delete_run/prepare_run/qa_recheck_run` 被 monkeypatch 为断言失败）。
+3. **前端 Node 单测（18 项，全部通过）**：
+   - 按钮初始文案「更新文字/花字/动画」；计算中文案「计算中…」且禁用；重复点击不重复请求；
+   - `thread_id` 优先级、`buildSyncPayload` 契约；
+   - 旧单次 `/sync` 的 `applySyncResult` 成功/部分成功/无任务摘要/失败保留旧快照/切换任务不覆盖/响应非法归一化全部保留；
+   - 作业流程：`applyRefreshStarted` → `applyJobSnapshot` 运行中更新百分比/阶段/分类状态/当前状态；完成写入快照与摘要、面板展示成功/失败数量/异常提示/最终结果；部分成功 → `partial`；失败作业 → `error` 且保留旧快照、面板徽标失败并显示异常；终态切换任务不覆盖并缓存；`restoreJobState` 运行中恢复轮询/终态匹配恢复/不匹配仅面板展示；空闲与请求失败态面板视图；
+   - `CONSOLE_API_PATHS` 含 `refreshJianyingContent`/`refreshJianyingContentLatest`/`refreshJianyingContentStatus(jobId)`；
+   - 纯逻辑模块无 `EventSource`/`location.reload` 依赖；
+   - `monitor.html` 静态契约：按钮位于 `h1` 后、`threadInput` 前且无旧文案；`#jyComputePanel` 位于 `#left` 内、`#history` 后、`#nodes` 前；徽标/进度条/当前状态/分类/计数/异常/结果/提示节点齐全；面板限高滚动、复用主题变量；右侧详情默认隐藏且限高滚动；窄屏规则与顶栏 52px 保持；计算逻辑块不包含 `location.reload`/`EventSource`/`loadHistory(`/`subscribe(`，并调用新作业接口与 `getComputePanelView`/`scheduleJianyingPoll`/`isJobTerminal`/`restoreJobState`。
+
+#### 14.7.2 手工验收要点（待在 7860 服务与真实任务现场执行）
+
+1. 打开 `http://127.0.0.1:7860/`：顶栏按钮显示「更新文字/花字/动画」、位置/尺寸不变；左下方历史列表下出现计算状态面板（空闲态占位紧凑）；深/浅主题均正常。
+2. 点击按钮：按钮立即禁用并显示「计算中…」；左下方徽标从「准备中」→「计算中」推进，进度条与阶段/当前状态更新，三分类依次「等待中」→「计算中」→「成功/部分成功/失败」；成功后显示成功/失败数量、异常提示与最终结果；右侧详情展开内容与旧版一致。
+3. 连续快速点击/同一任务双开：只发一次启动请求（或接管已有 job）；不同任务同时点击第二个页面出现 409 提示且可重试。
+4. 切换 `threadInput` 后等待旧作业终态返回：当前任务详情/摘要不被旧结果覆盖，面板提示未覆盖；重新点击计算新任务正常。
+5. 刷新页面：若最近作业运行中则恢复禁用与轮询；若终态且任务一致则恢复面板与详情；若任务不一致则只在面板显示上次结果与提示。
+6. 异常路径：输入不存在任务 → 面板失败「任务不存在」且旧详情保留；断网/停服务轮询 → 先显示重试后失败；重启服务后轮询 → 提示状态已丢失可重新点击；临时把花字/动画资源库改坏（测试环境）→ 对应分类失败/部分成功并展示异常提示，另一分类仍正常。
+7. 回归：历史刷新/订阅/断开/创建任务/节点图/主题切换不回归；计算前后对草稿目录、spec、`templates/*.json` 做 SHA-256 或修改时间对比无变化；SSE 事件数/游标不变；页面无 reload。
+8. 响应式：1440/1280/1024/768 宽度下顶栏无溢出、面板无横向滚动、异常/结果文本换行正常；异常提示超长时内部滚动。
+9. 真实缓存样本：选择含「火焰燃烧花字」与已缓存动画的任务，核对花字就绪数、动画缓存可用数、草稿已应用数与实际本机缓存一致。
+
+#### 14.7.3 已知边界
+
+- 真实 Windows 剪映缓存与任务草稿现场未在本次自动化验证中访问；`tests` 使用 `tmp_path` 夹具模拟输出目录、模板、缓存与兼容表。
+- 浏览器 7860 的视觉/交互验收、深浅主题截图比对尚待执行。
+- 作业表为进程内内存；多 worker 部署、服务重启后进度丢失（已按 404 可重试处理）。
+- 缓存未就绪等「失败」计数代表资源本机不可用，不代表服务异常。
+
+### 14.8 文件改动清单（2026-12-21 追加）
+
+| 文件 | 改动类型 | 说明 |
+|---|---|---|
+| `web/jianying_content_service.py` | 修改 | 新增 `_dedupe_rows/_dedupe_fact_rows`、D1–D13 去重逻辑；新增 `_text_category_block/_flower_category_block/_animation_category_block/build_compute_view`；`build_snapshot(..., progress_cb=None)` 分阶段上报事件；保持快照 DTO 键集合不变 |
+| `web/jianying_content_jobs.py` | 新增 | 进程内计算作业表（单飞、同任务接管、保留 20 个、后台线程执行、固定中文错误映射、失败分类状态处理、`reset_jobs` 测试清理） |
+| `web/api_console.py` | 修改 | 抽取 `_parse_jianying_thread_id()`；新增 `POST /jianying-content/refresh`、`GET /jianying-content/refresh/latest`、`GET /jianying-content/refresh/{job_id}`；保留旧 `/sync` 路由 |
+| `web/static/jianying_content_sync.mjs` | 修改 | 按钮文案与「计算中…」；新增作业状态机/恢复/面板视图函数（`applyRefreshStarted/applyJobSnapshot/restoreJobState/isJobTerminal/getComputePanelView` 等）；兼容旧 `applySyncResult` |
+| `web/static/workflow_console.mjs` | 修改 | `CONSOLE_API_PATHS` 增加 `refreshJianyingContent`、`refreshJianyingContentLatest`、`refreshJianyingContentStatus(jobId)`；保留 `syncJianyingContent` |
+| `web/monitor.html` | 修改 | 按钮改名；左下方新增 `#jyComputePanel` DOM 与双主题 CSS；新增 `renderJyComputePanel()`、`scheduleJianyingPoll/pollJianyingJob/stopJianyingPoll` 轮询、页面初始化 `latest` 恢复；点击处理改走 `/refresh`；保留右侧详情与旧状态区 |
+| `web/tests/jianying_content_sync.test.mjs` | 修改 | 更新按钮/文案/静态契约期望；新增作业进度、面板视图、失败/切换/恢复、API 路径等测试（共 18 项） |
+| `tests/unit/test_jianying_content_sync_service.py` | 修改 | 新增 `TestComputeProgressAndDedupe`（5 项）；既有测试保持通过 |
+| `tests/unit/test_api_jianying_content_sync.py` | 修改 | 新增 `TestRefreshJobApi`（7 项）与作业表自动清理 fixture；既有 API 测试保持通过 |
+| `docs/第17期开发/第17期_WorkflowMonitor更新剪映内容按钮与同步流程_修复方案重构_20261221.md` | 修改 | 元信息/§0.3/R1/§7.3/§8.1/§13 追加修订索引；新增本节 §14 完整方案与实施口径 |
+
+### 14.9 与既有章节的映射与修订说明
+
+- **§0.2 推荐实施方案 / §7.1 请求与状态机 / §7.3 页面接线**：原「单次 `POST /jianying-content/sync`」修订为「`POST /refresh` 启动作业 + `GET /refresh/{job_id}` 轮询 + `GET /refresh/latest` 初始化恢复」；旧 `/sync` 与 `syncJianyingContent` 保留兼容，旧 `applySyncResult` 路径与测试继续有效。
+- **§1.1 R1 / §7.3 按钮**：显示文案由「更新剪映内容」改为「更新文字/花字/动画」，加载文案由「同步中…」改为「计算中…」；DOM 位置、元素 ID、`.btn` 样式、顶栏 52px 不变。
+- **§7.4 展示承载**：右侧可展开 `#jianyingContentDetails` 继续保留完整快照明细；新增左下方 `#jyComputePanel` 承担进度/当前状态/成功失败数量/异常提示/最终结果的结构化展示，两者不重复请求。
+- **§5/§6 读取与安全**：仍复用任务上下文读取链与只读/脱敏约束；新增作业线程异常映射为固定文案，不泄露原始异常；作业只读调用 `build_snapshot`，不新增任何写路径。
+- **WFS-04 语义提示**：按钮改名后仍需避免「已写入/已应用到剪映」等误导文案；`title`、面板文案与 `result_summary` 均使用「计算/只读/缓存可用/就绪」口径，明确不改草稿、不触发工作流。
+- **§8 测试方案**：原测试项已合并进当前两大测试文件并扩展作业流程与面板断言；§14.7 为最终执行口径。

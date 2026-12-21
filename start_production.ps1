@@ -440,8 +440,8 @@ foreach ($name in @(
     'STORYLINE_WEB_TOPIC_ENGINE',# 预热期临时切 bing_html(仅预热子进程,Phase 2 设/删);备份+还原防污染调用方会话
     'STORYLINE_LOGIN_HUMAN_GATE',# 第14期人工登录关卡模式(required/auto_on_fail/off);预热期临时 off(仅预热子进程),防启动即弹浏览器;备份+还原
     'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS', # 20261121 扩链:ks/bili 准入已过,显式启用(console-1d98fe3a7bec 定案;config 默认仍仅 dy)
-    'STORYLINE_ENABLE_WEB_TOPIC_EN', # smoke 档临时关闭英文检索(仅 smoke run_workflow 子进程;备份+还原防污染)
-    'ASSEMBLY_QC_GATE_ENABLED'       # smoke 档临时关闭 Assembly QC(仅 smoke run_workflow 子进程;备份+还原防污染)
+    'STORYLINE_ENABLE_WEB_TOPIC_EN', # 英文检索开关(空串在下方规范化→1;smoke 档临时关闭仅预热子进程;备份+还原防污染)
+    'ASSEMBLY_QC_GATE_ENABLED'       # Assembly QC 开关(空串在下方规范化→1;smoke 档临时关闭仅预热子进程;备份+还原防污染)
 )) {
     $envBackup[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
@@ -480,6 +480,93 @@ if ($null -eq $rawStorylineWebTopicEngine) {
 # 非空配置值;调用方原值(含空串)由 finally 精确恢复,不做永久删除。
 $env:STORYLINE_WEB_TOPIC_ENGINE = $ResolvedStorylineWebTopicEngine
 Write-Phase ("STORYLINE_WEB_TOPIC_ENGINE: {0} (source={1})" -f $ResolvedStorylineWebTopicEngine, $StorylineWebTopicEngineSource)
+
+# ---------------------------------------------------------------
+# 2026-12-22 修复:STORYLINE_LOGIN_HUMAN_GATE 唯一解析点。
+#   00:54 事故根因:调用方进程环境存在空串,config.py 导入期模式校验
+#   fail-closed(ValueError),Python config 预检失败(exit 31),monitor
+#   尚未创建即被阻断。本脚本此前只规范化了 STORYLINE_WEB_TOPIC_ENGINE,
+#   但指纹/注释已按「未设/空白 = required」口径处理,实际注入值却仍是空串。
+#   解析规则(与引擎一致,不削弱 config.py 白名单):
+#     未设置            → required(source=default-unset)
+#     空串 / 纯空白     → required(source=default-empty-normalized,告警)
+#     合法非空值        → trim 后保留(source=process-environment)
+#     非空非法值        → 不静默回退,交给下方 Python config 导入预检 fail-closed
+#   必须在 $envBackup 快照之后、任何子进程创建之前执行。
+# ---------------------------------------------------------------
+$rawStorylineLoginHumanGate = [Environment]::GetEnvironmentVariable(
+    'STORYLINE_LOGIN_HUMAN_GATE',
+    [EnvironmentVariableTarget]::Process
+)
+
+if ($null -eq $rawStorylineLoginHumanGate) {
+    $ResolvedStorylineLoginHumanGate = 'required'
+    $StorylineLoginHumanGateSource = 'default-unset'
+} elseif ([string]::IsNullOrWhiteSpace($rawStorylineLoginHumanGate)) {
+    $ResolvedStorylineLoginHumanGate = 'required'
+    $StorylineLoginHumanGateSource = 'default-empty-normalized'
+    Write-PhaseWarn 'STORYLINE_LOGIN_HUMAN_GATE 原值为空/纯空白;启动子进程时规范化为项目默认值 required。调用方环境将在脚本退出时恢复。'
+} else {
+    $ResolvedStorylineLoginHumanGate = $rawStorylineLoginHumanGate.Trim()
+    $StorylineLoginHumanGateSource = 'process-environment'
+}
+
+# 显式注入有效值:预检、monitor 及其派生 worker 继承同一个非空模式值;
+# 调用方原值(含空串)由 finally 精确恢复,不做永久删除。
+$env:STORYLINE_LOGIN_HUMAN_GATE = $ResolvedStorylineLoginHumanGate
+Write-Phase ("STORYLINE_LOGIN_HUMAN_GATE: {0} (source={1})" -f $ResolvedStorylineLoginHumanGate, $StorylineLoginHumanGateSource)
+
+# ---------------------------------------------------------------
+# 2026-12-22 修复:布尔开关空串规范化(STORYLINE_ENABLE_WEB_TOPIC_EN / ASSEMBLY_QC_GATE_ENABLED)。
+#   本次事故(console-a3a93eaa3ede):调用方进程环境带空串,config.py 对这两个
+#   开关只按 in ('1','true','yes') 判定,空串被静默解析为 False → 英文线每轮
+#   写完 skipped、Assembly QC 通道关闭;而脚本此前只规范化了 engine 与 login_gate,
+#   这两个变量被原样传给 monitor 及其派生 worker。
+#   解析规则(与 config.py 默认 true 一致):
+#     未设置            → 1(source=default-unset)
+#     空串 / 纯空白     → 1(source=default-empty-normalized,告警)
+#     非空值            → trim 后保留(source=process-environment;显式 0/false 仍生效)
+#   必须在 $envBackup 快照之后、任何子进程创建之前执行。
+# ---------------------------------------------------------------
+$rawStorylineEnableWebTopicEn = [Environment]::GetEnvironmentVariable(
+    'STORYLINE_ENABLE_WEB_TOPIC_EN',
+    [EnvironmentVariableTarget]::Process
+)
+
+if ($null -eq $rawStorylineEnableWebTopicEn) {
+    $ResolvedStorylineEnableWebTopicEn = '1'
+    $StorylineEnableWebTopicEnSource = 'default-unset'
+} elseif ([string]::IsNullOrWhiteSpace($rawStorylineEnableWebTopicEn)) {
+    $ResolvedStorylineEnableWebTopicEn = '1'
+    $StorylineEnableWebTopicEnSource = 'default-empty-normalized'
+    Write-PhaseWarn 'STORYLINE_ENABLE_WEB_TOPIC_EN 原值为空/纯空白;启动子进程时规范化为项目默认值 1(true)。调用方环境将在脚本退出时恢复。'
+} else {
+    $ResolvedStorylineEnableWebTopicEn = $rawStorylineEnableWebTopicEn.Trim()
+    $StorylineEnableWebTopicEnSource = 'process-environment'
+}
+
+$env:STORYLINE_ENABLE_WEB_TOPIC_EN = $ResolvedStorylineEnableWebTopicEn
+Write-Phase ("STORYLINE_ENABLE_WEB_TOPIC_EN: {0} (source={1})" -f $ResolvedStorylineEnableWebTopicEn, $StorylineEnableWebTopicEnSource)
+
+$rawAssemblyQcGateEnabled = [Environment]::GetEnvironmentVariable(
+    'ASSEMBLY_QC_GATE_ENABLED',
+    [EnvironmentVariableTarget]::Process
+)
+
+if ($null -eq $rawAssemblyQcGateEnabled) {
+    $ResolvedAssemblyQcGateEnabled = '1'
+    $AssemblyQcGateEnabledSource = 'default-unset'
+} elseif ([string]::IsNullOrWhiteSpace($rawAssemblyQcGateEnabled)) {
+    $ResolvedAssemblyQcGateEnabled = '1'
+    $AssemblyQcGateEnabledSource = 'default-empty-normalized'
+    Write-PhaseWarn 'ASSEMBLY_QC_GATE_ENABLED 原值为空/纯空白;启动子进程时规范化为项目默认值 1(true)。调用方环境将在脚本退出时恢复。'
+} else {
+    $ResolvedAssemblyQcGateEnabled = $rawAssemblyQcGateEnabled.Trim()
+    $AssemblyQcGateEnabledSource = 'process-environment'
+}
+
+$env:ASSEMBLY_QC_GATE_ENABLED = $ResolvedAssemblyQcGateEnabled
+Write-Phase ("ASSEMBLY_QC_GATE_ENABLED: {0} (source={1})" -f $ResolvedAssemblyQcGateEnabled, $AssemblyQcGateEnabledSource)
 
 # 统一注入(早于所有子进程创建):监控服务 → run_workflow 整条进程链
 # 都从这里继承本次启动的 DSN。
@@ -1145,17 +1232,20 @@ Write-Phase ('=' * 60) 'Magenta'
     #     mc_login_gate 未设 = true;mc_platform 未设 = xhs;
     #     mc_fallback_platforms 仅在**未设置**时默认 dy,ks,bili(显式空串 =
     #     关闭平台回退,是合法配置,必须与未设置区分,不得合并);
-    #     login_human_gate 未设/空白 = required;login_gate_platforms 未设/空白 = 完整检索平台链(与 config.py 空值语义一致)。
-    #   注意:STORYLINE_LOGIN_HUMAN_GATE / STORYLINE_LOGIN_GATE_PLATFORMS /
-    #   STORYLINE_WEB_TOPIC_MC_PLATFORM 不在 envBackup 名单内(本脚本不注入),
-    #   这里只读不写,不影响 finally 恢复。
+    #     login_human_gate 已在上方唯一解析点把未设/空白规范化为 required 并注入,
+    #     这里直接复用 $ResolvedStorylineLoginHumanGate(日志/注入/指纹同一口径);
+    #     login_gate_platforms 未设/空白 = 完整检索平台链(与 config.py 空值语义一致)。
+    #   注意:STORYLINE_LOGIN_GATE_PLATFORMS / STORYLINE_WEB_TOPIC_MC_PLATFORM
+    #   不在 envBackup 名单内(本脚本不注入),这里只读不写,不影响 finally 恢复。
     $webTopicRuntimeFingerprint = @(
         "engine=$ResolvedStorylineWebTopicEngine",
         "mc_login_gate=$(if ($null -eq $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE) { 'true' } else { $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE.Trim() })",
         "mc_platform=$(if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_MC_PLATFORM)) { 'xhs' } else { $env:STORYLINE_WEB_TOPIC_MC_PLATFORM.Trim() })",
         "mc_fallback_platforms=$(if ($null -eq $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS) { 'dy,ks,bili' } else { $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS.Trim() })",
-        "login_human_gate=$(if ([string]::IsNullOrWhiteSpace($env:STORYLINE_LOGIN_HUMAN_GATE)) { 'required' } else { $env:STORYLINE_LOGIN_HUMAN_GATE.Trim() })",
-        "login_gate_platforms=$(if ($null -eq $env:STORYLINE_LOGIN_GATE_PLATFORMS) { '' } else { $env:STORYLINE_LOGIN_GATE_PLATFORMS.Trim() })"
+        "login_human_gate=$ResolvedStorylineLoginHumanGate",
+        "login_gate_platforms=$(if ($null -eq $env:STORYLINE_LOGIN_GATE_PLATFORMS) { '' } else { $env:STORYLINE_LOGIN_GATE_PLATFORMS.Trim() })",
+        "enable_web_topic_en=$ResolvedStorylineEnableWebTopicEn",
+        "assembly_qc_gate_enabled=$ResolvedAssemblyQcGateEnabled"
     ) -join ';'
     $gateConfigFingerprint = "$gateConfigFingerprint|web_topic=$webTopicRuntimeFingerprint"
     $expectedFp = Get-WebConfigFingerprint -Uri $PostgresUri -LlmBackend $env:CONSOLE_LLM_BACKEND -BindHost $MonitorHost -GateConfig $gateConfigFingerprint

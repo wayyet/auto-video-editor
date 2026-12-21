@@ -234,9 +234,56 @@ class TestFingerprint:
         assert "'true'" in segment      # mc_login_gate
         assert "'xhs'" in segment       # mc_platform
         assert "'dy,ks,bili'" in segment
-        assert "'required'" in segment  # login_human_gate
+        # 2026-12-22:login_human_gate 使用唯一解析点变量(与日志/注入同一口径)
+        assert '"login_human_gate=$ResolvedStorylineLoginHumanGate"' in segment
         # 第15期:login_gate_platforms 未设置默认空串(完整检索平台链),与 config.py 一致
         assert "login_gate_platforms=$(if ($null -eq $env:STORYLINE_LOGIN_GATE_PLATFORMS) { '' }" in segment
+
+
+class TestLoginHumanGateResolution:
+    """2026-12-22 空串事故:STORYLINE_LOGIN_HUMAN_GATE 唯一解析点契约。"""
+
+    def test_empty_and_whitespace_normalize_to_required_with_warning(self):
+        text = _text()
+        assert "STORYLINE_LOGIN_HUMAN_GATE 原值为空/纯空白" in text
+        assert "$ResolvedStorylineLoginHumanGate = 'required'" in text
+        assert "$StorylineLoginHumanGateSource = 'default-empty-normalized'" in text
+        assert "Write-PhaseWarn" in text
+
+    def test_unset_resolves_to_required(self):
+        text = _text()
+        assert "$StorylineLoginHumanGateSource = 'default-unset'" in text
+
+    def test_valid_value_trimmed_and_kept(self):
+        text = _text()
+        assert "$ResolvedStorylineLoginHumanGate = $rawStorylineLoginHumanGate.Trim()" in text
+        assert "$StorylineLoginHumanGateSource = 'process-environment'" in text
+
+    def test_resolution_reads_process_scope_after_backup(self):
+        text = _text()
+        backup_idx = text.index("GetEnvironmentVariable($name, 'Process')")
+        resolve_idx = text.index(
+            "GetEnvironmentVariable(\n    'STORYLINE_LOGIN_HUMAN_GATE',"
+        )
+        assert backup_idx < resolve_idx
+
+    def test_resolved_value_injected_into_env_before_preflight(self):
+        text = _text()
+        inject_idx = text.index(
+            "$env:STORYLINE_LOGIN_HUMAN_GATE = $ResolvedStorylineLoginHumanGate"
+        )
+        preflight_idx = text.index("Python config 导入预检(强制,失败 exit 31)")
+        assert inject_idx < preflight_idx
+        assert '"STORYLINE_LOGIN_HUMAN_GATE: {0} (source={1})"' in text
+
+    def test_invalid_non_empty_not_silently_fallback(self):
+        # 非空非法值(如 bogus)不在 PowerShell 静默回退,由 Python preflight fail-closed
+        text = _text()
+        block_start = text.index("STORYLINE_LOGIN_HUMAN_GATE 唯一解析点")
+        block_end = text.index("$env:STORYLINE_LOGIN_HUMAN_GATE = $ResolvedStorylineLoginHumanGate", block_start)
+        block = text[block_start:block_end]
+        assert "IsNullOrWhiteSpace" in block
+        assert "'auto_on_fail'" not in block  # 解析点不自行枚举白名单,非法值交给 config.py
 
     def test_pid_json_still_only_stores_short_hash(self):
         # PID JSON 只保存指纹哈希,不新增明文 engine 字段
@@ -244,6 +291,65 @@ class TestFingerprint:
         pid_section = text[text.index("$pidObj = [ordered]@{") :]
         assert "config_fingerprint = $expectedFp" in pid_section
         assert "web_topic_engine" not in pid_section
+
+
+class TestBooleanSwitchEmptyNormalization:
+    """2026-12-22 后续:STORYLINE_ENABLE_WEB_TOPIC_EN / ASSEMBLY_QC_GATE_ENABLED 空串规范化契约。
+
+    console-a3a93eaa3ede 事故:调用方环境带空串,config.py 将两个开关静默解析为
+    False(英文线每轮 skipped、Assembly QC 关闭)。解析点与 engine/login_gate 同口径:
+    空串/空白 → 1(true) 并告警;未设 → 1;非空值 trim 保留(显式 0/false 仍生效)。
+    """
+
+    SWITCHES = (
+        ("STORYLINE_ENABLE_WEB_TOPIC_EN", "StorylineEnableWebTopicEn"),
+        ("ASSEMBLY_QC_GATE_ENABLED", "AssemblyQcGateEnabled"),
+    )
+
+    def test_empty_and_whitespace_normalize_to_default_true_with_warning(self):
+        text = _text()
+        for name, var in self.SWITCHES:
+            assert f"[string]::IsNullOrWhiteSpace($raw{var})" in text
+            assert f"$Resolved{var} = '1'" in text
+            assert f"${var}Source = 'default-empty-normalized'" in text
+            assert f"{name} 原值为空/纯空白" in text
+            assert "Write-PhaseWarn" in text
+
+    def test_unset_resolves_to_default_true(self):
+        text = _text()
+        for _name, var in self.SWITCHES:
+            assert f"${var}Source = 'default-unset'" in text
+
+    def test_valid_non_empty_value_trimmed_and_kept(self):
+        # 显式非空值(含 0/false)trim 后保留,不静默回退为默认 true
+        text = _text()
+        for _name, var in self.SWITCHES:
+            assert f"$Resolved{var} = $raw{var}.Trim()" in text
+            assert f"${var}Source = 'process-environment'" in text
+
+    def test_resolution_reads_process_scope_after_backup(self):
+        text = _text()
+        backup_idx = text.index("GetEnvironmentVariable($name, 'Process')")
+        for name, _var in self.SWITCHES:
+            resolve_idx = text.index(f"GetEnvironmentVariable(\n    '{name}',")
+            assert backup_idx < resolve_idx
+
+    def test_resolved_values_injected_before_preflight(self):
+        text = _text()
+        preflight_idx = text.index("Python config 导入预检(强制,失败 exit 31)")
+        for name, var in self.SWITCHES:
+            inject_idx = text.index(f"$env:{name} = $Resolved{var}")
+            assert inject_idx < preflight_idx
+        assert '"STORYLINE_ENABLE_WEB_TOPIC_EN: {0} (source={1})"' in text
+        assert '"ASSEMBLY_QC_GATE_ENABLED: {0} (source={1})"' in text
+
+    def test_switches_included_in_monitor_config_fingerprint(self):
+        # 修复环境后再次启动:指纹随开关值变化 → 受控重启旧 monitor,不复用旧 false 进程
+        text = _text()
+        fp_idx = text.index("webTopicRuntimeFingerprint")
+        segment = text[fp_idx : fp_idx + 2000]
+        assert '"enable_web_topic_en=$ResolvedStorylineEnableWebTopicEn"' in segment
+        assert '"assembly_qc_gate_enabled=$ResolvedAssemblyQcGateEnabled"' in segment
 
 
 class TestEnvRestore:
@@ -474,6 +580,21 @@ class TestConfigPyFailClosed:
         )
         assert rc != 0
         assert "STORYLINE_LOGIN_HUMAN_GATE" in out
+
+    def test_gate_empty_string_stays_fail_closed_in_config(self):
+        # 空串由 start_production.ps1 启动边界规范化;config.py 本身保持 fail-closed
+        rc, out = self._run_import(
+            "mediacrawler", {"STORYLINE_LOGIN_HUMAN_GATE": ""}
+        )
+        assert rc != 0
+        assert "STORYLINE_LOGIN_HUMAN_GATE=''" in out
+
+    def test_gate_valid_modes_import_ok(self):
+        for mode in ("required", "auto_on_fail", "off"):
+            rc, out = self._run_import(
+                "mediacrawler", {"STORYLINE_LOGIN_HUMAN_GATE": mode}
+            )
+            assert rc == 0, f"{mode}: {out}"
 
     def test_cfg06_reach_endpoint_invalid_fails(self):
         rc, out = self._run_import(

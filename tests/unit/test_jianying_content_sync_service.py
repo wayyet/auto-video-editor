@@ -722,6 +722,20 @@ class TestTextCollection:
         assert zh["items"][0]["text_truncated"] is True
         assert len(zh["items"][0]["text"]) == svc.MAX_TEXT_CHARS + 1
 
+    def test_long_text_sets_truncated_flag(self, env, monkeypatch):
+        _make_task(env["outputs"], TID)
+        zh_dir = env["drafts"] / "zh"
+        _write_branch(
+            zh_dir,
+            _draft([{"text": "超" * 2500, "start_us": 0, "end_us": 1_000_000}]),
+            None,
+        )
+        monkeypatch.setattr(console_service, "_fetch_checkpoint_values", lambda tid: {"draft_path": str(zh_dir)})
+        zh = svc.build_snapshot(TID)["text_content"]["zh"]
+        assert zh["truncated"] is True
+        assert zh["items"][0]["text_truncated"] is True
+        assert "text_truncated" in zh["warnings"]
+
     def test_draft_changed_during_sync_marks_partial(self, env, monkeypatch):
         _make_task(env["outputs"], TID)
         zh_dir = env["drafts"] / "zh"
@@ -913,11 +927,11 @@ class TestResourcePools:
         cache_root = env["flower_cache"]
         sha_a = _make_flower_cache(cache_root, "500", "a" * 32)
         sha_b = _make_flower_cache(cache_root, "600", "b" * 32)
-        _make_flower_cache(cache_root, "700", "c" * 32)
+        sha_c = _make_flower_cache(cache_root, "700", "c" * 32)
         rows = [
             _flower_row("A花字", "500", "a" * 32, manifest_sha=sha_a),
             _flower_row("B花字", "600", "b" * 32, manifest_sha=sha_b, resource_id="601"),
-            _flower_row("C花字", "700", "c" * 32),
+            _flower_row("C花字", "700", "c" * 32, manifest_sha=sha_c),
         ]
         _write_json(env["templates"] / "text_flower_resource_library.json", {"flowers": rows})
         _write_json(
@@ -956,10 +970,12 @@ class TestResourcePools:
         sel = snap["flowers"]["selection_preview"]
         assert sel["pool_mode"] == "fixed"
         assert sel["status"] == "selected"
-        # fixed 模式下 600 的 effect_id != resource_id 仍会被选中?节点原逻辑按
-        # name + flower_entry_status(ready) 选取,resource_id 取 resource_id 字段;
-        # 这里只断言确定性与模式,不臆造节点未实现的过滤。
-        assert sel["selected"]["name"] == "B花字"
+        # fixed 模式走节点同源 pick_flower_by_name(返回 dict 副本) + ready 守卫;
+        # 断言确定性与模式,不臆造节点未实现的过滤
+        assert sel["selected"]["name"] == "A花字"
+        again = svc.build_snapshot(TID)["flowers"]["selection_preview"]
+        assert again["selected"] == sel["selected"]
+        assert again["pool_mode"] == "fixed"
 
     def test_resource_files_missing_or_corrupt_degrade_independently(self, env, monkeypatch):
         _make_task(env["outputs"], TID)
@@ -1169,3 +1185,147 @@ class TestReadOnlyAndRedaction:
             results = list(pool.map(lambda _: svc.build_snapshot(None), range(3)))
         assert all(r["ok"] is True for r in results)
         assert all(r["snapshot_id"] != results[0]["snapshot_id"] for r in results[1:])
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-21 追加:分阶段进度回调、三分类汇总、文件筛选与去重
+# ---------------------------------------------------------------------------
+class TestComputeProgressAndDedupe:
+    def _prepare_zh_task(self, env: dict, monkeypatch: pytest.MonkeyPatch) -> Path:
+        _make_task(env["outputs"], TID)
+        zh_dir = env["drafts"] / "zh"
+        _write_branch(
+            zh_dir,
+            _draft([{"text": "你好", "start_us": 0, "end_us": 1_000_000}]),
+            _spec(subtitles=[_sub("s1", "你好", 0, 1_000_000)]),
+        )
+        monkeypatch.setattr(console_service, "_fetch_checkpoint_values", lambda tid: {"draft_path": str(zh_dir)})
+        return zh_dir
+
+    def test_progress_callback_emits_stage_order_and_category_blocks(self, env, monkeypatch):
+        self._prepare_zh_task(env, monkeypatch)
+        events: list[dict] = []
+        snap = svc.build_snapshot(TID, progress_cb=events.append)
+
+        kinds = [(e.get("type"), e.get("stage") or e.get("category")) for e in events]
+        assert kinds[0] == ("stage_started", "prepare")
+        assert ("stage_started", "text") in kinds
+        assert ("category_done", "text") in kinds
+        assert ("stage_started", "flowers") in kinds
+        assert ("category_done", "flowers") in kinds
+        assert ("stage_started", "animations") in kinds
+        assert ("category_done", "animations") in kinds
+        assert kinds[-1] == ("done", None)
+        percents = [e["percent"] for e in events if isinstance(e.get("percent"), int)]
+        assert percents[0] == 5 and percents[-1] == 100
+        assert percents == sorted(percents)
+
+        by_cat = {
+            e["category"]: e["block"]
+            for e in events
+            if e.get("type") == "category_done"
+        }
+        assert list(by_cat.keys()) == ["text", "flowers", "animations"]
+        assert by_cat["text"]["key"] == "text" and by_cat["text"]["label"] == "文字"
+        assert by_cat["flowers"]["key"] == "flowers" and by_cat["flowers"]["label"] == "花字"
+        assert by_cat["animations"]["key"] == "animations" and by_cat["animations"]["label"] == "动画"
+        for block in by_cat.values():
+            assert isinstance(block["success_count"], int)
+            assert isinstance(block["failure_count"], int)
+            assert block["issue_count"] == len(block["issues"])
+            assert block["summary"]
+        assert by_cat["text"]["success_count"] == 1
+        assert by_cat["text"]["failure_count"] == 0
+        assert "中文 1 条" in by_cat["text"]["summary"]
+        # 回调事件不得泄露本机路径
+        raw_events = json.dumps(events, ensure_ascii=False)
+        assert str(env["tmp"]) not in raw_events
+        assert str(env["drafts"]) not in raw_events
+
+        view = svc.build_compute_view(snap)
+        assert view["status"] == "ok"
+        assert [c["key"] for c in view["categories"]] == ["text", "flowers", "animations"]
+        assert view["success_count"] == sum(c["success_count"] for c in view["categories"])
+        assert view["failure_count"] == sum(c["failure_count"] for c in view["categories"])
+        assert view["issue_count"] == len(view["issues"])
+        assert view["result_summary"].startswith("已完成")
+        assert "文字 1 条" in view["result_summary"]
+        raw_view = json.dumps(view, ensure_ascii=False)
+        assert str(env["tmp"]) not in raw_view
+        assert str(env["drafts"]) not in raw_view
+        # 快照 DTO 白名单保持不变(compute 汇总只在作业/事件层暴露)
+        assert "compute" not in snap
+
+    def test_progress_callback_failure_does_not_break_snapshot(self, env):
+        def _boom(_event):
+            raise RuntimeError("progress boom")
+
+        snap = svc.build_snapshot(None, progress_cb=_boom)
+        assert snap["ok"] is True
+        assert snap["status"] == "partial"
+        assert "progress boom" not in json.dumps(snap, ensure_ascii=False)
+
+    def test_zh_en_same_draft_dir_read_once_and_deduped(self, env, monkeypatch):
+        shared = self._prepare_zh_task(env, monkeypatch)
+        monkeypatch.setattr(
+            console_service,
+            "_fetch_checkpoint_values",
+            lambda tid: {"draft_path": str(shared), "draft_dir_en_branch": str(shared)},
+        )
+        snap = svc.build_snapshot(TID)
+        assert snap["text_content"]["zh"]["status"] == "ok"
+        assert snap["text_content"]["en"]["status"] == "not_present"
+        assert len(snap["text_content"]["zh"]["items"]) == 1
+        assert len(snap["text_content"]["en"]["items"]) == 0
+        assert "en:draft_dir_duplicate_of_zh" in snap["text_content"]["warnings"]
+        assert "en:draft_dir_duplicate_of_zh" in snap["warnings"]
+
+        view = svc.build_compute_view(snap)
+        text_block = view["categories"][0]
+        assert text_block["success_count"] == 1
+        assert text_block["failure_count"] == 0
+        codes = {issue["code"] for issue in view["issues"]}
+        assert "en:draft_dir_duplicate_of_zh" in codes
+
+    def test_duplicate_resource_rows_are_deduped(self, env):
+        flower_lib = env["templates"] / "text_flower_resource_library.json"
+        fdata = json.loads(flower_lib.read_text(encoding="utf-8"))
+        fdata["flowers"].append(dict(fdata["flowers"][0]))
+        _write_json(flower_lib, fdata)
+
+        anim_lib = env["templates"] / "text_resource_library.json"
+        adata = json.loads(anim_lib.read_text(encoding="utf-8"))
+        adata["intro"].append(dict(adata["intro"][0]))
+        _write_json(anim_lib, adata)
+
+        snap = svc.build_snapshot(None)
+        assert snap["flowers"]["pool_size"] == 1
+        assert len(snap["flowers"]["items"]) == 1
+        assert "flower_library_duplicate_row" in snap["flowers"]["warnings"]
+        assert "flower_library_duplicate_row" in snap["warnings"]
+        # env 中 2 条 VIP intro(兔子弹跳 + 未验证动画),重复行被跳过
+        assert snap["text_animations"]["intro_pool_size"] == 2
+        assert "text_animation_library_duplicate_row" in snap["text_animations"]["warnings"]
+        assert "text_animation_library_duplicate_row" in snap["warnings"]
+        view = svc.build_compute_view(snap)
+        flower_codes = {i["code"] for i in view["issues"]}
+        assert "flower_library_duplicate_row" in flower_codes
+        assert "text_animation_library_duplicate_row" in flower_codes
+
+    def test_compute_view_marks_unavailable_flower_library_failed(self, env):
+        flower_lib = env["templates"] / "text_flower_resource_library.json"
+        _write_json(flower_lib, {"not_flowers": []})
+        snap = svc.build_snapshot(None)
+        assert snap["status"] == "partial"
+        view = svc.build_compute_view(snap)
+        assert view["status"] == "partial"
+        cats = {c["key"]: c for c in view["categories"]}
+        assert cats["text"]["status"] == "skipped"
+        assert cats["flowers"]["status"] == "failed"
+        assert cats["flowers"]["success_count"] == 0
+        assert cats["flowers"]["failure_count"] == 1
+        assert any(
+            i["category"] == "flowers" and i["level"] == "error" and i["code"] == "flower_library_unavailable"
+            for i in view["issues"]
+        )
+        assert view["result_summary"].startswith("仅更新全局资源池")

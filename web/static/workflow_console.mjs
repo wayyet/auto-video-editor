@@ -50,6 +50,14 @@ export const CONSOLE_API_PATHS = Object.freeze({
   clearCache: "/api/console/cache/clear",
   // 2026-12-21(第17期):只读同步当前任务的剪映草稿/花字/动画快照
   syncJianyingContent: "/api/console/jianying-content/sync",
+  // 2026-12-21 追加:文字/花字/动画计算作业(启动/轮询/最近一次,只读)
+  refreshJianyingContent: "/api/console/jianying-content/refresh",
+  refreshJianyingContentLatest: "/api/console/jianying-content/refresh/latest",
+  refreshJianyingContentStatus: (jobId) => `/api/console/jianying-content/refresh/${encodeURIComponent(jobId)}`,
+  // 2026-12-21(第17期):背景音乐收割作业(启动/轮询/最近一次,只读剪映草稿与缓存)
+  harvestBgm: "/api/console/bgm/harvest",
+  harvestBgmLatest: "/api/console/bgm/harvest/latest",
+  harvestBgmStatus: (jobId) => `/api/console/bgm/harvest/${encodeURIComponent(jobId)}`,
   // 只读探针:人工关卡恢复指引
   resumeStatus: (threadId) => `/api/workflow/runs/${encodeURIComponent(threadId)}/resume-status`,
   // 2026-11-06 阶段 2(人工关卡与剪映草稿导入):真实 payload 展示 + 打开草稿目录
