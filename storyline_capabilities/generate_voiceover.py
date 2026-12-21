@@ -26,6 +26,11 @@ import uuid
 from pathlib import Path
 from typing import Any, Optional
 
+from jy_common.jianying_tts import (
+    VoiceSelectionError,
+    pick_non_repeating_speaker,
+    write_last_used_speaker_id,
+)
 from storyline_capabilities.prompts import render_prompt
 from storyline_capabilities.tts_runner import (
     StubTTSClient,
@@ -322,6 +327,45 @@ def generate_voiceover(
         client=llm_client,
         lang=lang,
     )
+
+    # 1b. 2026-12-21:jianying 的 voice 不再由 LLM 从固定枚举里选(tts_ref.yaml
+    # 已移除该枚举),改为每次从本地音色表 jy_common/jianying_tts_speakers.csv
+    # 动态选一条与"上一次成功合成用过的记录"不同的记录;中文配音与英文配音
+    # 共用同一份"上一次记录"状态,且互相可复用对方语言下的音色(用户
+    # 2026-12-21 决策)。选不出不同记录(表空/候选池只剩上一次那条)时,
+    # 整组直接判失败,绝不回落沿用旧记录继续合成。
+    picked_speaker_id: Optional[str] = None
+    if provider_name == "jianying":
+        try:
+            picked_speaker_id, picked_name = pick_non_repeating_speaker()
+        except VoiceSelectionError as exc:
+            voiceover_failed = [
+                {
+                    "voiceover_id": f"voiceover_{i:04d}",
+                    "group_id": (group or {}).get("group_id") or f"group_{i:04d}",
+                    "path": "",
+                    "duration": 0,
+                    "provider": provider_name,
+                    "error": f"voice_selection_failed: {exc}",
+                }
+                for i, group in enumerate(group_scripts, start=1)
+            ]
+            return {
+                "voiceover": voiceover_failed,
+                "provider": provider_name,
+                "params": tts_params,
+                "errors": [f"voice_selection_failed: {exc}"],
+                "stub_count": 0,
+                "method": "voice_selection_failed",
+                "params_degrade_reason": f"voice_selection_failed:{exc}",
+            }
+        tts_params = dict(tts_params or {})
+        tts_params["voice"] = picked_name
+        tts_params["voice_speaker_id"] = picked_speaker_id
+        # 选出即落盘为"上一次"(而不是等全部分段合成成功后才提交):这次任务
+        # 已经决定要用这条记录去合成,无论后续逐段合成是否全部成功,下一次
+        # 任务都应当轮换到别的记录,不应该因为网络层失败就重复选到同一条。
+        write_last_used_speaker_id(picked_speaker_id)
 
     # 2. 选 TTS client(默认 stub)
     client = tts_client or get_default_tts_client()

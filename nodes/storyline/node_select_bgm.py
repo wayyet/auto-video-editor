@@ -1,7 +1,20 @@
 """Phase 4 C 类本地化节点:storyline_select_bgm(plan_v4 §5 阶段 4)。
 
 阶段 0 时是 ``_mcp_passthrough`` 壳子;阶段 4 起改为调本地化的
-``storyline_capabilities.select_bgm.select_bgm`` — 无 MCP、无 vendored venv。
+``storyline_capabilities.select_bgm.select_bgm`` —— 无 MCP、无 vendored venv。
+
+2026-12-21 二次改造(目录扫描防重复):选曲实现由情绪关键词 + LLM 智能匹配
+(``storyline_capabilities.select_bgm.select_bgm``,依赖本机剪映云音乐曲库
+索引 ``runtime/jianying_music_library.local.jsonl``)切换为
+``storyline_capabilities.bgm_directory_rotation.select_bgm_by_directory_rotation``
+—— 每次节点执行都动态扫描 ``resource/bgms/`` 目录下真实存在的音频文件,从中
+随机选一首,且用 ``runtime/bgm_last_selection.local.json`` 记录上一次选择,
+保证跨多次运行也不会选中与上次相同的曲目;目录为空、或只剩 1 首且恰好是上次
+选中的那首(无法满足不重复要求)时,按既有 stub/error_log 纪律报告明确错误。
+本文件仍沿用 ``select_bgm`` 这个本地别名 —— 调用方式、下游消费的
+``storyline_bgm_selection`` 字段契约都不变;下方聚合的 ``user_request`` /
+``groups`` / ``narration_text`` / ``lang`` 不再参与选曲决策,只是按兼容形态
+继续传入(新实现会原样忽略)。
 
 输入:
 - ``storyline_groups_artifact`` (JSON 路径,含 ``groups`` 数组)
@@ -14,6 +27,9 @@
 
 输出:
 - ``storyline_bgm_selection`` (内联 dict,plan §3.2 字段约定)
+- ``storyline_bgm_selection_artifact`` (JSON 路径,2026-12-21 新增:落盘便于事后
+  排查 —— 之前本节点是 storyline 分组里唯一不落盘产物的 LLM 节点,"曲库为空/
+  占位条目被选中"这类降级只活在内存 state 里,出问题时只能翻代码猜)
 - ``status_log`` append ``storyline_select_bgm_done``
 """
 from __future__ import annotations
@@ -23,7 +39,9 @@ import logging
 from pathlib import Path
 
 from state import WorkflowState
-from storyline_capabilities.select_bgm import select_bgm
+from storyline_capabilities.bgm_directory_rotation import (
+    select_bgm_by_directory_rotation as select_bgm,
+)
 from nodes.storyline._common import (
     _read_groups,
     append_status_tag,
@@ -114,6 +132,17 @@ def storyline_select_bgm_node(state: WorkflowState) -> dict:
             "stub": True,
         }
 
+    # 2026-12-21 新增(console-196a6f10979c 事故复盘):落盘产物,与同组其他 LLM
+    # 节点(script_template_plan.json/script.json/voiceover.json)对齐,方便事后
+    # 直接打开文件排查,而不是只能通过 state 内存字段或日志反推。
+    outputs_root = _resolve_outputs_root(state)
+    out_dir = outputs_root / "storyline"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out_path = out_dir / "bgm_selection.json"
+    out_path.write_text(
+        json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8"
+    )
+
     # 20261114 阶段2:日志可读性 —— 云音乐命中时带曲名/music_id/选择来源;
     # stub(=素材不可用)才记 BGM_FALLBACK,默认策略选中有效素材走普通 status_log。
     music_desc = ""
@@ -124,6 +153,7 @@ def storyline_select_bgm_node(state: WorkflowState) -> dict:
         )
     delta: dict = {
         "storyline_bgm_selection": result,
+        "storyline_bgm_selection_artifact": str(out_path),
         "status_log": append_status_tag(
             state,
             f"storyline_select_bgm_done:bgm_ref={result.get('bgm_ref', '?')}{music_desc}",

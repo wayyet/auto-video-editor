@@ -590,3 +590,72 @@ def test_speech_synthesize_auto_follows_tts_backend(
     out = ss_mod.speech_synthesize({"text": "hi", "retries": 0}, RunContext())
     assert out.data["selected_provider"] == "jianying"
     assert len(fake.calls) == 1  # auto → sami client,未走 firered
+
+
+# ---------------------------------------------------------------------------
+# (m) 2026-12-21:音色防连续重复选取——list_all_speakers / 状态落盘 / pick
+# ---------------------------------------------------------------------------
+from jy_common.jianying_tts import (  # noqa: E402
+    VoiceSelectionError,
+    list_all_speakers,
+    pick_non_repeating_speaker,
+    read_last_used_speaker_id,
+    write_last_used_speaker_id,
+)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_last_voice_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """把"上一次记录"状态文件指到 tmp_path,不污染仓库里的真实状态文件。"""
+    monkeypatch.setattr(
+        jianying_tts, "_LAST_VOICE_STATE_PATH", tmp_path / ".last_voice_state.json"
+    )
+
+
+def test_list_all_speakers_returns_full_table() -> None:
+    speakers = list_all_speakers()
+    assert len(speakers) >= 100  # 全表 163 条,防资产被误删/截断
+    ids = {s[0] for s in speakers}
+    assert "zh_male_iclvop_xiaolinkepu" in ids  # 清亮男声
+    assert "en_female_kat_clone2" in ids  # 英语女王(英文配音可复用中文记录,反之亦然)
+
+
+def test_last_used_speaker_roundtrip() -> None:
+    assert read_last_used_speaker_id() is None  # 没写过 → 没有上一次
+    write_last_used_speaker_id("zh_male_iclvop_xiaolinkepu")
+    assert read_last_used_speaker_id() == "zh_male_iclvop_xiaolinkepu"
+    write_last_used_speaker_id("en_female_kat_clone2")
+    assert read_last_used_speaker_id() == "en_female_kat_clone2"
+
+
+def test_read_last_used_speaker_id_tolerates_corrupt_file(tmp_path: Path) -> None:
+    jianying_tts._LAST_VOICE_STATE_PATH.write_text("not json{{{", encoding="utf-8")
+    assert read_last_used_speaker_id() is None
+
+
+def test_pick_non_repeating_speaker_excludes_last_used() -> None:
+    write_last_used_speaker_id("zh_male_iclvop_xiaolinkepu")
+    for _ in range(20):  # 随机选取,多跑几次排除偶然蒙对
+        speaker_id, name = pick_non_repeating_speaker()
+        assert speaker_id != "zh_male_iclvop_xiaolinkepu"
+        assert isinstance(name, str) and name
+
+
+def test_pick_non_repeating_speaker_raises_when_only_last_remains(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """候选池只剩与上一次相同的那一条时,必须显式报错,不回落旧记录。"""
+    monkeypatch.setattr(
+        jianying_tts, "list_all_speakers", lambda: [("only_one", "唯一音色")]
+    )
+    write_last_used_speaker_id("only_one")
+    with pytest.raises(VoiceSelectionError):
+        pick_non_repeating_speaker()
+
+
+def test_pick_non_repeating_speaker_raises_when_table_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(jianying_tts, "list_all_speakers", lambda: [])
+    with pytest.raises(VoiceSelectionError):
+        pick_non_repeating_speaker()

@@ -5,9 +5,11 @@ Week 5 stub 节点 ``node_17_inject_english_tts_stub`` 升级为真实 TTS 调�
 
 行为:
 1. 从 ``state["subtitle_segments_en"]`` 读英文字幕段,拼成一段文本
-2. 调 ``speech_synthesize({"text": text, "preferred_provider": "jianying",
-   "retries": 3}, ctx)``(对照 9 工具迁移 §6.3 step 5;2026-11-14 起
-   provider 默认剪映 SAMI,英文音色默认英语女王,env TTS_VOICE_EN 覆盖)
+2. 调 ``speech_synthesize({"text": text, "voice": <动态选取>,
+   "preferred_provider": "jianying", "retries": 3}, ctx)``(对照 9 工具迁移
+   §6.3 step 5;2026-11-14 起 provider 默认剪映 SAMI;2026-12-21 起 voice
+   不再固定,改为从 ``jy_common/jianying_tts_speakers.csv`` 动态选一条与
+   上一次不同的记录,与中文配音共用同一份"上一次记录"状态)
 3. 成功 → ``en_audio_path`` = 音频路径
 4. 失败 → ``en_audio_path = None``、``error_log`` 追加一条,**不阻塞主链**
 5. 2026-11-17 P1:``subtitle_translation_status != "real"`` 时跳过 TTS
@@ -29,7 +31,6 @@ P3b(2026-11-08):成功路径把英文配音写进**英文分支草稿** —— m
 from __future__ import annotations
 
 import hashlib
-import os
 from pathlib import Path
 from typing import Any
 
@@ -52,10 +53,11 @@ from video_edit_capabilities.speech_synthesize import speech_synthesize
 _TTS_PREFERRED_PROVIDER = "jianying"
 _TTS_RETRIES = 3
 _TTS_DEFAULT_SPEED: float | None = None
-# 英文默认音色 = 音色表内唯一英文音色(env TTS_VOICE_EN 可覆盖;调用期读
-# env,便于测试/运维覆盖)。中文链路默认音色由 jianying_tts 决定。
-_TTS_DEFAULT_VOICE_ENV = "TTS_VOICE_EN"
-_TTS_DEFAULT_VOICE_FALLBACK = "英语女王"
+# 2026-12-21:英文配音不再固定用 TTS_VOICE_EN / 默认"英语女王",改为和中文
+# 配音共用同一套"本地音色表(jy_common/jianying_tts_speakers.csv)动态选取 +
+# 防连续重复"逻辑(jy_common.jianying_tts.pick_non_repeating_speaker)。
+# 中英文配音共用同一份"上一次记录"状态,且英文配音可复用中文音色记录
+# (用户 2026-12-21 决策)。上面两个常量与 ``_tts_voice()`` 因此被移除。
 
 # P3b:英文配音在英文分支草稿里的固定 id(segment/track/material)
 _EN_DUB_MATERIAL_ID = "en-dub-1"
@@ -79,21 +81,37 @@ def _join_segments_text(segments_en: list[dict[str, Any]]) -> str:
     return " ".join(parts)
 
 
-def _tts_voice() -> str:
-    return os.environ.get(_TTS_DEFAULT_VOICE_ENV, "").strip() or _TTS_DEFAULT_VOICE_FALLBACK
-
-
 def tts_fingerprint(text: str) -> str:
-    raw = f"{_tts_voice()}|{_TTS_DEFAULT_SPEED!r}|{text}"
+    """文本(+语速)的指纹,用于判断 node_17a 缓存的 synth 是否还能给 node_17 复用。
+
+    2026-12-21:音色不再是文本的确定性函数(改为每次动态防重复选取),混入
+    ``voice`` 已没有意义——指纹只负责回答"缓存的 synth 是不是还对应同一段
+    文本",不负责还原"这段文本这次该配哪个音色"。
+    """
+    raw = f"{_TTS_DEFAULT_SPEED!r}|{text}"
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
 
 def synthesize_english_tts(text: str) -> dict[str, Any]:
+    # 2026-12-21:音色不再固定,而是和中文配音共用同一套"本地音色表动态
+    # 选取 + 防连续重复"逻辑;选不出与上一次不同的记录时直接判失败,不回落
+    # 旧音色(用户明确要求)。
+    from jy_common.jianying_tts import (
+        VoiceSelectionError,
+        pick_non_repeating_speaker,
+        write_last_used_speaker_id,
+    )
+
+    try:
+        picked_speaker_id, picked_name = pick_non_repeating_speaker()
+    except VoiceSelectionError as exc:
+        return {"status": "failed", "tts_issue": f"voice_selection_failed: {exc}"}
+
     ctx = RunContext()
     result = speech_synthesize(
         {
             "text": text,
-            "voice": _tts_voice(),
+            "voice": picked_name,
             "speed": _TTS_DEFAULT_SPEED,
             "preferred_provider": _TTS_PREFERRED_PROVIDER,
             "retries": _TTS_RETRIES,
@@ -102,6 +120,10 @@ def synthesize_english_tts(text: str) -> dict[str, Any]:
     )
     if result.text.startswith("[ERROR]"):
         return {"status": "failed", "tts_issue": result.text}
+
+    # 只有真正发起了合成请求(即使后面 duration/audio 解析失败)才提交为
+    # "上一次"——选出来就不该再被下一次任务选中。
+    write_last_used_speaker_id(picked_speaker_id)
 
     audio_path = result.data.get("audio_path")
     from storyline_capabilities.tts_runner import read_wav_duration_ms
@@ -116,6 +138,8 @@ def synthesize_english_tts(text: str) -> dict[str, Any]:
         "audio_path": audio_path,
         "duration_ms": duration_ms,
         "fingerprint": tts_fingerprint(text),
+        "voice": picked_name,
+        "voice_speaker_id": picked_speaker_id,
     }
 
 

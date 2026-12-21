@@ -90,6 +90,14 @@ out/
 # 剪映音乐库本机索引(BGM选曲 20261114 阶段1;含本机缓存路径与 raw_material,严禁入库)
 runtime/jianying_music_library.local.jsonl
 
+# BGM 目录扫描防重复选曲的"上一次选择记录"(node④ storyline_select_bgm 2026-12-21 新增;
+# 纯本机运行时状态,不入库)
+runtime/bgm_last_selection.local.json
+
+# TTS 选音色的"上一次选择记录"(jianying_tts.py 运行时生成,含音色 ID 与时间戳;
+# 纯本机运行时状态,不入库)
+jy_common/.last_voice_state.json
+
 # WorkBuddy 本机会话产物(memory/skills 含本机路径与会话记录,与 .zcode/ .agents/ 同性质,不入库)
 .workbuddy/
 

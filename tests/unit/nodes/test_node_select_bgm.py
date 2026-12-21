@@ -238,3 +238,32 @@ def test_node_passes_run_language_and_ignores_reserved_keys(
     base_state["storyline_targets"] = {"bgm_request": "欢快", "music_request": "欢快"}
     storyline_select_bgm_node(base_state)
     assert seen[2]["lang"] == "zh" and seen[2]["user_request"] == ""
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-21 新增(console-196a6f10979c 事故复盘):落盘产物,便于事后排查
+# ---------------------------------------------------------------------------
+def test_node_writes_selection_artifact_to_disk(
+    base_state, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """本节点此前是 storyline_script 分组里唯一不落盘产物的 LLM 节点,
+    2026-12-21 起补上 storyline/bgm_selection.json,内容与内联 state 一致。
+    """
+
+    def fake_select_bgm(**_kw):
+        return {
+            "bgm_ref": "7553871402870491155",
+            "method": "llm",
+            "stub": False,
+            "music_id": "7553871402870491155",
+            "music_name": "旅途的风景",
+        }
+
+    monkeypatch.setattr(nsb, "select_bgm", fake_select_bgm)
+    delta = storyline_select_bgm_node(_groups_state(base_state, tmp_path))
+
+    artifact_path = Path(delta["storyline_bgm_selection_artifact"])
+    assert artifact_path.is_file()
+    assert artifact_path.name == "bgm_selection.json"
+    on_disk = json.loads(artifact_path.read_text(encoding="utf-8"))
+    assert on_disk == delta["storyline_bgm_selection"]

@@ -1,0 +1,285 @@
+"""storyline_capabilities.bgm_directory_rotation 单测(2026-12-21 新增)。
+
+覆盖目录扫描 + 跨运行防重复选曲的三条关键纪律:
+1. 候选 100% 来自磁盘实时扫描,不缓存、不硬编码;
+2. 排除上一次选择后随机挑一首,并把新选择持久化,供下一次运行读取;
+3. 目录为空 / 排除上次选择后无剩余候选时,返回明确错误(stub=True),不抛异常。
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from storyline_capabilities.bgm_directory_rotation import (
+    _read_last_selection,
+    scan_bgm_directory,
+    select_bgm_by_directory_rotation,
+)
+
+
+class _FirstChoiceRng:
+    """确定性 rng 替身:永远选候选列表的第 1 个,便于断言。"""
+
+    @staticmethod
+    def choice(seq):
+        return seq[0]
+
+
+def _touch_mp3(d: Path, name: str, size: int = 10) -> Path:
+    p = d / name
+    p.write_bytes(b"\x00" * size)
+    return p
+
+
+# ---------------------------------------------------------------------------
+# scan_bgm_directory:目录实时扫描 + bgm_info.json 元数据补全
+# ---------------------------------------------------------------------------
+def test_scan_nonexistent_directory_returns_empty_list(tmp_path: Path) -> None:
+    assert scan_bgm_directory(tmp_path / "does_not_exist") == []
+
+
+def test_scan_ignores_non_audio_files_and_empty_files(tmp_path: Path) -> None:
+    _touch_mp3(tmp_path, "111_a.mp3")
+    (tmp_path / "bgm_info.json").write_text("[]", encoding="utf-8")
+    (tmp_path / "notes.md").write_text("# not audio", encoding="utf-8")
+    (tmp_path / "222_empty.mp3").write_bytes(b"")  # 大小为 0,不算可用
+
+    result = scan_bgm_directory(tmp_path)
+    assert [c["file_name"] for c in result] == ["111_a.mp3"]
+
+
+def test_scan_enriches_from_bgm_info_json_and_falls_back_for_unknown_file(
+    tmp_path: Path,
+) -> None:
+    _touch_mp3(tmp_path, "7553871402870491155_旅途的风景.mp3")
+    _touch_mp3(tmp_path, "9999999999999999999_未登记曲目.mp3")
+    (tmp_path / "bgm_info.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "旅途的风景",
+                    "music_id": "7553871402870491155",
+                    "mood": ["calm", "travel"],
+                    "duration_ms": 190766,
+                    "category_name": "search_audio",
+                    "file_path": "resource/bgms/7553871402870491155_旅途的风景.mp3",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    result = {c["file_name"]: c for c in scan_bgm_directory(tmp_path)}
+
+    enriched = result["7553871402870491155_旅途的风景.mp3"]
+    assert enriched["music_id"] == "7553871402870491155"
+    assert enriched["duration_ms"] == 190766
+    assert enriched["mood"] == ["calm", "travel"]
+
+    fallback = result["9999999999999999999_未登记曲目.mp3"]
+    assert fallback["music_id"] == "9999999999999999999"
+    assert fallback["duration_ms"] == 0
+    assert fallback["tempo"] == "unknown"
+
+
+def test_scan_handles_malformed_bgm_info_json(tmp_path: Path) -> None:
+    _touch_mp3(tmp_path, "111_a.mp3")
+    (tmp_path / "bgm_info.json").write_text("{not-json", encoding="utf-8")
+    result = scan_bgm_directory(tmp_path)
+    assert len(result) == 1
+    assert result[0]["music_id"] == "111"
+
+
+# ---------------------------------------------------------------------------
+# select_bgm_by_directory_rotation:错误路径(目录为空 / 无法满足不重复要求)
+# ---------------------------------------------------------------------------
+def test_select_errors_when_directory_has_no_available_music(tmp_path: Path) -> None:
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    last_path = tmp_path / "last_selection.json"
+
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir, last_selection_path=last_path, voiceover_total_ms=1234
+    )
+
+    assert result["stub"] is True
+    assert result["asset_available"] is False
+    assert "没有可用背景音乐文件" in result["reason"]
+    assert result["voiceover_total_ms"] == 1234
+    # 出错时不写入"上一次选择"记录
+    assert not last_path.exists()
+
+
+def test_select_errors_when_only_one_file_and_it_matches_last_selection(
+    tmp_path: Path,
+) -> None:
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_only.mp3")
+    last_path = tmp_path / "last_selection.json"
+    last_path.write_text(
+        json.dumps({"last_file_name": "111_only.mp3", "last_bgm_id": "111"}),
+        encoding="utf-8",
+    )
+
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir, last_selection_path=last_path
+    )
+
+    assert result["stub"] is True
+    assert "只有 1 首" in result["reason"]
+    assert "111_only.mp3" in result["reason"]
+
+
+def test_select_succeeds_with_single_file_when_no_last_selection_recorded(
+    tmp_path: Path,
+) -> None:
+    """首次运行(无历史记录)时,哪怕目录只有 1 首,也应该正常选中,不算违反不重复要求。"""
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_only.mp3")
+    last_path = tmp_path / "last_selection.json"
+
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir, last_selection_path=last_path
+    )
+
+    assert result["stub"] is False
+    assert result["bgm_ref"] == "111"
+    assert last_path.is_file()
+    assert _read_last_selection(last_path) == "111_only.mp3"
+
+
+def test_select_succeeds_when_last_selection_file_no_longer_exists_on_disk(
+    tmp_path: Path,
+) -> None:
+    """上次选的文件已被删除(目录当前只剩别的曲目)时,不应被"视为仍占着"而报错。"""
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "222_still_here.mp3")
+    last_path = tmp_path / "last_selection.json"
+    last_path.write_text(
+        json.dumps({"last_file_name": "111_deleted.mp3", "last_bgm_id": "111"}),
+        encoding="utf-8",
+    )
+
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir, last_selection_path=last_path
+    )
+
+    assert result["stub"] is False
+    assert result["bgm_ref"] == "222"
+
+
+# ---------------------------------------------------------------------------
+# select_bgm_by_directory_rotation:正常路径,跨多次运行防重复
+# ---------------------------------------------------------------------------
+def test_select_excludes_last_selection_from_candidates(tmp_path: Path) -> None:
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_a.mp3")
+    _touch_mp3(bgms_dir, "222_b.mp3")
+    last_path = tmp_path / "last_selection.json"
+    last_path.write_text(
+        json.dumps({"last_file_name": "111_a.mp3", "last_bgm_id": "111"}),
+        encoding="utf-8",
+    )
+
+    # _FirstChoiceRng 永远选候选里的第 1 个;若排除逻辑生效,候选只剩 222_b,
+    # 不会再选回 111_a。
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir, last_selection_path=last_path, rng=_FirstChoiceRng()
+    )
+
+    assert result["bgm_ref"] == "222"
+    assert result["stub"] is False
+
+
+def test_select_persists_new_choice_for_next_run_and_alternates(
+    tmp_path: Path,
+) -> None:
+    """模拟连续两次真实运行(不传 rng,走真随机):第二次结果不应与第一次相同。"""
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_a.mp3")
+    _touch_mp3(bgms_dir, "222_b.mp3")
+    last_path = tmp_path / "last_selection.json"
+
+    first = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir, last_selection_path=last_path
+    )
+    assert first["stub"] is False
+
+    second = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir, last_selection_path=last_path
+    )
+    assert second["stub"] is False
+    assert second["bgm_ref"] != first["bgm_ref"], "连续两次运行不应选中同一首"
+
+
+def test_select_output_contract_includes_fields_downstream_needs(
+    tmp_path: Path,
+) -> None:
+    """duration_ms/beats/music_id/voiceover_total_ms 等字段须齐全,供下游消费。"""
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "7553871402870491155_旅途的风景.mp3")
+    (bgms_dir / "bgm_info.json").write_text(
+        json.dumps(
+            [
+                {
+                    "name": "旅途的风景",
+                    "music_id": "7553871402870491155",
+                    "duration_ms": 190766,
+                    "category_name": "search_audio",
+                    "file_path": "resource/bgms/7553871402870491155_旅途的风景.mp3",
+                }
+            ],
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    last_path = tmp_path / "last_selection.json"
+
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir,
+        last_selection_path=last_path,
+        voiceover_total_ms=5500,
+        # 兼容旧调用方仍会传入、但新逻辑忽略的参数:
+        user_request="",
+        groups=[],
+        narration_text="",
+        lang="zh",
+    )
+
+    assert result["music_id"] == "7553871402870491155"
+    assert result["music_name"] == "旅途的风景"
+    assert result["duration_ms"] == 190766
+    assert result["beats"] == list(range(1000, 190766, 1000))
+    assert result["asset_available"] is True
+    assert result["method"] == "directory_rotation"
+    assert result["voiceover_total_ms"] == 5500
+    assert result["category_name"] == "search_audio"
+
+
+@pytest.mark.parametrize("missing", ["directory", "last_selection_file"])
+def test_select_defaults_are_safe_when_optional_paths_absent(
+    tmp_path: Path, missing: str
+) -> None:
+    """last_selection_path 指向尚不存在的文件 / 父目录时不应抛异常。"""
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_a.mp3")
+    if missing == "directory":
+        last_path = tmp_path / "nested" / "does" / "not" / "exist.json"
+    else:
+        last_path = tmp_path / "last_selection.json"
+
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir, last_selection_path=last_path
+    )
+    assert result["stub"] is False
+    assert last_path.is_file()

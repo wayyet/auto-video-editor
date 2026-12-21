@@ -85,6 +85,26 @@ def _score_library_entry(
 # ---------------------------------------------------------------------------
 # YAML 解析(简化版,主项目不引入 PyYAML)
 # ---------------------------------------------------------------------------
+def _strip_inline_comment(raw: str) -> str:
+    """去掉形如 ``value  # 注释`` 的行内注释(2026-12-21 修复)。
+
+    事故复盘:``bgm_meta_ref.yaml`` 里 ``path: ""        # 待用户配置`` 这一行,
+    旧实现只做 ``.strip('"')`` 去引号,注释文字没被切掉,导致 ``bgm_story_warm``
+    这一条的 ``path`` 字段解析成了非空字符串 ``"        # 待用户配置"``——
+    本该代表"空"的占位条目看起来却像有真实文件,select_bgm 新增的"排除空壳
+    占位条目"过滤就会把它误判为可用,继续选中它。
+
+    只在 ``#`` 前面是空白或就是开头时才当注释处理,避免把值本身含 ``#`` 的
+    情况(本文件目前没有这种值)误切。
+    """
+    idx = raw.find("#")
+    if idx == -1:
+        return raw
+    if idx == 0 or raw[idx - 1].isspace():
+        return raw[:idx]
+    return raw
+
+
 def _parse_bgm_meta_yaml(path: Path) -> dict[str, Any]:
     """读 bgm_meta_ref.yaml。
 
@@ -121,12 +141,13 @@ def _parse_bgm_meta_yaml(path: Path) -> dict[str, Any]:
             rest = line[4:]
             if ":" in rest:
                 k, v = rest.split(":", 1)
-                cur[k.strip()] = v.strip().strip('"').strip("'")
+                v = _strip_inline_comment(v.strip()).strip()
+                cur[k.strip()] = v.strip('"').strip("'")
         elif cur is not None and line.startswith("    "):
             rest = line.strip()
             if ":" in rest:
                 k, v = rest.split(":", 1)
-                v = v.strip()
+                v = _strip_inline_comment(v.strip()).strip()
                 # 列表值:["a", "b"] 或 [a, b]
                 if v.startswith("[") and v.endswith("]"):
                     inner = v[1:-1].strip()
@@ -184,8 +205,26 @@ def load_bgm_library(
         meta = load_jianying_music_library()
         if meta.get("library"):
             return meta
-        logger.info("[bgm_selector] 本机音乐曲库为空,回退 YAML 占位库")
-    return _parse_bgm_meta_yaml(yaml_path or _DEFAULT_BGM_META_PATH)
+        # 2026-12-21 新增(console-196a6f10979c 事故复盘):区分"从未收割"和
+        # "索引里有记录但全部因缓存文件失效被剔除" —— 后者几乎总是因为剪映
+        # 自己清理了 Cache/music,索引文件本身没有感知能力,需要人工重新跑
+        # scripts/harvest_jianying_music.py 才能恢复;只打一句模糊的"曲库为
+        # 空"排查时根本分不清是哪种情况。
+        diag = meta.get("diagnostics") or {}
+        if diag.get("index_status") == "all_stale":
+            logger.warning(
+                "[bgm_selector] 本机曲库索引(%s)有 %d 条记录,但全部 %d 条因缓存"
+                "文件失效被剔除(很可能是剪映清理了 Cache/music);回退 YAML 占位"
+                "库 —— 请重新执行 scripts/harvest_jianying_music.py 收割新素材",
+                diag.get("index_path", "-"), diag.get("total_indexed", 0),
+                diag.get("stale", 0),
+            )
+        else:
+            logger.info("[bgm_selector] 本机音乐曲库为空(从未收割?),回退 YAML 占位库")
+        yaml_meta = _parse_bgm_meta_yaml(_DEFAULT_BGM_META_PATH)
+        yaml_meta["diagnostics"] = diag or {"index_status": "missing"}
+        return yaml_meta
+    return _parse_bgm_meta_yaml(yaml_path)
 
 
 # ---------------------------------------------------------------------------

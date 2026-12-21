@@ -38,6 +38,11 @@ sys.stdout.reconfigure(encoding="utf-8")
 #: 索引/清单的备份音频落点(仓库相对路径前缀)
 BGMDIR_RELPATH = ("resource", "bgms")
 
+#: 2026-12-21 修复(本次 resource/bgms 引用链路排查发现):旧实现先校验剪映
+#: 缓存,缓存不可用就直接 ``continue``——已经备份过、本地文件依然健在的曲目
+#: 会因为剪映后续清空了 Cache/music 而被整条从 manifest 里剔除,导致重跑本
+#: 脚本反而把 bgm_info.json 从 N 首清空成只剩"这次缓存还活着"的 1~2 首,
+#: resource/bgms 里的 mp3 没删但清单对不上。现在先看本地 dest 文件是否已可用。
 
 def _safe_name(name: str) -> str:
     """曲名 -> 文件名安全片段:替换 Windows 非法字符与空白,保中文。"""
@@ -64,21 +69,26 @@ def _backup(index_path: Path, bgm_dir: Path, force: bool) -> int:
         if not music_id:
             print(f"  [skip] 索引条目缺 music_id: {entry.get('name')!r}")
             continue
-        cache = jy_root / str(entry.get("cache_relative_path") or "")
-        if not (cache.is_file() and cache.stat().st_size > 0):
-            print(f"  [skip] {music_id} 缓存不可用({cache.name}),不备份")
-            continue
 
         filename = f"{music_id}_{_safe_name(str(entry.get('name') or music_id))}.mp3"
         rel_path = f"{'/'.join(BGMDIR_RELPATH)}/{filename}"
         dest = bgm_dir / filename
-        if dest.is_file() and not force and dest.stat().st_size == cache.stat().st_size:
-            skipped += 1
-        else:
+        cache = jy_root / str(entry.get("cache_relative_path") or "")
+        cache_usable = cache.is_file() and cache.stat().st_size > 0
+        dest_usable = dest.is_file() and dest.stat().st_size > 0
+
+        if cache_usable and (force or not dest_usable or dest.stat().st_size != cache.stat().st_size):
             shutil.copy2(cache, dest)
             if dest.stat().st_size != cache.stat().st_size:
                 raise SystemExit(f"[backup] 字节数不一致,中止: {filename}")
             copied += 1
+        elif dest_usable:
+            # 剪映缓存已失效(被清理),但 resource/bgms 下已有的本地备份仍然
+            # 健在——继续计入 manifest,不能因为"这次读不到缓存"就把它抹掉。
+            skipped += 1
+        else:
+            print(f"  [skip] {music_id} 剪映缓存与本地备份均不可用({cache.name}),不备份")
+            continue
 
         entry["project_audio_path"] = rel_path
         manifest.append(

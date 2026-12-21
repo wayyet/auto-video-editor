@@ -61,6 +61,11 @@ def test_17a_success_returns_synth_with_fingerprint(monkeypatch: pytest.MonkeyPa
     with patch(
         "nodes.node_17_inject_english_tts.speech_synthesize",
         return_value=result,
+    ), patch(
+        "jy_common.jianying_tts.pick_non_repeating_speaker",
+        return_value=("zh_male_iclvop_xsfzzjiangjun", "正气男声"),
+    ), patch(
+        "jy_common.jianying_tts.write_last_used_speaker_id",
     ):
         out = node_17a_synthesize_english_tts(_state("Hello"))
 
@@ -70,6 +75,8 @@ def test_17a_success_returns_synth_with_fingerprint(monkeypatch: pytest.MonkeyPa
             "audio_path": "/out/tts.wav",
             "duration_ms": 500,
             "fingerprint": tts_fingerprint("Hello"),
+            "voice": "正气男声",
+            "voice_speaker_id": "zh_male_iclvop_xsfzzjiangjun",
         },
         "status_log": ["node_17a_synthesize_english_tts_done"],
     }

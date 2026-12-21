@@ -207,7 +207,7 @@ def test_production_tts_backend_gate(monkeypatch) -> None:
     monkeypatch.delenv("TTS_BACKEND", raising=False)
 
     monkeypatch.setenv("APP_ENV", "production")
-    assert _production_tts_backend_violation() is not None  # 未设置 → 违规
+    assert _production_tts_backend_violation() is None      # 未设置 → 默认 jianying,放行(2026-12-21)
     monkeypatch.setenv("TTS_BACKEND", "mock")
     assert _production_tts_backend_violation() is not None  # mock(stub)→ 违规
     monkeypatch.setenv("TTS_BACKEND", "firered")

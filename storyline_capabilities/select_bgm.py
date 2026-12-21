@@ -88,6 +88,30 @@ def select_bgm(
     }
     lib: list[dict[str, Any]] = list(meta.get("library") or [])
     dflt: dict[str, Any] = dict(meta.get("default_match") or default_match or {})
+    # 2026-12-21 新增:透传曲库诊断信息(来自 load_jianying_music_library /
+    # load_bgm_library),用于下面构造更具体的降级原因,并随结果一起带给调用方
+    # (node_select_bgm 会把它写进 status_log/error_log 和落盘的 bgm_selection
+    # 产物,不用再靠人工翻代码猜"曲库为空"到底是哪种情况)。
+    library_diag: dict[str, Any] = dict(meta.get("diagnostics") or {})
+
+    # 2026-12-21 修复(console-196a6f10979c 事故复盘):排除没有真实音频文件的
+    # 占位条目 —— bgm_meta_ref.yaml 里 path="" 的空壳记录(本机曲库为空时的
+    # 兜底占位库,见该文件头部注释"不放二进制音频文件")不应该被选中当作可用
+    # BGM。这类条目一旦被 rank_candidates/_lookup_default 选中,下游
+    # node_05_generate_draft 会因 selection 无 music_id 静默跳过自动铺轨,
+    # 组装阶段也只会把它记成 dropped_audio_segments/unresolved_audio_refs,
+    # 草稿永远落不了地,还查不出原因。这里提前把它们从候选池里摘掉,缺真实
+    # 文件时直接老实走空选择(method="empty"),让 node_12 的人工兜底正常接管。
+    usable_lib = [
+        e for e in lib if str(e.get("cache_path") or e.get("path") or "").strip()
+    ]
+    if len(usable_lib) != len(lib):
+        logger.warning(
+            "select_bgm: %d/%d 条候选因缺少真实音频文件(占位条目)被排除,"
+            "剩余可选 %d 条",
+            len(lib) - len(usable_lib), len(lib), len(usable_lib),
+        )
+    lib = usable_lib
 
     # 2. 聚合 narration 文本(启发式 + LLM prompt 都要用)
     if not narration_text:
@@ -152,7 +176,22 @@ def select_bgm(
 
     if chosen is None:
         # 兜底再兜底:库空 / yaml 没解析到,返回最小可用 stub
-        return _empty_bg_selection(reason="no library")
+        if library_diag.get("index_status") == "all_stale":
+            empty_reason = (
+                f"本机曲库索引({library_diag.get('index_path', '-')})有 "
+                f"{library_diag.get('total_indexed', 0)} 条记录,但全部 "
+                f"{library_diag.get('stale', 0)} 条因缓存文件失效被剔除"
+                "(很可能是剪映清理了 Cache/music;需重新执行 "
+                "scripts/harvest_jianying_music.py 收割新素材)"
+            )
+        elif library_diag.get("index_status") == "missing":
+            empty_reason = "本机曲库索引文件不存在(从未执行过 harvest_jianying_music.py)"
+        else:
+            empty_reason = "no library"
+        result = _empty_bg_selection(reason=empty_reason)
+        if library_diag:
+            result["library_diagnostics"] = library_diag
+        return result
 
     # 6. 节拍 + 时长
     duration_ms = int(
@@ -191,6 +230,8 @@ def select_bgm(
         val = chosen.get(key)
         if val not in (None, ""):
             result[key] = val
+    if library_diag:
+        result["library_diagnostics"] = library_diag
     return result
 
 

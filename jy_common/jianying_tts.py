@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import random
 import re
 import selectors
 import shutil
@@ -37,6 +38,7 @@ import ssl
 import subprocess
 import tempfile
 import uuid
+import time
 import wave
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -121,6 +123,104 @@ def default_speaker(lang: str = "zh") -> str:
     key = "en" if str(lang or "").lower().startswith("en") else "zh"
     env_name = "TTS_VOICE_EN" if key == "en" else "TTS_VOICE_ZH"
     return os.environ.get(env_name, "").strip() or DEFAULT_SPEAKERS[key]
+
+
+# ---------------------------------------------------------------------------
+# 音色防连续重复选择(2026-12-21)
+#
+# 背景:中文"生成配音"与英文"预合成英文 TTS"都不再从 tts_ref.yaml 里写死的
+# 精选枚举/固定默认音色选,而是每次都从本地音色表
+# jy_common/jianying_tts_speakers.csv 全量动态选一条,且必须与上一次成功
+# 合成用过的记录不同。中英文配音共用同一份"上次记录"状态(用户 2026-12-21
+# 决策:中英文合并成一份状态;并且英文配音可以复用中文音色记录,不按语言
+# 过滤候选池)。
+# ---------------------------------------------------------------------------
+class VoiceSelectionError(RuntimeError):
+    """本地音色表选不出"与上一次不同"的可用记录时抛出。
+
+    调用方必须显式处理(写 error_log / tts_issue 等),不得吞掉异常后静默
+    沿用上一次用过的音色继续合成——这是用户的明确要求。
+    """
+
+
+#: 持久化"上一次成功合成用过的 speaker_id"的状态文件,与音色表同目录。
+#: 中英文配音共用同一份状态,跨进程、跨次工作流运行都生效。
+_LAST_VOICE_STATE_PATH = Path(__file__).resolve().parent / ".last_voice_state.json"
+
+
+def list_all_speakers() -> list[tuple[str, str]]:
+    """返回音色表全量 ``(speaker_id, name_hint)``,按 CSV 原始顺序。
+
+    中英文配音都从这同一张表里选,不按语言或 ``categories`` 过滤
+    (2026-12-21:英文配音可复用中文音色记录,用户明确要求)。
+    """
+    by_id, _ = _load_speakers()
+    return list(by_id.items())
+
+
+def read_last_used_speaker_id() -> Optional[str]:
+    """读取上一次成功合成用过的 speaker_id。
+
+    文件不存在、损坏或字段缺失都视为"没有上一次",返回 ``None``,不报错
+    (首次运行/状态文件被清理都应能正常选出音色)。
+    """
+    try:
+        raw = _LAST_VOICE_STATE_PATH.read_text(encoding="utf-8")
+    except OSError:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    value = data.get("last_speaker_id") if isinstance(data, dict) else None
+    return value if isinstance(value, str) and value else None
+
+
+def write_last_used_speaker_id(speaker_id: str) -> None:
+    """把这次选中并实际发起合成的 speaker_id 落盘为"上一次"。
+
+    只应在选出音色、确定要拿它去合成之后调用;不在 :func:`pick_non_repeating_speaker`
+    内部自动写,方便调用方先确认后落盘。临时文件 + ``os.replace`` 原子写,降低并发
+    写入时文件损坏的概率;中文配音节点与英文配音节点仍有极小概率同时写入的竞态
+    窗口(TOCTOU),本实现不做跨进程文件锁。
+    """
+    payload = json.dumps(
+        {"last_speaker_id": speaker_id, "updated_at": time.time()},
+        ensure_ascii=False,
+    )
+    tmp_path = _LAST_VOICE_STATE_PATH.with_suffix(".json.tmp")
+    try:
+        tmp_path.write_text(payload, encoding="utf-8")
+        os.replace(tmp_path, _LAST_VOICE_STATE_PATH)
+    except OSError:
+        # 落盘失败不阻断配音生成本身;下一次选择会退化为"没有上一次"。
+        pass
+
+
+def pick_non_repeating_speaker() -> tuple[str, str]:
+    """从本地音色表动态选一条与上一次不同的记录,中英文配音共用。
+
+    Returns:
+        ``(speaker_id, name_hint)``。
+
+    Raises:
+        VoiceSelectionError: 音色表没有任何记录,或候选池只剩下和上一次
+            相同的那一条——这两种情况都不允许回落成沿用旧记录,必须让
+            调用方显式处理失败,而不是静默复用上一次的音色。
+    """
+    all_speakers = list_all_speakers()
+    if not all_speakers:
+        raise VoiceSelectionError(
+            "本地音色表 jy_common/jianying_tts_speakers.csv 没有任何可用记录"
+        )
+    last_id = read_last_used_speaker_id()
+    pool = [s for s in all_speakers if s[0] != last_id] if last_id else all_speakers
+    if not pool:
+        raise VoiceSelectionError(
+            f"音色表候选池只剩与上一次相同的记录(speaker_id={last_id!r}),"
+            "无法选出与上一次不同的音色"
+        )
+    return random.choice(pool)
 
 
 # ---------------------------------------------------------------------------
@@ -510,10 +610,15 @@ __all__ = [
     "PROVIDER",
     "SAMI_APP_ID",
     "SAMI_APP_KEY",
+    "VoiceSelectionError",
     "build_atempo_filter",
     "build_start_task",
     "default_speaker",
+    "list_all_speakers",
+    "pick_non_repeating_speaker",
+    "read_last_used_speaker_id",
     "read_device_identity",
     "read_wav_duration_ms",
     "resolve_speaker",
+    "write_last_used_speaker_id",
 ]

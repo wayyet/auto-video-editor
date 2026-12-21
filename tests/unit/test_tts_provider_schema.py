@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 import pytest
 
@@ -69,17 +70,28 @@ def test_all_provider_params_use_draft07_types(providers) -> None:
 
 
 def test_generated_gate_schema_keeps_enum_range_description(providers) -> None:
+    # 2026-12-21:jianying 的 voice 枚举已移除(不再由 LLM 从固定列表选,
+    # 改为运行时从本地音色表动态选取),这里改用仍保留固定枚举的 minimax
+    # 校验"enum/range/description 原样透传给 Gate schema"这条通用能力。
+    mm = gv._build_param_properties(providers["minimax"].params_schema)
+    assert mm["voice"]["type"] == "string"
+    assert "female-shaonv-jingpin" in mm["voice"]["enum"]
+    assert mm["voice"]["description"]
+    assert mm["speed"]["type"] == "number"
+    assert mm["speed"]["minimum"] == 0.5 and mm["speed"]["maximum"] == 2.0
+
     jy = gv._build_param_properties(providers["jianying"].params_schema)
-    assert jy["voice"]["type"] == "string"
-    assert "清亮男声" in jy["voice"]["enum"]
-    assert jy["voice"]["description"]
+    assert "voice" not in jy, (
+        "jianying 不应再声明 voice 字段——音色由代码在 LLM 推断之后"
+        "programmatically 注入,不经 LLM 选择"
+    )
     assert jy["speed"]["type"] == "number"
     assert jy["speed"]["minimum"] == 0.5 and jy["speed"]["maximum"] == 2.0
     assert jy["speed"]["description"]
     for name, cfg in providers.items():
         schema = {"type": "object", "properties": gv._build_param_properties(cfg.params_schema)}
         check_schema(schema)  # 非法即抛 InvalidSchema,当前 provider 全部必须合法
-        assert "required" not in schema, "不得臆造必填参数"
+        assert "required" not in schema, "不得杜撰必填参数"
 
 
 def test_alias_normalization_at_load_boundary() -> None:
@@ -142,11 +154,13 @@ def test_provider_yaml_load_fails_fast_on_bad_alias(tmp_path: Path) -> None:
 
 
 def test_inferred_values_validated_against_type_enum_range(providers) -> None:
-    schema = providers["jianying"].params_schema
+    # 2026-12-21:jianying 不再有 voice 枚举,enum/range 校验改用 minimax
+    # (通用校验逻辑与具体 provider 无关,minimax 仍保留完整 enum+range 形状)。
+    schema = providers["minimax"].params_schema
     ok, rejected = gv._validate_inferred_params(
-        {"voice": "清亮男声", "speed": 1.2, "unknown": "ignored"}, schema
+        {"voice": "female-shaonv-jingpin", "speed": 1.2, "unknown": "ignored"}, schema
     )
-    assert ok == {"voice": "清亮男声", "speed": 1.2}
+    assert ok == {"voice": "female-shaonv-jingpin", "speed": 1.2}
     assert rejected == []
     bad, rejected2 = gv._validate_inferred_params(
         {"voice": "不存在的音色", "speed": 3.0, "extra": 1}, schema
@@ -162,29 +176,33 @@ def test_gate_fail_closed_contract_unchanged() -> None:
 
 
 def test_valid_inferred_params_reach_stub_tts(tmp_path: Path) -> None:
-    client = _LLMClient({"voice": "清亮男声", "speed": 1.5})
+    # 2026-12-21:provider_name 改用 minimax——jianying 的 voice 现在由
+    # pick_non_repeating_speaker() 程序化覆盖,不再是本测试要验证的
+    # "LLM 推断参数原样进 res['params']"这条通用链路。
+    client = _LLMClient({"voice": "female-shaonv-jingpin", "speed": 1.5})
     res = gv.generate_voiceover(
         group_scripts=[{"group_id": "g1", "narration": "你好"}],
         output_dir=tmp_path,
-        provider_name="jianying",
+        provider_name="minimax",
         llm_client=client,
     )
     assert client.schemas, "应向 LLM 传完整 schema"
     check_schema(client.schemas[0])
     assert client.schemas[0]["properties"]["voice"]["enum"]
     assert client.schemas[0]["properties"]["speed"]["maximum"] == 2.0
-    assert res["params"] == {"voice": "清亮男声", "speed": 1.5}
+    assert res["params"] == {"voice": "female-shaonv-jingpin", "speed": 1.5}
     assert res["method"] == "llm_inferred_params"
     assert res["params_degrade_reason"] is None
     assert len(res["voiceover"]) == 1 and res["voiceover"][0]["duration"] > 0
 
 
 def test_invalid_inferred_params_degrade_to_defaults_with_reason(tmp_path: Path) -> None:
+    # 同上,改用 minimax 保持本测试聚焦"LLM 返回值不合规→降级为默认参数"。
     client = _LLMClient({"voice": "不存在的音色", "speed": 99})
     res = gv.generate_voiceover(
         group_scripts=[{"group_id": "g1", "narration": "你好"}],
         output_dir=tmp_path,
-        provider_name="jianying",
+        provider_name="minimax",
         llm_client=client,
     )
     check_schema(client.schemas[0])  # Gate schema 合法,不应再触发 schema_invalid
@@ -192,3 +210,49 @@ def test_invalid_inferred_params_degrade_to_defaults_with_reason(tmp_path: Path)
     assert res["method"] == "default_params"
     assert res["params_degrade_reason"] == "invalid_inferred_params"
     assert res["stub_count"] == 1, "默认参数降级仍产出配音"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-21:jianying 音色防连续重复选取(不再经 LLM 枚举)
+# ---------------------------------------------------------------------------
+def test_jianying_voice_not_requested_from_llm(tmp_path: Path) -> None:
+    """jianying 的 LLM schema 不应再包含 voice——只问 speed。"""
+    client = _LLMClient({"speed": 1.1})
+    with patch(
+        "storyline_capabilities.generate_voiceover.pick_non_repeating_speaker",
+        return_value=("zh_male_iclvop_xsfzzjiangjun", "正气男声"),
+    ), patch(
+        "storyline_capabilities.generate_voiceover.write_last_used_speaker_id"
+    ):
+        res = gv.generate_voiceover(
+            group_scripts=[{"group_id": "g1", "narration": "你好"}],
+            output_dir=tmp_path,
+            provider_name="jianying",
+            llm_client=client,
+        )
+    assert "voice" not in client.schemas[0]["properties"]
+    assert res["params"]["voice"] == "正气男声"
+    assert res["params"]["voice_speaker_id"] == "zh_male_iclvop_xsfzzjiangjun"
+
+
+def test_jianying_voice_selection_failure_fails_whole_job(tmp_path: Path) -> None:
+    """选不出与上一次不同的记录时,整组任务判失败,不回落旧音色继续合成。"""
+    from jy_common.jianying_tts import VoiceSelectionError
+
+    client = _LLMClient({"speed": 1.1})
+    with patch(
+        "storyline_capabilities.generate_voiceover.pick_non_repeating_speaker",
+        side_effect=VoiceSelectionError("候选池只剩与上一次相同的记录"),
+    ):
+        res = gv.generate_voiceover(
+            group_scripts=[{"group_id": "g1", "narration": "你好"}],
+            output_dir=tmp_path,
+            provider_name="jianying",
+            llm_client=client,
+        )
+    assert res["method"] == "voice_selection_failed"
+    assert "voice_selection_failed" in res["params_degrade_reason"]
+    assert len(res["voiceover"]) == 1
+    assert res["voiceover"][0]["duration"] == 0
+    assert "voice_selection_failed" in res["voiceover"][0]["error"]
+    assert res["errors"]

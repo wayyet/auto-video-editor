@@ -17,6 +17,10 @@
     python scripts/harvest_jianying_music.py --draft-dir <草稿目录> --dry-run
     # 写入本机索引
     python scripts/harvest_jianying_music.py --draft-dir <草稿目录>
+    # 写入本机索引后,再把本次收割且剪映缓存可用的曲目同步备份进
+    # resource/bgms/(等价于额外跑一次 scripts/backup_bgm_audio.py;
+    # 2026-12-21 新增,默认不启用,保持本脚本"只读/不碰二进制"的既有纪律)
+    python scripts/harvest_jianying_music.py --draft-dir <草稿目录> --backup-to-bgms
 """
 from __future__ import annotations
 
@@ -199,6 +203,24 @@ def _write_index(index_path: Path, entries: dict[str, dict[str, Any]]) -> None:
     os.replace(tmp, index_path)
 
 
+def _run_backup_to_bgms(index_path: Path) -> None:
+    """收割写盘后,调用 ``scripts/backup_bgm_audio.py`` 的备份逻辑把本次曲目
+    同步进仓库 ``resource/bgms/``(2026-12-21 新增,仅 ``--backup-to-bgms`` 时
+    执行)。用 ``importlib`` 按文件路径加载同目录脚本,不依赖 sys.path 顺序,
+    也不需要 scripts/ 有 ``__init__.py``。
+    """
+    import importlib.util as _ilu
+
+    backup_path = Path(__file__).resolve().parent / "backup_bgm_audio.py"
+    spec = _ilu.spec_from_file_location("backup_bgm_audio", backup_path)
+    mod = _ilu.module_from_spec(spec)
+    spec.loader.exec_module(mod)  # type: ignore[union-attr]
+
+    bgm_dir = _REPO_ROOT.joinpath(*mod.BGMDIR_RELPATH)
+    print(f"[harvest] --backup-to-bgms:同步音频到 {bgm_dir} ...")
+    mod._backup(index_path, bgm_dir, force=False)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="从剪映草稿收割云音乐素材(只读源草稿)")
     parser.add_argument(
@@ -211,6 +233,13 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tempo", default=None, help="tempo 覆盖(slow/medium/fast/unknown)")
     parser.add_argument("--notes", default=None, help="备注覆盖")
     parser.add_argument("--default", action="store_true", help="把本次收割曲目标记为默认曲")
+    parser.add_argument(
+        "--backup-to-bgms",
+        action="store_true",
+        help="写盘后把曲库里剪映缓存可用的曲目同步复制进 resource/bgms/ 并刷新"
+        "bgm_info.json(等价于额外执行一次 scripts/backup_bgm_audio.py;"
+        "--dry-run 时忽略)",
+    )
     args = parser.parse_args(argv)
 
     index_path = Path(args.index) if args.index else default_music_library_path()
@@ -268,6 +297,8 @@ def main(argv: list[str] | None = None) -> int:
     else:
         _write_index(index_path, merged)
         print(f"[ok] 索引已写盘 {index_path} 共 {len(merged)} 首(本次新增 {new_cnt})")
+        if args.backup_to_bgms:
+            _run_backup_to_bgms(index_path)
     for s in skips:
         print(f"  [skip] {s}")
     return 0

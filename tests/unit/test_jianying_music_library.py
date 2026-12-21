@@ -196,3 +196,51 @@ def test_explicit_reload_and_reset(tmp_path: Path) -> None:
     reset_music_library_cache()
     assert default_music_library_path().name == "jianying_music_library.local.jsonl"
     assert jianying_user_data_dir().name == "User Data"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-21 新增(console-196a6f10979c 事故复盘):diagnostics 字段
+# ---------------------------------------------------------------------------
+def test_missing_index_diagnostics(tmp_path: Path) -> None:
+    """索引文件根本不存在(从未收割) -> index_status=missing。"""
+    meta = load_jianying_music_library(path=tmp_path / "nope.jsonl")
+    diag = meta["diagnostics"]
+    assert diag["index_status"] == "missing"
+    assert diag["total_indexed"] == 0
+    assert diag["usable"] == 0
+    assert diag["stale"] == 0
+
+
+def test_all_entries_stale_diagnostics(tmp_path: Path) -> None:
+    """索引里有记录,但缓存文件全部不存在(剪映清理了Cache) -> index_status=all_stale。"""
+    dead1 = tmp_path / "cache" / "gone1.mp3"
+    dead2 = tmp_path / "cache" / "gone2.mp3"
+    idx = tmp_path / "lib.jsonl"
+    idx.write_text(
+        _line("1", "失效曲1", dead1) + "\n" + _line("2", "失效曲2", dead2) + "\n",
+        encoding="utf-8",
+    )
+    meta = load_jianying_music_library(path=idx)
+    assert meta["library"] == []
+    diag = meta["diagnostics"]
+    assert diag["index_status"] == "all_stale"
+    assert diag["total_indexed"] == 2
+    assert diag["usable"] == 0
+    assert diag["stale"] == 2
+
+
+def test_ok_diagnostics_when_usable_entries_exist(tmp_path: Path) -> None:
+    """至少有一条可用 -> index_status=ok,且统计数字准确。"""
+    ok_cache = _make_cache_file(tmp_path, "ok.mp3")
+    dead = tmp_path / "cache" / "gone.mp3"
+    idx = tmp_path / "lib.jsonl"
+    idx.write_text(
+        _line("1", "可用曲", ok_cache) + "\n" + _line("2", "失效曲", dead) + "\n",
+        encoding="utf-8",
+    )
+    meta = load_jianying_music_library(path=idx)
+    diag = meta["diagnostics"]
+    assert diag["index_status"] == "ok"
+    assert diag["total_indexed"] == 2
+    assert diag["usable"] == 1
+    assert diag["stale"] == 1

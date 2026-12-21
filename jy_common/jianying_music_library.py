@@ -73,9 +73,26 @@ def resolve_music_cache_path(
 ) -> str:
     """把曲库条目解析成当前设备可用的缓存绝对路径字符串(不校验存在性)。
 
-    优先级:raw_material.path 的绝对路径且当前存在 > ``cache_relative_path``
-    相对剪映用户数据根目录 > raw_material.path 原样。都解析不出时返回空串。
+    优先级(2026-12-21 修订:曲库落地 ``resource/bgms/`` 的持久本地副本优先于
+    易失效的剪映缓存 —— 根因见 ``scripts/backup_bgm_audio.py`` 头部注释):
+    1. ``project_audio_path``(``scripts/backup_bgm_audio.py`` 写入索引,指向
+       仓库 ``resource/bgms/`` 下的持久备份;剪映清理 ``Cache/music`` 不影响);
+    2. raw_material.path 的绝对路径且当前存在(刚收割、尚未执行 backup 脚本
+       时的即时可用路径);
+    3. ``cache_relative_path`` 相对剪映用户数据根目录(原始行为,剪映自己会
+       清理,不保证长期可用);
+    4. raw_material.path 原样(兜底)。
+    都解析不出时返回空串。
     """
+    project_rel = str(entry.get("project_audio_path") or "").strip()
+    if project_rel:
+        try:
+            project_abs = _REPO_ROOT / project_rel
+            if project_abs.is_file() and project_abs.stat().st_size > 0:
+                return str(project_abs)
+        except OSError:
+            pass
+
     raw = entry.get("raw_material") if isinstance(entry.get("raw_material"), dict) else {}
     raw_path = str((raw or {}).get("path") or "").strip()
     cand = Path(raw_path) if raw_path else None
@@ -160,7 +177,22 @@ def load_jianying_music_library(
     lib_path = resolve_music_library_path(path)
     if lib_path is None or not Path(lib_path).is_file():
         logger.info("[music_library] 索引不存在,返回空曲库: %s", lib_path)
-        return {"library": [], "default_match": {}, "matching": dict(_DEFAULT_MATCHING)}
+        return {
+            "library": [],
+            "default_match": {},
+            "matching": dict(_DEFAULT_MATCHING),
+            # 2026-12-21 新增(console-196a6f10979c 事故复盘):区分"索引文件根本
+            # 不存在(从未收割)"和下面"索引存在但全部条目因缓存失效被剔除"这两种
+            # 空库原因 —— 之前两种情况一律呈现为 library=[],下游只能看到"曲库为
+            # 空",排查时无从分辨是没收割过还是剪映清了缓存。
+            "diagnostics": {
+                "index_status": "missing",
+                "index_path": str(lib_path) if lib_path else "",
+                "total_indexed": 0,
+                "usable": 0,
+                "stale": 0,
+            },
+        }
 
     try:
         mtime_ns = Path(lib_path).stat().st_mtime_ns
@@ -219,6 +251,20 @@ def load_jianying_music_library(
         "library": library,
         "default_match": {"bgm_id": default_id} if default_id else {},
         "matching": dict(_DEFAULT_MATCHING),
+        "diagnostics": {
+            # 索引非空但筛不出可用条目 = "all_stale"(最常见诱因:剪映清理了
+            # Cache/music,索引里记的缓存路径全部失效);索引本就没条目或从未
+            # 收割过有效素材 = "empty_index";否则 = "ok"。
+            "index_status": (
+                "ok"
+                if library
+                else ("all_stale" if entries_by_id else "empty_index")
+            ),
+            "index_path": str(lib_path),
+            "total_indexed": len(entries_by_id),
+            "usable": usable,
+            "stale": len(invalid),
+        },
     }
     _CACHE[cache_key] = result
     logger.info(

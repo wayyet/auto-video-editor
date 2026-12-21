@@ -13,25 +13,10 @@
 
 providers:
   jianying:
-    description: "剪映朗读音色(字节 SAMI 云端;TTS_BACKEND=jianying 适配器同口径,2026-11-14)。voice 可传中文名或 speaker_id,全量音色表见 jy_common/jianying_tts_speakers.csv;解析不了回落默认 清亮男声"
+    description: "剪映朗读音色(字节 SAMI 云端;TTS_BACKEND=jianying 适配器同口径,2026-11-14)。2026-12-21起 voice 不再由 LLM 从本文件写死的枚举里选——固定列表已移除,每次改为运行时从 jy_common/jianying_tts_speakers.csv 全量动态选取一条,并与上一次成功合成用过的记录比较,确保不连续重复选到同一条(实现见 jy_common.jianying_tts.pick_non_repeating_speaker,调用方 storyline_capabilities/generate_voiceover.py 与 nodes/node_17_inject_english_tts.py)。因此这里的 params_schema 只保留 speed 供 LLM 推断,不再声明 voice 字段;voice 由代码在 LLM 推断之后 programmatically 注入,中文配音与英文配音都走同一套选择逻辑,且可互相复用对方语言下的音色记录。"
     default_base_url: "wss://sami.bytedance.com/internal/api/v2/ws"
     env_key_prefix: "TTS_JIANYING_"
     params_schema:
-      voice:
-        type: "string"
-        enum:
-          - "清亮男声"
-          - "磁性男声"
-          - "甜美女声"
-          - "温柔姐姐"
-          - "解说小帅"
-          - "沉稳解说"
-          - "译制片男"
-          - "小孩"
-          - "猴哥"
-          - "熊二"
-          - "英语女王"
-        description: "剪映朗读音色(热门列表节选)"
       speed:
         type: "number"
         range: [0.5, 2.0]

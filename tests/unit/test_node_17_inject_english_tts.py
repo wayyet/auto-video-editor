@@ -188,10 +188,12 @@ def test_node_17_uses_jianying_provider_and_3_retries(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """调 ``speech_synthesize`` 时 preferred_provider=jianying,retries=3
-    (对照 9 工具迁移 §6.3 step 5;2026-11-14 起 provider 默认剪映 SAMI,
-    英文默认音色=英语女王,env TTS_VOICE_EN 可覆盖)。
+    (对照 9 工具迁移 §6.3 step 5;2026-11-14 起 provider 默认剪映 SAMI)。
+
+    2026-12-21:音色不再固定,而是从本地音色表防重复动态选取——这里把
+    ``pick_non_repeating_speaker`` 打桩成固定返回值,断言该值被原样传给
+    ``speech_synthesize`` 的 ``voice`` 参数。
     """
-    monkeypatch.delenv("TTS_VOICE_EN", raising=False)
     captured_args: list[dict] = []
 
     def capture(args, ctx):
@@ -204,6 +206,11 @@ def test_node_17_uses_jianying_provider_and_3_retries(
     state = _state_with_segments([{"text_en": "hi"}])
 
     with patch(
+        "jy_common.jianying_tts.pick_non_repeating_speaker",
+        return_value=("zh_male_iclvop_xsfzzjiangjun", "正气男声"),
+    ), patch(
+        "jy_common.jianying_tts.write_last_used_speaker_id",
+    ), patch(
         "nodes.node_17_inject_english_tts.speech_synthesize",
         side_effect=capture,
     ):
@@ -212,7 +219,32 @@ def test_node_17_uses_jianying_provider_and_3_retries(
     sent = captured_args[0]
     assert sent["preferred_provider"] == "jianying"
     assert sent["retries"] == 3
-    assert sent["voice"] == "英语女王"
+    assert sent["voice"] == "正气男声"
+
+
+def test_node_17_voice_selection_failure_surfaces_as_tts_issue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """2026-12-21:本地音色表选不出与上一次不同的记录时,``tts_issue``
+    必须明确带出失败原因,``en_audio_path`` 仍为 ``None``——绝不回落
+    沿用上一次用过的旧音色继续合成。
+    """
+    from jy_common.jianying_tts import VoiceSelectionError
+
+    state = _state_with_segments([{"text_en": "hi"}])
+
+    with patch(
+        "jy_common.jianying_tts.pick_non_repeating_speaker",
+        side_effect=VoiceSelectionError("候选池只剩与上一次相同的记录"),
+    ), patch(
+        "nodes.node_17_inject_english_tts.speech_synthesize"
+    ) as fake_synth:
+        out = node_17_inject_english_tts(state)
+
+    fake_synth.assert_not_called()
+    assert out["en_audio_path"] is None
+    assert "voice_selection_failed" in out["tts_issue"]
+    assert out.get("error_log")
 
 
 # ---------------------------------------------------------------------------
