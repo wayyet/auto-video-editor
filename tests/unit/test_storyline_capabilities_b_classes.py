@@ -31,6 +31,7 @@ from storyline_capabilities.generate_script import (
     SCRIPT_CAPTION_MAX_CHARS,
     build_chars_budget,
     generate_script,
+    validate_script_duration,
 )
 from storyline_capabilities.recommend_transition import recommend_transition
 from storyline_capabilities.recommend_text import recommend_text
@@ -444,6 +445,30 @@ def test_generate_script_chars_budget_equal_split_of_target() -> None:
     assert build_chars_budget(35000, 0, "zh") == (84, 140)
     assert build_chars_budget(25000, 50, "zh") == (1, 2)      # 每组 0.5 秒 × 4 = 2
     assert build_chars_budget(200, 50, "zh") == (1, 1)        # 每组 4 毫秒 → 下限钳到 1
+
+
+def test_validate_script_duration_flags_console_5be26404f525_shortfall() -> None:
+    """第18期:130 字 / 3 组 / 目标 35s → 预计约 26.2s,偏差 >3s 必须告警。"""
+    result = {
+        "group_scripts": [
+            {"narration": "甲" * 45},
+            {"narration": "乙" * 39},
+            {"narration": "丙" * 46},
+        ]
+    }
+    check = validate_script_duration(result, 35000, "zh")
+    assert check["total_chars"] == 130
+    assert check["estimated_duration_ms"] == int(130 / 4.96 * 1000)
+    assert check["diff_ms"] < -3000
+    assert check["ok"] is False
+    assert check["warning"] and "短于目标" in check["warning"]
+
+
+def test_validate_script_duration_passes_when_close_to_target() -> None:
+    result = {"group_scripts": [{"narration": "甲" * 70}, {"narration": "乙" * 70}]}
+    check = validate_script_duration(result, 28000, "zh")
+    assert check["ok"] is True
+    assert check["warning"] is None
 
 
 def test_recommend_transition_no_input() -> None:

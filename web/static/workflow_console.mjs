@@ -57,6 +57,7 @@ export const CONSOLE_API_PATHS = Object.freeze({
   // 2026-12-21(第17期):背景音乐收割作业(启动/轮询/最近一次,只读剪映草稿与缓存)
   harvestBgm: "/api/console/bgm/harvest",
   harvestBgmLatest: "/api/console/bgm/harvest/latest",
+  harvestBgmKeywords: "/api/console/bgm/keywords",
   harvestBgmStatus: (jobId) => `/api/console/bgm/harvest/${encodeURIComponent(jobId)}`,
   // 只读探针:人工关卡恢复指引
   resumeStatus: (threadId) => `/api/workflow/runs/${encodeURIComponent(threadId)}/resume-status`,

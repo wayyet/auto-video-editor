@@ -158,12 +158,42 @@ def _build_video_material(jy, path: str, crop: dict[str, float] | None):
     return jy.VideoMaterial(path)
 
 
+def _clamp_source_timerange(
+    source_in_us: int,
+    source_duration_us: int,
+    material_duration_us: int,
+) -> tuple[int, int, bool]:
+    """把源时间范围钳进素材真实时长(2026-12-22 修复 console-5be26404f525)。
+
+    根因:上游媒体探测用容器 format duration(0004.mp4=28633ms),而 SDK
+    ``VideoMaterial.duration`` 取视频流时长(28561ms),末段 source_out 超出
+    72ms 时 SDK 构造 ``VideoSegment`` 直接抛 ValueError,导致**整次 SDK 编译
+    失败**(字幕/转场/特效全部未落草稿)。此处只钳源范围、保持目标时长不变
+    (速度由 SDK 按 源跨度/目标跨度 重算),并记录 degradation 供审计。
+    """
+    src_in = int(source_in_us or 0)
+    src_dur = int(source_duration_us or 0)
+    mat_dur = int(material_duration_us or 0)
+    if mat_dur <= 0 or src_dur <= 0:
+        return src_in, src_dur, False
+    clamped = False
+    if src_in >= mat_dur:
+        src_in = 0
+        clamped = True
+    end = src_in + src_dur
+    if end > mat_dur:
+        src_dur = max(1, mat_dur - src_in)
+        clamped = True
+    return src_in, src_dur, clamped
+
+
 def _build_clips(
     script,
     spec: DraftBuildSpec,
     refs: dict[str, Any],
     *,
     video_material_factory: VideoMaterialFactory | None = None,
+    degradations: list[dict[str, Any]] | None = None,
 ) -> list[tuple]:
     """时间线视频片段 → SDK VideoSegment(顺序 = spec.order/target start)。
 
@@ -188,11 +218,26 @@ def _build_clips(
             material.material_name = clip.clip_id
         except Exception:  # noqa: BLE001 - 替身/异常素材不影响编译主流程
             pass
+        src_in, src_dur, clamped = _clamp_source_timerange(
+            int(clip.source_in_us),
+            int(clip.source_duration_us),
+            int(getattr(material, "duration", 0) or 0),
+        )
+        if clamped and degradations is not None:
+            degradations.append({
+                "kind": "video_source_range_clamped",
+                "clip_id": clip.clip_id,
+                "requested_source_in_us": int(clip.source_in_us),
+                "requested_source_duration_us": int(clip.source_duration_us),
+                "clamped_source_in_us": src_in,
+                "clamped_source_duration_us": src_dur,
+                "material_duration_us": int(getattr(material, "duration", 0) or 0),
+            })
         clip_settings = _build_clip_settings(jy, transform)
         segment = jy.VideoSegment(
             material,
             jy.Timerange(int(clip.target_start_us), int(clip.target_duration_us)),
-            source_timerange=jy.Timerange(int(clip.source_in_us), int(clip.source_duration_us)),
+            source_timerange=jy.Timerange(src_in, src_dur),
             volume=float(clip.volume),
             clip_settings=clip_settings,
         )
@@ -268,6 +313,7 @@ def _build_audio_clips(
     refs: dict[str, Any],
     *,
     audio_material_factory: AudioMaterialFactory | None = None,
+    degradations: list[dict[str, Any]] | None = None,
 ) -> list[AudioClipSpec]:
     """音频片段(BGM/配音/人工)→ SDK AudioSegment(按 role 分轨,含淡入淡出)。"""
     jy = sdk()
@@ -279,12 +325,28 @@ def _build_audio_clips(
             material = audio_material_factory(audio.source_path)
         else:
             material = jy.AudioMaterial(audio.source_path)
+        src_start = int(audio.source_start_us)
+        src_dur = int(audio.source_duration_us)
+        if src_dur > 0:
+            src_start, src_dur, clamped = _clamp_source_timerange(
+                src_start, src_dur, int(getattr(material, "duration", 0) or 0)
+            )
+            if clamped and degradations is not None:
+                degradations.append({
+                    "kind": "audio_source_range_clamped",
+                    "audio_id": audio.audio_id,
+                    "requested_source_start_us": int(audio.source_start_us),
+                    "requested_source_duration_us": int(audio.source_duration_us),
+                    "clamped_source_start_us": src_start,
+                    "clamped_source_duration_us": src_dur,
+                    "material_duration_us": int(getattr(material, "duration", 0) or 0),
+                })
         segment = jy.AudioSegment(
             material,
             jy.Timerange(int(audio.target_start_us), int(audio.target_duration_us)),
             source_timerange=(
-                jy.Timerange(int(audio.source_start_us), int(audio.source_duration_us))
-                if audio.source_duration_us > 0
+                jy.Timerange(src_start, src_dur)
+                if src_dur > 0
                 else None
             ),
             volume=float(audio.volume),
@@ -718,12 +780,13 @@ def compile_spec(
 
     script = new_script(spec)
     refs = append_base_tracks(script, spec)
+    degradations: list[dict[str, Any]] = []
     built_clips = _build_clips(
-        script, spec, refs, video_material_factory=video_material_factory
+        script, spec, refs, video_material_factory=video_material_factory,
+        degradations=degradations,
     )
     # 阶段5:转场(前段挂载)/视频特效/视频动画 —— 先挂效果,再统一落轨
     # (SDK 在 add_segment 时注册 transition/effects/动画素材)
-    degradations: list[dict[str, Any]] = []
     transitions_applied = _build_transitions(script, spec, built_clips, degradations)
     seg_by_clip_id = {clip.clip_id: seg for clip, seg in built_clips}
     video_effects_applied = _build_video_effects(spec, seg_by_clip_id, degradations)
@@ -734,7 +797,8 @@ def compile_spec(
     for _clip, _seg in built_clips:
         script.add_segment(_seg, refs["video"])
     audio_clips = _build_audio_clips(
-        script, spec, refs, audio_material_factory=audio_material_factory
+        script, spec, refs, audio_material_factory=audio_material_factory,
+        degradations=degradations,
     )
     built_subs = _build_subtitles(script, spec, refs)
     decoration_counts = _apply_text_decorations(

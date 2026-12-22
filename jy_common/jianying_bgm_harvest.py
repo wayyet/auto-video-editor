@@ -59,6 +59,11 @@ _MOOD_HINTS: list[tuple[str, str]] = [
     ("伤感", "sad"), ("忧伤", "sad"), ("悲伤", "sad"),
     ("怀旧", "memory"), ("回忆", "memory"), ("温暖", "warm"), ("温馨", "warm"),
     ("island", "happy"), ("sunny", "happy"), ("upbeat", "happy"),
+    # 2026-12-22 冬至主题选曲修复:节日/节气标签推导(与 bgm_selector 关键词表对齐)
+    ("节日", "festival"), ("佳节", "festival"), ("团圆", "festival"),
+    ("过节", "festival"), ("冬至", "festival"), ("冬至", "winter_solstice"),
+    ("二十四节气", "winter_solstice"), ("新年", "festival"), ("元旦", "festival"),
+    ("春节", "festival"), ("festival", "festival"), ("holiday", "festival"),
 ]
 
 #: 作业阶段与进度区间
@@ -235,6 +240,20 @@ def _derive_mood(text: str) -> list[str]:
         if kw.lower() in lowered and tag not in tags:
             tags.append(tag)
     return tags
+
+
+def _new_track_names(merged: Any, new_ids: Iterable[str]) -> list[str]:
+    """本次新增曲目(``new_ids``)对应的曲名列表(供收割后追加维护关键词表)。"""
+    names: list[str] = []
+    ids = [str(x) for x in (new_ids or [])]
+    if isinstance(merged, dict):
+        for mid in ids:
+            entry = merged.get(mid)
+            if isinstance(entry, dict):
+                name = str(entry.get("name") or "").strip()
+                if name:
+                    names.append(name)
+    return names
 
 
 def validate_music_id(raw: Any) -> Optional[str]:
@@ -1760,6 +1779,7 @@ def run_bgm_harvest(
         "rollback_snapshot": str(snapshot_dir) if snapshot_dir else None,
         "merged": list(merged.values()),
         "new_ids": new_ids,
+        "new_names": _new_track_names(merged, new_ids),
         "updated_ids": updated_ids,
     }
 

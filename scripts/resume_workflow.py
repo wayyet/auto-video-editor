@@ -170,8 +170,9 @@ def _apply_llm_backend(backend: Optional[str]) -> None:
     """恢复执行前注入 LLM 后端(与 run_workflow.py 同款;第二期阶段 5)。
 
     2026-11-17 P1 起改走公共装配 ``agent_gate.bootstrap.install_llm_backend``:
-    同一个 client 实例同时注入 VLM 与英文翻译(``LLMTranslateClient``)——
-    避免恢复执行后翻译能力退回 Mock(修订计划 §5.3 三入口对齐)。
+    同一个 client 实例同时注入 VLM、英文翻译(``LLMTranslateClient``)与
+    英文字幕生成(``LLMSubtitleGenerateClient``)—— 避免恢复执行后翻译/字幕
+    生成能力退回 Mock(修订计划 §5.3 三入口对齐)。
     不传时**不注入** —— 旧 CLI 行为完全不变。
     gate 后端需要 mailbox,不在本入口的选择集内(agent_gate CLI 自行处理)。
     """

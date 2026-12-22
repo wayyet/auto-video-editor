@@ -267,6 +267,7 @@ def _group_spans_from_draft(
         if isinstance(m, dict) and m.get("media_id")
     }
     key_to_clip: dict[tuple[str, int, int], dict] = {}
+    clip_path_key: dict[int, str] = {}
     for c in clips:
         m = media.get(str(c.get("source_media_id") or ""))
         if not m:
@@ -275,9 +276,11 @@ def _group_spans_from_draft(
             path = file_uri_to_path(str(m.get("file_uri") or ""))
         except ValueError:
             continue
+        pk = _norm_path_key(path)
+        clip_path_key[id(c)] = pk
         in_us = int(c.get("source_in_ms", 0) or 0) * 1000
         dur_us = (int(c.get("source_out_ms", 0) or 0) - int(c.get("source_in_ms", 0) or 0)) * 1000
-        key_to_clip.setdefault((_norm_path_key(path), in_us, dur_us), c)
+        key_to_clip.setdefault((pk, in_us, dur_us), c)
 
     mat_path_by_id: dict[str, str] = {}
     for v in (draft.get("materials") or {}).get("videos") or []:
@@ -307,7 +310,9 @@ def _group_spans_from_draft(
     if not draft_segs:
         return None
 
-    # 段 → clip:先源范围精确匹配,miss 的段再顺序配对(仅当段数与 clips 一致)
+    # 段 → clip:先源范围精确匹配;miss 的段优先顺序配对(段数与 clips 一致时),
+    # 段数不一致时按"同素材路径 + 未占用 + 源起点最近"兜底(2026-12-22:
+    # 编译器钳制源范围/上游段数变化时不再整组丢字幕)。
     matched: list[dict | None] = []
     misses: list[int] = []
     for i, seg in enumerate(draft_segs):
@@ -317,10 +322,34 @@ def _group_spans_from_draft(
         matched.append(clip)
         if clip is None:
             misses.append(i)
-    if misses and len(draft_segs) == len(clips):
-        ordered = sorted(clips, key=lambda c: int(c.get("timeline_in_ms", 0) or 0))
-        for i in misses:
-            matched[i] = ordered[i]
+    if misses:
+        ordered = sorted(
+            clips,
+            key=lambda c: (int(c.get("timeline_in_ms", 0) or 0), str(c.get("clip_id") or "")),
+        )
+        if len(draft_segs) == len(clips):
+            for i in misses:
+                matched[i] = ordered[i]
+        else:
+            used = {id(c) for c in matched if c is not None}
+            for i in misses:
+                seg = draft_segs[i]
+                pk = _norm_path_key(seg["path"])
+                cands = [
+                    c for c in ordered
+                    if id(c) not in used and clip_path_key.get(id(c)) == pk
+                ]
+                if not cands:
+                    continue
+                best = min(
+                    cands,
+                    key=lambda c: (
+                        abs(int(c.get("source_in_ms", 0) or 0) * 1000 - seg["src_start"]),
+                        abs(int(c.get("timeline_in_ms", 0) or 0) * 1000 - seg["tgt_start"]),
+                    ),
+                )
+                matched[i] = best
+                used.add(id(best))
 
     vo_group = _voiceover_to_group(state, plan)
     spans: dict[str, tuple[int, int]] = {}
@@ -377,6 +406,7 @@ def _build_zh_subtitles(
     for gid, (start_us, end_us) in sorted(spans.items(), key=lambda kv: kv[1][0]):
         text = (narration.get(gid) or "").strip()
         if not text:
+            notes.append(f"组 {gid} 旁白为空,跳过该组字幕")
             continue
         sentences = _split_sentences(text)
         # 逐组样式:group_id 与 recommend_text.items[].group_id 同源(见

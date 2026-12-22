@@ -31,6 +31,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import sys
 from pathlib import Path
 
@@ -114,6 +115,19 @@ def _language_from_stem(stem: str) -> str:
 
 def _derive_template_id(stem: str, version: int) -> str:
     return f"{stem}_v{version}"
+
+
+def _preserved_priority_weight(prev: dict | None) -> float:
+    """保留旧条目的 priority_weight;缺失/非法/非正值一律回退 1.0。
+
+    业务权重只能由 meta.json 明确配置,不能由 LLM 标注决定,也不能在重标时丢失。
+    """
+    raw = (prev or {}).get("priority_weight", 1.0)
+    try:
+        weight = float(raw)
+    except (TypeError, ValueError):
+        return 1.0
+    return weight if math.isfinite(weight) and weight > 0 else 1.0
 
 
 def _llm_label(content: str) -> tuple[str, list[str]]:
@@ -204,6 +218,7 @@ def main() -> int:
                     "content_sha256": sha,
                     "version": version,
                     "enabled": bool(prev.get("enabled", True)),
+                    "priority_weight": _preserved_priority_weight(prev),
                 }
             )
             print(f"[复用] {rel_path}: 内容未变,保留旧标注")
@@ -233,6 +248,7 @@ def main() -> int:
                 "content_sha256": sha,
                 "version": version,
                 "enabled": bool((prev or {}).get("enabled", True)),
+                "priority_weight": _preserved_priority_weight(prev),
             }
         )
         print(f"[标注] {rel_path}: v{version} {description} {tags}")

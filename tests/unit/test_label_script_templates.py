@@ -32,6 +32,7 @@ def _make_lib(root: Path, files: dict[str, str], *, with_meta: bool = True) -> P
                 "content_sha256": hashlib.sha256(text.encode("utf-8")).hexdigest(),
                 "version": 1,
                 "enabled": True,
+                "priority_weight": 1.0,
             }
         )
     if with_meta:
@@ -211,3 +212,120 @@ def test_description_limit_is_30_chars(monkeypatch: pytest.MonkeyPatch) -> None:
         _llm_label("正文")
     _patch_client(monkeypatch, _CountingRealClient("字" * 30, ["Life"]))
     assert _llm_label("正文") == ("字" * 30, ["Life"])
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-22 第17期:--apply / 重标 / --only 必须保留 priority_weight
+# ---------------------------------------------------------------------------
+def _set_weight(root: Path, path: str, weight: object) -> None:
+    meta_path = root / "meta.json"
+    doc = json.loads(meta_path.read_text(encoding="utf-8"))
+    for it in doc["templates"]:
+        if it["path"] == path:
+            it["priority_weight"] = weight
+    meta_path.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+
+def _weights(root: Path) -> dict[str, object]:
+    doc = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+    return {it["path"]: it.get("priority_weight") for it in doc["templates"]}
+
+
+def test_apply_reuse_preserves_priority_weight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """内容未变复用旧标注时,旅游攻略的 2.0 权重不得被删除。"""
+    root = _make_lib(
+        tmp_path, {"travel_guide_zh.txt": "攻略正文", "daily_vlog_zh.txt": "日常正文"}
+    )
+    _set_weight(root, "templates/travel_guide_zh.txt", 2.0)
+
+    rc = _run(monkeypatch, root, "--apply")
+    assert rc == 0
+    weights = _weights(root)
+    assert weights["templates/travel_guide_zh.txt"] == 2.0
+    assert weights["templates/daily_vlog_zh.txt"] == 1.0
+
+
+def test_relabel_preserves_priority_weight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """正文变化并重新标注后,原有权重仍被保留。"""
+    root = _make_lib(tmp_path, {"travel_guide_zh.txt": "旧正文"})
+    _set_weight(root, "templates/travel_guide_zh.txt", 2.0)
+    (root / "templates" / "travel_guide_zh.txt").write_text("新正文", encoding="utf-8")
+    _patch_client(monkeypatch, _CountingRealClient("全新描述", ["Travel"]))
+
+    rc = _run(monkeypatch, root, "--apply")
+    assert rc == 0
+    doc = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+    entry = doc["templates"][0]
+    assert entry["template_id"] == "travel_guide_zh_v2" and entry["version"] == 2
+    assert entry["priority_weight"] == 2.0
+
+
+def test_only_relabel_preserves_weights_for_named_and_unnamed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--only 重标点名模板时,点名模板与未点名模板的既有权重都不被破坏。"""
+    root = _make_lib(
+        tmp_path, {"travel_guide_zh.txt": "攻略正文", "other_zh.txt": "正文乙"}
+    )
+    _set_weight(root, "templates/travel_guide_zh.txt", 2.0)
+    _set_weight(root, "templates/other_zh.txt", 1.5)
+    _patch_client(monkeypatch, _CountingRealClient("全新描述", ["Travel"]))
+
+    rc = _run(monkeypatch, root, "--apply", "--only", "other_zh.txt")
+    assert rc == 0
+    weights = _weights(root)
+    assert weights["templates/travel_guide_zh.txt"] == 2.0
+    assert weights["templates/other_zh.txt"] == 1.5
+
+
+def test_new_template_defaults_priority_weight_to_1(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """新文件没有旧记录时默认写入 1.0;业务权重(如 1.5)由 meta 明确配置。"""
+    root = _make_lib(tmp_path, {"daily_vlog_zh.txt": "日常正文"})
+    (root / "templates" / "festival_zh.txt").write_text("节日正文", encoding="utf-8")
+    _patch_client(monkeypatch, _CountingRealClient("节日氛围文案", ["Life", "Family"]))
+
+    rc = _run(monkeypatch, root, "--apply")
+    assert rc == 0
+    weights = _weights(root)
+    assert weights["templates/festival_zh.txt"] == 1.0
+    assert weights["templates/daily_vlog_zh.txt"] == 1.0
+
+
+def test_invalid_priority_weight_falls_back_to_1() -> None:
+    from scripts.label_script_templates import _preserved_priority_weight
+
+    assert _preserved_priority_weight(None) == 1.0
+    assert _preserved_priority_weight({}) == 1.0
+    assert _preserved_priority_weight({"priority_weight": "abc"}) == 1.0
+    assert _preserved_priority_weight({"priority_weight": 0}) == 1.0
+    assert _preserved_priority_weight({"priority_weight": -2.0}) == 1.0
+    assert _preserved_priority_weight({"priority_weight": float("nan")}) == 1.0
+    assert _preserved_priority_weight({"priority_weight": float("inf")}) == 1.0
+    assert _preserved_priority_weight({"priority_weight": "2.5"}) == 2.5
+
+
+def test_dry_run_after_explicit_festival_weight_keeps_weights(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
+) -> None:
+    """手工把节日模板设为 1.5 后 dry-run:权重不丢失、不写回 meta.json。"""
+    root = _make_lib(
+        tmp_path, {"festival_zh.txt": "节日正文", "travel_guide_zh.txt": "攻略正文"}
+    )
+    _set_weight(root, "templates/festival_zh.txt", 1.5)
+    _set_weight(root, "templates/travel_guide_zh.txt", 2.0)
+    before = (root / "meta.json").read_text(encoding="utf-8")
+
+    rc = _run(monkeypatch, root)
+    assert rc == 0
+    out = capsys.readouterr().out
+    assert (root / "meta.json").read_text(encoding="utf-8") == before
+    preview = json.loads(out.split("--- dry-run 结果", 1)[1].split("---", 1)[1])
+    weights = {it["path"]: it["priority_weight"] for it in preview["templates"]}
+    assert weights["templates/festival_zh.txt"] == 1.5
+    assert weights["templates/travel_guide_zh.txt"] == 2.0

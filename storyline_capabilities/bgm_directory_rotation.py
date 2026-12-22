@@ -33,7 +33,12 @@ import random
 from pathlib import Path
 from typing import Any, Optional
 
-from storyline_capabilities.bgm_selector import compute_beats_ms
+from storyline_capabilities.bgm_selector import (
+    _match_mood_tags,
+    _score_library_entry,
+    compute_beats_ms,
+    derive_mood_tags,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -148,15 +153,22 @@ def scan_bgm_directory(bgms_dir: Optional[Path] = None) -> list[dict[str, Any]]:
         p = item["path"]
         meta = item["meta"]
         music_id = item["music_id"]
+        music_name = str(meta.get("name") or p.stem)
+        mood = [str(m) for m in (meta.get("mood") or []) if str(m or "").strip()]
+        # 2026-12-22:曲名含「冬至/节日/团圆」等关键词时自动补节日/节气标签
+        # (旧曲库条目 mood 未回填也能命中主题;已有标签顺序不变)
+        for tag in derive_mood_tags(music_name):
+            if tag not in mood:
+                mood.append(tag)
         candidates.append(
             {
                 "bgm_id": music_id,
                 "music_id": music_id,
                 "file_name": p.name,
-                "music_name": str(meta.get("name") or p.stem),
+                "music_name": music_name,
                 "path": str(p),
                 "cache_path": str(p),
-                "mood": list(meta.get("mood") or []),
+                "mood": mood,
                 "duration_ms": int(meta.get("duration_ms") or 0),
                 "tempo": str(meta.get("tempo") or "unknown"),
                 "category_name": str(meta.get("category_name") or ""),
@@ -224,14 +236,16 @@ def select_bgm_by_directory_rotation(
     last_selection_path: Optional[Path] = None,
     rng: Optional[random.Random] = None,
     voiceover_total_ms: int = 0,
+    user_request: str = "",
+    narration_text: str = "",
     **_compat_kwargs: Any,
 ) -> dict[str, Any]:
-    """node④ storyline_select_bgm 的选曲实现:扫描目录 + 跨运行防重复随机选一首。
+    """node④ storyline_select_bgm 的选曲实现:目录扫描 + 主题优先 + 跨运行防重复。
 
-    ``_compat_kwargs`` 吸收调用方(``node_select_bgm.py``)仍会传入的
-    ``user_request``/``groups``/``narration_text``/``lang`` 等参数 —— 新逻辑
-    不做情绪/LLM 匹配,不消费它们,但也不因为调用方仍传了这些 kwargs 而报错,
-    保持节点侧调用形态不变。
+    2026-12-22 冬至主题修复:先按 ``user_request`` + ``narration_text`` 抽取
+    mood 标签(``bgm_selector`` 关键词表,含 festival/winter_solstice),在候选
+    中优先取最高分的主题匹配池,再在池内做"排除上次选择 + 随机";无任何主题
+    命中时保持原"全目录排除上次后随机"行为(向后兼容)。
 
     Args:
         bgms_dir: 背景音乐素材目录;None 时用 ``DEFAULT_BGMS_DIR``
@@ -241,6 +255,7 @@ def select_bgm_by_directory_rotation(
         rng: 注入的随机数生成器(单测用);None 时用全局 ``random`` 模块。
         voiceover_total_ms: 透传字段,不参与选曲,仅为保持
             ``storyline_bgm_selection.voiceover_total_ms`` 输出契约不变。
+        user_request / narration_text: 主题文本(供节日/情绪标签匹配)。
 
     Returns:
         与 ``storyline_bgm_selection`` 既有字段契约兼容的 dict;任何情况都返回
@@ -261,8 +276,30 @@ def select_bgm_by_directory_rotation(
     if not candidates:
         return _error_result(f"目录中没有可用背景音乐文件: {d}", vo_total)
 
+    theme_text = f"{user_request or ''}\n{narration_text or ''}".strip()
+    matched_moods = _match_mood_tags(theme_text)
+    pool = candidates
+    theme_note = ""
+    if matched_moods:
+        scored = [
+            (_score_library_entry(c, matched_moods, theme_text), c)
+            for c in candidates
+        ]
+        best_score = max(s for s, _c in scored)
+        if best_score > 0:
+            pool = [c for s, c in scored if s == best_score]
+            theme_note = (
+                f"主题匹配 {','.join(sorted(matched_moods))} 命中{len(pool)}首"
+                f"(最高分{best_score}),"
+            )
+
     last_file_name = _read_last_selection(state_path)
-    remaining = [c for c in candidates if c["file_name"] != last_file_name]
+    remaining = [c for c in pool if c["file_name"] != last_file_name]
+    theme_fallback = False
+    if not remaining and pool is not candidates:
+        # 主题池里唯一候选恰好是上次选择 → 回退全目录剩余,优先保证不重复
+        remaining = [c for c in candidates if c["file_name"] != last_file_name]
+        theme_fallback = bool(remaining)
 
     if not remaining:
         if len(candidates) == 1:
@@ -298,7 +335,10 @@ def select_bgm_by_directory_rotation(
         "default_volume": float(chosen.get("default_volume") or 0.35),
         "reason": (
             f"目录扫描随机选曲(候选{len(candidates)}首,"
-            f"排除上次选择后{len(remaining)}首可选)"
+            f"{theme_note}"
+            f"排除上次选择后{len(remaining)}首可选"
+            + (",主题池仅剩上次选择已回退全目录" if theme_fallback else "")
+            + ")"
         ),
         "method": "directory_rotation",
         "stub": False,

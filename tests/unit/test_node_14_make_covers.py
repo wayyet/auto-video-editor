@@ -156,7 +156,13 @@ def test_node_14_produces_three_ratios(tmp_path: Path) -> None:
     assert ratios == ["16:9", "4:3", "9:16"]
     for c in covers:
         assert Path(c["zh_path"]).exists()
-        assert c["text_bbox"]["w"] > 0
+        # 第18期:封面默认不绘制文字(纯画面帧),text_bbox 保留字段但宽高为 0
+        assert c["text_bbox"]["w"] == 0
+        assert c["text_bbox"]["h"] == 0
+        # 纯色源帧裁切后不应出现文字描边/填充像素(每通道极值相等)
+        img = Image.open(c["zh_path"]).convert("RGB")
+        for lo, hi in img.getextrema():
+            assert lo == hi
     assert "node_14_make_covers_done" in out["status_log"]
 
 

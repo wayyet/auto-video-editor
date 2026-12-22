@@ -97,6 +97,7 @@ runtime/bgm_harvest_backups/
 # BGM 目录扫描防重复选曲的"上一次选择记录"(node④ storyline_select_bgm 2026-12-21 新增;
 # 纯本机运行时状态,不入库)
 runtime/bgm_last_selection.local.json
+runtime/bgm_keyword_table.local.json
 
 # TTS 选音色的"上一次选择记录"(jianying_tts.py 运行时生成,含音色 ID 与时间戳;
 # 纯本机运行时状态,不入库)

@@ -18,7 +18,9 @@ import pytest
 
 from config import DEFAULT_TARGET_DURATION_MS
 import nodes.storyline.node_generate_script as gs_node_mod
+import nodes.storyline.node_script_template_recommendation as rec_node_mod
 from storyline_capabilities.generate_script import generate_script
+from storyline_capabilities.script_template_rec import load_template_catalog
 from storyline_capabilities.prompts import (
     load_prompt,
     render_prompt,
@@ -311,3 +313,75 @@ def test_node_non_ok_status_records_reason(
     script = json.loads(Path(out["storyline_script_artifact"]).read_text(encoding="utf-8"))
     assert script["template_ref"]["applied"] is False
     assert script["template_ref"]["reason"] == "status=no_match"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-22 第17期:节日氛围模板正文注入
+# ---------------------------------------------------------------------------
+_FESTIVAL_PROMPT = """视频主题：冬至节气的节日氛围日常记录。请为每个分组写节日旁白，文案风格：日常碎碎念，多用短句，像跟朋友分享这个节日的温暖。
+内容优先突出素材中实际出现的节日布置、人物互动、食物和现场氛围；画面本身给到好看细节的，顺带点一句，没有对应镜头时不要补写。
+网页资料只作这次节日的参考，别说成自己亲眼所见；具体时间、价格等易变信息不写数值；不夸大、不虚构。
+旁白只写要念出来的口播内容，不写标题，也不解释剪辑手法。每段字数以分组信息里的 script_chars_budget 为准。
+
+【主题】冬至节气节日氛围日常记录
+【检索】冬至节气习俗、团圆活动、节日氛围布置、应景食物
+【开场】开头使用强动势甩镜风格转场，并配醒目大字标题
+【标题】冬至这一桌团圆饭"""
+
+
+def test_festival_template_content_enters_real_user_prompt_with_trace_evidence() -> None:
+    """能力层:真实 festival_zh_v1 正文进入 user prompt,trace 标记 script_template_injected=true。"""
+    cat = load_template_catalog()
+    festival = next(e for e in cat.entries if e.template_id == "festival_zh_v1")
+    client = _CaptureClient()
+    result = generate_script(groups=_GROUPS, script_template=festival.content, client=client)
+    user_prompt = client.calls[0]["user_prompt"]
+    assert "【节日氛围文案模板】" in user_prompt
+    assert "开场·节日钩子:" in user_prompt
+    assert result["llm_trace"]["script_template_injected"] is True
+
+
+def test_festival_plan_flows_from_recommendation_node_to_generate_script_node(
+    tmp_path: Path, capture_capability: list[dict]
+) -> None:
+    """节点层:推荐节点产物 → 生成节点读取并注入节日模板正文,script.json 记录 template_ref。"""
+    rec_node_mod._RECO_CACHE.clear()
+    st = _base_state(
+        tmp_path,
+        storyline_targets={"script_request": _FESTIVAL_PROMPT, "target_duration_ms": 60000},
+    )
+    Path(st["storyline_groups_artifact"]).write_text(
+        json.dumps(
+            {
+                "groups": [
+                    {"group_id": "group_0001", "theme": "冬至餐桌布置与食物", "clips": []},
+                    {"group_id": "group_0002", "theme": "一家人包汤圆", "clips": []},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    und_path = tmp_path / "outputs" / "storyline" / "understanding.json"
+    und_path.write_text(
+        json.dumps(
+            {"overall": "一家人围坐包汤圆吃饺子，屋内暖灯与冬至节日布置，窗外冬日夜色"},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    st["storyline_understanding_artifact"] = str(und_path)
+
+    rec_out = rec_node_mod.storyline_script_template_recommendation_node(st)
+    plan = json.loads(Path(rec_out["storyline_script_template_artifact"]).read_text(encoding="utf-8"))
+    assert plan["status"] == "ok" and plan["template_id"] == "festival_zh_v1"
+
+    st["storyline_script_template_artifact"] = rec_out["storyline_script_template_artifact"]
+    gs_out = gs_node_mod.storyline_generate_script_node(st)
+    injected = capture_capability[0]["script_template"]
+    assert "【节日氛围文案模板】" in injected
+    assert "结尾·把仪式感留下:" in injected
+    script = json.loads(Path(gs_out["storyline_script_artifact"]).read_text(encoding="utf-8"))
+    assert script["template_ref"]["template_id"] == "festival_zh_v1"
+    assert script["template_ref"]["applied"] is True
+    assert script["template_ref"]["reason"] is None

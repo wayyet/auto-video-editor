@@ -188,3 +188,66 @@ def test_normalize_hook_title_empty_and_non_string() -> None:
     assert ud.normalize_hook_title("   ") == ("", False)
     assert ud.normalize_hook_title(None) == ("", False)  # type: ignore[arg-type]
     assert ud.normalize_hook_title(123) == ("", False)  # type: ignore[arg-type]
+
+
+# ---------- 2026-12-22 第17期:三类节日提示词(标题 8/8/9 字不截断) ----------
+
+_FESTIVAL_PROMPT_CASES = [
+    (
+        "冬至",
+        """视频主题：冬至节气的节日氛围日常记录。请为每个分组写节日旁白，文案风格：日常碎碎念，多用短句，像跟朋友分享这个节日的温暖。
+内容优先突出素材中实际出现的节日布置、人物互动、食物和现场氛围；画面本身给到好看细节的，顺带点一句，没有对应镜头时不要补写。
+网页资料只作这次节日的参考，别说成自己亲眼所见；具体时间、价格等易变信息不写数值；不夸大、不虚构。
+旁白只写要念出来的口播内容，不写标题，也不解释剪辑手法。每段字数以分组信息里的 script_chars_budget 为准。
+
+【主题】冬至节气节日氛围日常记录
+【检索】冬至节气习俗、团圆活动、节日氛围布置、应景食物
+【开场】开头使用强动势甩镜风格转场，并配醒目大字标题
+【标题】冬至这一桌团圆饭""",
+        "冬至这一桌团圆饭",
+        8,
+    ),
+    (
+        "圣诞节",
+        """视频主题：圣诞节节日氛围的日常记录。请为每个分组写节日旁白，文案风格：日常碎碎念，多用短句，像跟朋友分享这个节日的温暖。
+内容优先突出素材中实际出现的圣诞装饰、灯光、礼物、人物互动和现场氛围；画面本身给到好看细节的，顺带点一句，没有对应镜头时不要补写。
+网页资料只作这次节日的参考，别说成自己亲眼所见；具体时间、价格等易变信息不写数值；不夸大、不虚构。
+旁白只写要念出来的口播内容，不写标题，也不解释剪辑手法。每段字数以分组信息里的 script_chars_budget 为准。
+
+【主题】圣诞节节日氛围日常记录
+【检索】圣诞节习俗、圣诞装饰、灯光布置、礼物交换、节日祝福
+【开场】开头使用强动势甩镜风格转场，并配醒目大字标题
+【标题】圣诞夜把温暖点亮""",
+        "圣诞夜把温暖点亮",
+        8,
+    ),
+    (
+        "中国春节",
+        """视频主题：中国春节节日氛围的日常记录。请为每个分组写节日旁白，文案风格：日常碎碎念，多用短句，像跟朋友分享这个节日的温暖。
+内容优先突出素材中实际出现的春节布置、人物互动、年夜饭或其他节日活动；画面本身给到好看细节的，顺带点一句，没有对应镜头时不要补写。
+网页资料只作这次节日的参考，别说成自己亲眼所见；具体时间、价格等易变信息不写数值；不夸大、不虚构。
+旁白只写要念出来的口播内容，不写标题，也不解释剪辑手法。每段字数以分组信息里的 script_chars_budget 为准。
+
+【主题】中国春节节日氛围日常记录
+【检索】春节习俗、节日布置、年夜饭、辞旧迎新
+【开场】开头使用强动势甩镜风格转场，并配醒目大字标题
+【标题】春节把团圆过成日常""",
+        "春节把团圆过成日常",
+        9,
+    ),
+]
+
+
+def test_festival_prompts_parse_markers_titles_and_opening_boost() -> None:
+    """三类节日提示词:四标记解析正确、标题长度 8/8/9 未触发 12 字符截断、开场加强命中。"""
+    for label, prompt, expected_title, expected_len in _FESTIVAL_PROMPT_CASES:
+        d = ud.parse_user_directives(prompt)
+        assert d["warnings"] == [], label
+        assert d["theme"] and d["search"] and d["opening"], label
+        assert d["title"] == expected_title, label
+        assert len(d["title"]) == expected_len, label
+        assert len(expected_title) <= 12, label
+        title, truncated = ud.normalize_hook_title(d["title"])
+        assert title == expected_title and truncated is False, label
+        assert ud.resolve_template_title(d) == expected_title, label
+        assert ud.opening_boost_requested(d) is True, label

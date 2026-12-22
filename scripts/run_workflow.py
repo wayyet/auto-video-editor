@@ -121,8 +121,8 @@ def _apply_llm_backend(backend: Optional[str]) -> None:
     """把指定后端注入为 storyline_capabilities 的默认 client(第二期阶段 2)。
 
     2026-11-17 P1 起改走公共装配 ``agent_gate.bootstrap.install_llm_backend``:
-    同一个 client 实例同时注入 VLM 与英文翻译(``LLMTranslateClient``);
-    stub 保持翻译侧 Mock(不冒充真实成功)。
+    同一个 client 实例同时注入 VLM、英文翻译(``LLMTranslateClient``)与
+    英文字幕生成(``LLMSubtitleGenerateClient``);stub 保持 Mock(不冒充真实成功)。
     ``backend`` 为空时**不注入** —— 旧 CLI 行为完全不变(懒加载 Stub)。
     gate 后端需要 mailbox,不在本入口的选择集内(agent_gate CLI 自行处理)。
     """

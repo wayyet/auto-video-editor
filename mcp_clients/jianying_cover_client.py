@@ -126,7 +126,8 @@ class MockJianyingCoverClient:
             except Exception:
                 pass  # 失败 → 用纯色背景
 
-        bbox, _ = _draw_text_centered(img, title)
+        if str(title or "").strip():
+            _draw_text_centered(img, title)
         output_path.parent.mkdir(parents=True, exist_ok=True)
         img.save(output_path, format="PNG")
 
@@ -138,12 +139,12 @@ def _resize_and_crop_9x16(src: Image.Image) -> Image.Image:
     src_ratio = src_w / src_h
 
     if src_ratio > target_ratio:
-        # src 更宽 → 按高缩放,横向裁剪
-        new_h = src_h
-        new_w = int(src_h * target_ratio)
+        # src 更宽 → 高度对齐目标画布,宽度按比例放大后横向裁剪(不产生黑边)
+        new_h = CANVAS_9X16_HEIGHT
+        new_w = max(CANVAS_9X16_WIDTH, int(round(src_w * (new_h / src_h))))
     else:
-        new_w = src_w
-        new_h = int(src_w / target_ratio)
+        new_w = CANVAS_9X16_WIDTH
+        new_h = max(CANVAS_9X16_HEIGHT, int(round(src_h * (new_w / src_w))))
     src_resized = src.resize((new_w, new_h), Image.LANCZOS)
     # center crop
     left = (new_w - CANVAS_9X16_WIDTH) // 2

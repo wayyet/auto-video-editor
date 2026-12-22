@@ -77,6 +77,20 @@
       "version": 1,
       "enabled": true,
       "priority_weight": 2.0
+    },
+    {
+      "template_id": "festival_zh_v1",
+      "path": "templates/festival_zh.txt",
+      "language": "zh",
+      "description": "节日氛围文案，覆盖冬至、圣诞节与春节的团聚与祝福",
+      "tags": [
+        "Life",
+        "Family"
+      ],
+      "content_sha256": "decf9d1cda1dcbde7a8dbf205550846a1b7dd9528f9fe19e33963541fe54bc59",
+      "version": 1,
+      "enabled": true,
+      "priority_weight": 1.5
     }
   ]
 }

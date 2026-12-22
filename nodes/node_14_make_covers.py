@@ -35,6 +35,15 @@ COVER_SPECS: dict[str, dict] = {
     "4:3": {"w": 1440, "h": 1080, "name": "4x3"},
 }
 
+#: 是否在封面上绘制标题文字(2026-12-22 第18期:用户要求封面只用纯画面,
+#: 默认跳过 16:9/4:3 的 _draw_title 与 9:16 的 call_write_cover_9x16 文字绘制)。
+COVER_DRAW_TITLE = False
+
+
+def _empty_text_bbox() -> dict:
+    """未绘制文字时的 text_bbox 占位(保留既有字段契约,宽度/高度为 0)。"""
+    return {"x": 0, "y": 0, "w": 0, "h": 0, "font_path": "", "font_size": 0}
+
 
 def _png_bytes(img: Image.Image) -> bytes:
     """把 PIL Image 序列化为 PNG 字节流(用于 atomic_write_file)。"""
@@ -44,17 +53,23 @@ def _png_bytes(img: Image.Image) -> bytes:
 
 
 def _resize_and_crop(src: Image.Image, target_w: int, target_h: int) -> Image.Image:
-    """等比 resize 后 center crop 成目标尺寸。"""
+    """等比缩放到"完全覆盖目标画布"后 center crop(不产生黑边/留白)。
+
+    2026-12-22 修复:旧实现按源尺寸等比例缩小(如 1280x720 → 405x720),
+    再 crop 1080x1920 时越界被 PIL 补黑边,纯画面封面出现大块黑边。
+    """
     target_ratio = target_w / target_h
     src_w, src_h = src.size
     src_ratio = src_w / src_h
 
     if src_ratio > target_ratio:
-        new_h = src_h
-        new_w = int(src_h * target_ratio)
+        # 源更宽 → 高度对齐目标,宽度按比例放大后横向裁切
+        new_h = target_h
+        new_w = max(target_w, int(round(src_w * (target_h / src_h))))
     else:
-        new_w = src_w
-        new_h = int(src_w / target_ratio)
+        # 源更高/等比例 → 宽度对齐目标,高度按比例放大后纵向裁切
+        new_w = target_w
+        new_h = max(target_h, int(round(src_h * (target_w / src_w))))
     src_resized = src.resize((new_w, new_h), Image.LANCZOS)
     left = (new_w - target_w) // 2
     top = (new_h - target_h) // 2
@@ -116,7 +131,7 @@ def _render_cover_pillow(draft_dir: Path, ratio: str) -> dict:
     spec = COVER_SPECS[ratio]
     src = _load_source_frame(draft_dir)
     img = _resize_and_crop(src, spec["w"], spec["h"])
-    bbox = _draw_title(img, _get_title(draft_dir), ratio)
+    bbox = _draw_title(img, _get_title(draft_dir), ratio) if COVER_DRAW_TITLE else _empty_text_bbox()
 
     covers_dir = draft_dir / "covers"
     covers_dir.mkdir(parents=True, exist_ok=True)
@@ -126,7 +141,7 @@ def _render_cover_pillow(draft_dir: Path, ratio: str) -> dict:
 
 
 def _render_cover_9x16_sync(draft_dir: Path) -> dict:
-    """9:16 封面:调 ``call_write_cover_9x16``(Week 4 Mock = Pillow)。
+    """9:16 封面:默认只输出裁切缩放后的纯画面帧(不调用剪映客户端画标题)。
 
     Returns:
         CoverAsset 字典。
@@ -134,6 +149,12 @@ def _render_cover_9x16_sync(draft_dir: Path) -> dict:
     covers_dir = draft_dir / "covers"
     covers_dir.mkdir(parents=True, exist_ok=True)
     out_path = covers_dir / "cover_9x16_zh.png"
+    if not COVER_DRAW_TITLE:
+        spec = COVER_SPECS["9:16"]
+        src = _load_source_frame(draft_dir)
+        img = _resize_and_crop(src, spec["w"], spec["h"])
+        atomic_write_file(out_path, _png_bytes(img))
+        return {"ratio": "9:16", "zh_path": str(out_path), "text_bbox": _empty_text_bbox()}
     title = _get_title(draft_dir)
     call_write_cover_9x16(draft_dir=str(draft_dir), title=title, output_path=out_path)
 

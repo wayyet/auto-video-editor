@@ -31,7 +31,9 @@ ORIGIN = "http://127.0.0.1:7860"
 
 
 @pytest.fixture(autouse=True)
-def _reset_bgm_jobs():
+def _reset_bgm_jobs(tmp_path, monkeypatch):
+    # 第18期:隔离维护关键词表落盘路径,避免单测污染仓库 runtime 数据
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(tmp_path / "bgm_keyword_table.json"))
     bgm_service.reset_jobs()
     yield
     bgm_service.reset_jobs()
@@ -511,3 +513,42 @@ def test_service_prunes_old_terminal_jobs_and_reset_clears(monkeypatch):
     assert bgm_service.latest_job()["counts"]["unique_tracks"] == 12
     bgm_service.reset_jobs()
     assert bgm_service.latest_job() is None
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-22 第18期:收割完成后自动更新维护关键词表(§4.4)
+# ---------------------------------------------------------------------------
+def test_harvest_updates_keyword_table_with_new_names_and_dedupes(monkeypatch, tmp_path):
+    table_path = tmp_path / "bgm_keyword_table.json"
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(table_path))
+    runner = _InstantRunner(
+        _ok_result(new_files=["1001_新曲.mp3", "1002_第二首.mp3"])
+    )
+    monkeypatch.setattr(bgm_service, "_runner", runner)
+
+    resp = _post({}, headers=_auth_headers())
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    job = _wait_job(job_id, lambda j: j["status"] == "completed")
+    assert job["result"]["added_keywords"] == ["新曲", "第二首"]
+    tags = {t["tag"]: t["keywords"] for t in job["result"]["keyword_table"]["tags"]}
+    assert "新曲" in tags["harvested"] and "第二首" in tags["harvested"]
+    # 保留原有内置关键词数据
+    assert "冬至" in tags["festival"]
+    assert "warm" in tags
+
+    # 再收割同一批新增曲名:不重复追加
+    resp2 = _post({}, headers=_auth_headers())
+    assert resp2.status_code == 202
+    job2 = _wait_job(resp2.json()["job_id"], lambda j: j["status"] == "completed")
+    assert job2["result"]["added_keywords"] == []
+    tags2 = {t["tag"]: t["keywords"] for t in job2["result"]["keyword_table"]["tags"]}
+    assert tags2["harvested"].count("新曲") == 1
+
+    # 初始化查询接口返回更新后的关键词表
+    r = client.get("/api/console/bgm/keywords")
+    assert r.status_code == 200
+    body = r.json()
+    assert body["ok"] is True
+    tags3 = {t["tag"]: t["keywords"] for t in body["keyword_table"]["tags"]}
+    assert "新曲" in tags3["harvested"]

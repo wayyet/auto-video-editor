@@ -348,3 +348,45 @@ def test_scan_manifest_canonical_missing_falls_back_to_existing_file(tmp_path: P
     result = scan_bgm_directory(tmp_path)
     assert len(result) == 1
     assert result[0]["file_name"] == "7553871402870491155_旧文件.mp3"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-22 第18期:冬至/节日主题优先(console-5be26404f525)
+# ---------------------------------------------------------------------------
+def test_scan_derives_festival_and_winter_solstice_tags_from_name(tmp_path: Path) -> None:
+    _touch_mp3(tmp_path, "222_冬至快乐.mp3")
+    (tmp_path / "bgm_info.json").write_text(
+        json.dumps([{
+            "name": "冬至快乐",
+            "music_id": "222",
+            "mood": ["happy"],
+            "file_path": "resource/bgms/222_冬至快乐.mp3",
+        }], ensure_ascii=False),
+        encoding="utf-8",
+    )
+    result = scan_bgm_directory(tmp_path)
+    assert result[0]["mood"][:3] == ["happy", "festival", "winter_solstice"]
+
+
+def test_select_prefers_winter_solstice_theme_over_non_theme_tracks(tmp_path: Path) -> None:
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_旅途的风景.mp3")
+    _touch_mp3(bgms_dir, "222_冬至快乐.mp3")
+    _touch_mp3(bgms_dir, "333_冬至大如年.mp3")
+    last_path = tmp_path / "last_selection.json"
+    last_path.write_text(
+        json.dumps({"last_file_name": "111_旅途的风景.mp3", "last_bgm_id": "111"}),
+        encoding="utf-8",
+    )
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir,
+        last_selection_path=last_path,
+        rng=_FirstChoiceRng(),
+        user_request="视频主题：冬至节气的节日氛围日常记录",
+        narration_text="冬至出来逛一圈，闹不闹都算过了节",
+    )
+    assert result["stub"] is False
+    assert "冬至" in result["music_name"]
+    assert "主题匹配" in result["reason"]
+    assert "festival" in result["reason"] and "winter_solstice" in result["reason"]

@@ -14,8 +14,11 @@ vendored ``SelectBGMNode`` 用 FAISS-like 向量召回(``StorylineRecall``),
 """
 from __future__ import annotations
 
+import copy
+import datetime
 import json
 import logging
+import os
 import re
 from pathlib import Path
 from typing import Any, Iterable, Optional
@@ -54,16 +57,186 @@ _MOOD_KEYWORDS: dict[str, list[str]] = {
     # 剪映云音乐曲库常用标签(20261114 阶段2):旅行/清新同义词
     "travel": ["旅行", "旅途", "travel", "journey", "adventure"],
     "fresh": ["清新", "清爽", "fresh", "light", "bright"],
+    # 2026-12-22 冬至主题选曲修复(console-5be26404f525):节日/节气标签。
+    # 旧表缺该类别,文案里的「冬至/节日/团圆」无法命中曲目,节日曲目 0 分只能碰运气。
+    "festival": [
+        "节日", "佳节", "团圆", "过节", "冬至", "新年", "元旦", "春节",
+        "元宵", "中秋", "圣诞", "festival", "holiday",
+    ],
+    "winter_solstice": ["冬至", "二十四节气", "winter solstice"],
 }
+
+#: 收割新增曲名追加到关键词表时使用的分类(不污染既有情绪标签)
+HARVESTED_TAG = "harvested"
+#: 对外展示用的关键词分类中文名(UI 维护关键词表)
+MOOD_TAG_LABELS: dict[str, str] = {
+    "warm": "温暖",
+    "calm": "舒缓",
+    "storytelling": "叙事",
+    "happy": "欢快",
+    "energetic": "活力",
+    "excited": "激动",
+    "neutral": "中性",
+    "focused": "专注",
+    "dramatic": "戏剧",
+    "epic": "史诗",
+    "tense": "紧张",
+    "sad": "伤感",
+    "soft": "柔和",
+    "memory": "怀旧",
+    "travel": "旅行",
+    "fresh": "清新",
+    "festival": "节日",
+    "winter_solstice": "冬至节气",
+    HARVESTED_TAG: "新收割曲名",
+}
+
+#: 运行期维护关键词表(收割新增曲名追加落盘;gitignored,与曲库索引同级)
+KEYWORD_TABLE_ENV = "AVE_BGM_KEYWORD_TABLE_PATH"
+DEFAULT_KEYWORD_TABLE_RELPATH = ("runtime", "bgm_keyword_table.local.json")
+_REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+def default_keyword_table_path() -> Path:
+    """维护关键词表路径:环境变量 > 仓库 ``runtime/bgm_keyword_table.local.json``。"""
+    override = os.environ.get(KEYWORD_TABLE_ENV, "").strip()
+    if override:
+        return Path(override)
+    return _REPO_ROOT.joinpath(*DEFAULT_KEYWORD_TABLE_RELPATH)
+
+
+def _clean_keyword_list(raw: Any) -> list[str]:
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in raw:
+        kw = str(item or "").strip()
+        if not kw:
+            continue
+        key = kw.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(kw)
+    return out
+
+
+def load_keyword_table(path: str | Path | None = None) -> dict[str, list[str]]:
+    """加载维护关键词表 = 内置 ``_MOOD_KEYWORDS`` 合并运行期落盘追加项。
+
+    返回 ``{tag: [keyword, ...]}``;文件缺失/损坏 fail-soft 回退内置表。
+    """
+    table: dict[str, list[str]] = {
+        tag: _clean_keyword_list(kws) for tag, kws in _MOOD_KEYWORDS.items()
+    }
+    target = Path(path) if path is not None else default_keyword_table_path()
+    try:
+        if not target.is_file():
+            return table
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return table
+    persisted = raw.get("keywords") if isinstance(raw, dict) else raw
+    if not isinstance(persisted, dict):
+        return table
+    for tag, kws in persisted.items():
+        tag_key = str(tag or "").strip()
+        if not tag_key:
+            continue
+        existing = table.setdefault(tag_key, [])
+        existing_keys = {k.casefold() for k in existing}
+        for kw in _clean_keyword_list(kws):
+            if kw.casefold() not in existing_keys:
+                existing.append(kw)
+                existing_keys.add(kw.casefold())
+    return table
+
+
+def append_harvested_keywords(
+    names: Iterable[str], path: str | Path | None = None
+) -> dict[str, Any]:
+    """把本次收割新增的 BGM 名称逐个追加进维护关键词表。
+
+    规则(第18期 §4.4):
+    - 读取本次新增曲名,逐个追加;保留原有数据(首次落盘以当前内置表为底);
+    - 任一分类中已存在同名关键词则跳过,避免重复;
+    - 写盘失败 fail-soft 不抛异常(返回 ``error`` 供日志留痕)。
+    """
+    target = Path(path) if path is not None else default_keyword_table_path()
+    table = load_keyword_table(target)
+    existing_keys = {
+        kw.casefold()
+        for kws in table.values()
+        for kw in kws
+    }
+    added: list[str] = []
+    skipped: list[str] = []
+    for raw in names or []:
+        name = str(raw or "").strip()
+        if not name:
+            continue
+        key = name.casefold()
+        if key in existing_keys:
+            skipped.append(name)
+            continue
+        table.setdefault(HARVESTED_TAG, []).append(name)
+        existing_keys.add(key)
+        added.append(name)
+    error = None
+    if added:
+        payload = {
+            "version": 1,
+            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
+            "keywords": table,
+        }
+        try:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            tmp = target.with_name(f".tmp_{target.name}_{os.getpid()}")
+            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+            os.replace(tmp, target)
+        except OSError as exc:
+            error = repr(exc)
+            logger.warning("[bgm_selector] 写入维护关键词表失败: %r", exc)
+    return {"added": added, "skipped": skipped, "table": table, "error": error}
+
+
+def keyword_table_for_ui(table: dict[str, list[str]] | None = None) -> dict[str, Any]:
+    """维护关键词表 → 前端展示 DTO(带中文分类名,顺序稳定)。"""
+    src = table if isinstance(table, dict) else load_keyword_table()
+    tags: list[dict[str, Any]] = []
+    for tag, kws in src.items():
+        tags.append({
+            "tag": tag,
+            "label": MOOD_TAG_LABELS.get(tag, tag),
+            "keywords": list(kws),
+        })
+    return {"tags": tags, "total_keywords": sum(len(t["keywords"]) for t in tags)}
+
+
+def derive_mood_tags(text: str) -> list[str]:
+    """按内置关键词表顺序从曲名/文案推导 mood 标签(去重、稳定顺序)。"""
+    if not text:
+        return []
+    lowered = str(text).lower()
+    out: list[str] = []
+    for tag, kws in _MOOD_KEYWORDS.items():
+        for kw in kws:
+            if kw and kw.lower() in lowered:
+                out.append(tag)
+                break
+    return out
 
 
 def _match_mood_tags(text: str) -> set[str]:
-    """从 user_request / script narration 文本里抽出 mood tag。"""
+    """从 user_request / script narration 文本里抽出 mood tag(含维护表追加项)。"""
     if not text:
         return set()
     out: set[str] = set()
     lowered = text.lower()
-    for tag, kws in _MOOD_KEYWORDS.items():
+    for tag, kws in load_keyword_table().items():
+        if tag == HARVESTED_TAG:
+            continue
         for kw in kws:
             if kw and kw.lower() in lowered:
                 out.add(tag)
@@ -74,12 +247,20 @@ def _match_mood_tags(text: str) -> set[str]:
 def _score_library_entry(
     entry: dict[str, Any],
     matched_moods: set[str],
+    text: str = "",
 ) -> int:
-    """按 mood 命中数打分。"""
-    if not matched_moods:
-        return 0
-    entry_moods = set(entry.get("mood") or [])
-    return len(matched_moods & entry_moods)
+    """按 mood 命中数打分;文本直接提到新收割曲名时额外加权。"""
+    score = 0
+    if matched_moods:
+        entry_moods = set(entry.get("mood") or [])
+        score += len(matched_moods & entry_moods)
+    if text:
+        lowered = text.lower()
+        name = str(entry.get("name") or entry.get("music_name") or "").lower()
+        for kw in load_keyword_table().get(HARVESTED_TAG, []):
+            if kw and kw.lower() in lowered and kw.lower() in name:
+                score += 2
+    return score
 
 
 # ---------------------------------------------------------------------------
@@ -241,9 +422,10 @@ def rank_candidates(
     matched = _match_mood_tags(user_request) | _match_mood_tags(narration_text)
     if not matched:
         return list(library)[:top_n]
+    combined_text = f"{user_request or ''}\n{narration_text or ''}"
     scored = sorted(
         library,
-        key=lambda e: _score_library_entry(e, matched),
+        key=lambda e: _score_library_entry(e, matched, combined_text),
         reverse=True,
     )
     return scored[:top_n]
@@ -367,8 +549,17 @@ def _select_fallback(
 
 
 __all__ = [
+    "DEFAULT_KEYWORD_TABLE_RELPATH",
+    "HARVESTED_TAG",
+    "KEYWORD_TABLE_ENV",
+    "MOOD_TAG_LABELS",
+    "append_harvested_keywords",
     "compute_beats_ms",
+    "default_keyword_table_path",
+    "derive_mood_tags",
+    "keyword_table_for_ui",
     "load_bgm_library",
+    "load_keyword_table",
     "rank_candidates",
     "rank_candidates_with_llm",
 ]

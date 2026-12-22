@@ -24,12 +24,17 @@ import storyline_capabilities.vlm_client as vlm  # noqa: E402
 
 @pytest.fixture(autouse=True)
 def _restore_global_clients():
-    """注入测试会改写模块级默认 client(VLM+翻译),用例后必须还原。"""
+    """注入测试会改写模块级默认 client(VLM+翻译+字幕生成),用例后必须还原。"""
+    from jy_common.subtitle_generate_client import (
+        MockSubtitleGenerateClient,
+        set_default_generate_client,
+    )
     from jy_common.translate_client import MockTranslateClient, set_default_client
 
     yield
     vlm.set_default_client(None)
     set_default_client(MockTranslateClient())
+    set_default_generate_client(MockSubtitleGenerateClient())
 
 
 class TestParseArgs:

@@ -26,6 +26,11 @@ from storyline_capabilities.vlm_client import (
 #: 中位 4.96、最慢 3.91 —— 取偏慢值,给成片时长留余量);英文沿用同一处注释的
 #: 12 字符/秒(本机无英文任务实测,待校准)。
 SCRIPT_CHARS_PER_SECOND: dict[str, float] = {"zh": 4.0, "en": 12.0}
+#: 第18期:脚本时长校验用实测语速(2026-12-20 实测剪映配音 29 段中位 4.96 字/秒;
+#: 仅用于"目标时长 vs 预计朗读时长"校验,预算仍用偏慢的 SCRIPT_CHARS_PER_SECOND 留余量)。
+SCRIPT_ESTIMATED_TTS_CHARS_PER_SECOND: dict[str, float] = {"zh": 4.96, "en": 12.0}
+#: 预计朗读时长与目标时长偏差告警阈值(毫秒;与 node_07 的 3s 阈值同口径)
+SCRIPT_DURATION_GAP_WARN_MS: int = 3000
 #: 字数区间下限 = 上限 × 该比例(与提示词内置示例 ``15~25`` 同比例)。
 SCRIPT_CHARS_BUDGET_MIN_RATIO: float = 0.6
 #: 单条画面描述注入提示词的上限(字符)。
@@ -59,6 +64,56 @@ def build_chars_budget(
     upper = max(1, int(per_group_ms / 1000.0 * rate))
     lower = max(1, int(upper * SCRIPT_CHARS_BUDGET_MIN_RATIO))
     return lower, upper
+
+
+def validate_script_duration(
+    result: dict[str, Any], target_duration_ms: int, lang: str
+) -> dict[str, Any]:
+    """第18期 §5.3:校验"目标时长 ↔ 文案总字数预计朗读时长"是否接近。
+
+    console-5be26404f525 复盘:目标 35s,实际文案 130 字(3 组),按实测中位
+    语速 4.96 字/秒预计约 26.2s,最终配音 24.664s,成片明显短于目标。本函数
+    在生成脚本阶段给出结构化校验结果(写进 script.json 的
+    ``duration_budget_check``),偏差超过 3s 时返回 warning 由节点写入
+    status_log;不改变 LLM 产出(只做显式校验/告警,不静默重写文案)。
+    """
+    total_ms = int(target_duration_ms or 0)
+    if total_ms <= 0:
+        total_ms = TimeLine.DEFAULT_MAX_DURATION_MS
+    group_scripts = result.get("group_scripts") if isinstance(result, dict) else None
+    narrations = [
+        str(g.get("narration") or "").strip()
+        for g in (group_scripts or [])
+        if isinstance(g, dict)
+    ]
+    total_chars = sum(len(n) for n in narrations if n)
+    key = "zh" if str(lang).lower().startswith("zh") else "en"
+    rate = SCRIPT_ESTIMATED_TTS_CHARS_PER_SECOND[key]
+    estimated_ms = int(total_chars / rate * 1000) if total_chars > 0 else 0
+    diff_ms = estimated_ms - total_ms
+    budget_lower, budget_upper = build_chars_budget(total_ms, max(1, len(narrations)), lang)
+    ok = total_chars > 0 and abs(diff_ms) <= SCRIPT_DURATION_GAP_WARN_MS
+    warning = None
+    if total_chars <= 0:
+        warning = "文案总字数为 0,无法估算朗读时长"
+    elif not ok:
+        direction = "短于" if diff_ms < 0 else "长于"
+        warning = (
+            f"文案 {total_chars} 字预计朗读 {estimated_ms}ms,"
+            f"{direction}目标 {total_ms}ms 达 {abs(diff_ms)}ms"
+            f"(按 {rate} 字/秒估算;每组字数预算 {budget_lower}~{budget_upper})"
+        )
+    return {
+        "target_duration_ms": total_ms,
+        "total_chars": total_chars,
+        "estimated_rate_chars_per_second": rate,
+        "estimated_duration_ms": estimated_ms,
+        "diff_ms": diff_ms,
+        "budget_lower": budget_lower,
+        "budget_upper": budget_upper,
+        "ok": ok,
+        "warning": warning,
+    }
 
 
 def _render_groups_block(
@@ -254,7 +309,10 @@ def generate_script(
 __all__ = [
     "generate_script",
     "build_chars_budget",
+    "validate_script_duration",
     "SCRIPT_CHARS_PER_SECOND",
+    "SCRIPT_ESTIMATED_TTS_CHARS_PER_SECOND",
+    "SCRIPT_DURATION_GAP_WARN_MS",
     "SCRIPT_CHARS_BUDGET_MIN_RATIO",
     "SCRIPT_CAPTION_MAX_CHARS",
 ]

@@ -246,3 +246,19 @@ def test_route_after_speed_fit_state_target_passes(tmp_path: Path) -> None:
         "storyline_targets": {"target_duration_ms": 60000},
     }
     assert route_after_speed_fit(state) == "node_08_add_subtitles"
+
+
+def test_speed_fit_logs_duration_gap_warning(tmp_path: Path) -> None:
+    """第18期:目标 35s 实际 24.664s(偏差 >3s)须在 status_log 显式打印并告警。"""
+    p = _write_draft(tmp_path, [2_979_000, 2_979_000, 2_981_000, 2_546_000, 2_546_000, 2_548_000, 8_085_000])
+    state = {
+        "draft_path": str(p),
+        "retry_counts": {},
+        "status_log": [],
+        "error_log": [],
+        "storyline_targets": {"target_duration_ms": 35000},
+    }
+    out = speed_fit(state)
+    logs = out["status_log"]
+    assert any("node_07_duration_check:target_ms=35000,actual_ms=24664,diff_ms=-10336" in x for x in logs)
+    assert any("警告" in x and "相差 -10336ms" in x for x in logs)

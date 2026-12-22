@@ -197,6 +197,19 @@
     .bgm-issues li.bgm-issue-warning{ color:var(--chip-wait-text); }
     .bgm-issues li.bgm-issue-info{ color:var(--muted); }
     .bgm-result{ font-family:var(--mono); font-size:11px; color:var(--text); margin-top:4px; word-break:break-all; }
+    /* 第18期:收割后自动更新的维护关键词表(位于背景音乐收割面板上方) */
+    #bgmKeywordPanel{
+      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
+      max-height:150px; overflow:auto; background:var(--panel);
+    }
+    .bgm-kw-list{ margin-top:4px; display:flex; flex-direction:column; gap:2px; }
+    .bgm-kw-row{ font-family:var(--mono); font-size:11px; color:var(--muted); line-height:1.5; word-break:break-all; }
+    .bgm-kw-tag{ color:var(--text); }
+    .bgm-kw-chip{
+      display:inline-block; margin:0 3px 2px 0; padding:0 5px; border-radius:3px;
+      border:1px solid var(--border); color:var(--muted);
+    }
+    .bgm-kw-chip.is-new{ border-color:var(--st-done); color:var(--chip-done-text); font-weight:600; }
     /* 窄屏优先隐藏/压缩非核心信息,保持 topbar 52px 且不横向滚动(不移动既有控件顺序) */
     @media (max-width: 1200px){ #meta{ display:none; } }
     @media (max-width: 1020px){
@@ -254,6 +267,14 @@
         </div>
         <div class="hint">订阅/断开/刷新均为只读 GET,绝不触发或恢复工作流;取消/恢复/清除缓存/删除为历史任务区内显式确认后的 POST(删除仅限终态/未启动任务,含成片,不可恢复)。</div>
       </div>
+      <section id="bgmKeywordPanel" aria-label="BGM 维护关键词表">
+        <div class="bgm-head">
+          <h2>维护关键词表</h2>
+          <span id="bgmKeywordMeta" class="hint"></span>
+        </div>
+        <div id="bgmKeywordAdded" class="bgm-line" hidden></div>
+        <div id="bgmKeywordList" class="bgm-kw-list"></div>
+      </section>
       <section id="bgmHarvestPanel" data-active="false" aria-label="背景音乐收割状态">
         <div class="bgm-head bgm-panel-head">
           <h2>背景音乐收割</h2>
@@ -388,6 +409,9 @@
     const bgmHarvestIssues = $("bgmHarvestIssues");
     const bgmHarvestResult = $("bgmHarvestResult");
     const bgmHarvestHint = $("bgmHarvestHint");
+    const bgmKeywordMeta = $("bgmKeywordMeta");
+    const bgmKeywordAdded = $("bgmKeywordAdded");
+    const bgmKeywordList = $("bgmKeywordList");
 
     let monitor = createMonitorState();
     let source = null;
@@ -1309,8 +1333,54 @@
     function clearSavedBgmJob() {
       try { localStorage.removeItem(BGM_JOB_STORAGE_KEY); } catch (e) {}
     }
+    function renderBgmKeywordTable(table, addedKeywords) {
+      bgmKeywordList.innerHTML = "";
+      const tags = table && Array.isArray(table.tags) ? table.tags : [];
+      const added = Array.isArray(addedKeywords) ? addedKeywords : [];
+      const addedSet = new Set(added.map((x) => String(x).toLowerCase()));
+      if (!tags.length) {
+        const empty = document.createElement("div");
+        empty.className = "hint";
+        empty.textContent = "暂无关键词数据";
+        bgmKeywordList.appendChild(empty);
+      }
+      for (const tag of tags) {
+        const row = document.createElement("div");
+        row.className = "bgm-kw-row";
+        const label = document.createElement("span");
+        label.className = "bgm-kw-tag";
+        label.textContent = `${tag.label || tag.tag || ""}：`;
+        row.appendChild(label);
+        const kws = Array.isArray(tag.keywords) ? tag.keywords : [];
+        for (const kw of kws) {
+          const chip = document.createElement("span");
+          const text = String(kw);
+          chip.className = "bgm-kw-chip" + (addedSet.has(text.toLowerCase()) ? " is-new" : "");
+          chip.textContent = text;
+          row.appendChild(chip);
+        }
+        bgmKeywordList.appendChild(row);
+      }
+      bgmKeywordMeta.textContent = table && table.total_keywords != null
+        ? `共 ${Number(table.total_keywords) || 0} 个关键词`
+        : "";
+      if (added.length) {
+        bgmKeywordAdded.hidden = false;
+        bgmKeywordAdded.textContent = `本次新增关键词：${added.join("、")}`;
+      } else {
+        bgmKeywordAdded.hidden = true;
+        bgmKeywordAdded.textContent = "";
+      }
+    }
+
     function renderBgmHarvest() {
       const view = getBgmHarvestPanelView(bgmHarvestState);
+      const jobResult = bgmHarvestState.job && bgmHarvestState.job.result
+        ? bgmHarvestState.job.result
+        : null;
+      if (jobResult && jobResult.keyword_table) {
+        renderBgmKeywordTable(jobResult.keyword_table, jobResult.added_keywords || []);
+      }
       const button = getBgmHarvestButtonView(bgmHarvestState);
       btnHarvestBgm.disabled = button.disabled;
       btnHarvestBgm.textContent = button.label;
@@ -1510,6 +1580,18 @@
         renderBgmHarvest();
         if (shouldSchedulePoll(bgmHarvestState)) scheduleBgmPoll(++bgmPollSeq);
       } catch (e) { /* 恢复失败保持空闲态,不阻塞页面 */ }
+    })();
+
+    // 第18期:初始化维护关键词表(收割完成后由 job.result.keyword_table 立即刷新)
+    (async () => {
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.harvestBgmKeywords, {
+          headers: { Accept: "application/json" }, cache: "no-store",
+        });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (data && data.keyword_table) renderBgmKeywordTable(data.keyword_table, []);
+      } catch (e) { /* 读取失败保持空表,不阻塞页面 */ }
     })();
 
     // 页面就绪即展示历史任务

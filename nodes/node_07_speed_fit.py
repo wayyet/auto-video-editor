@@ -37,6 +37,34 @@ from state import WorkflowState
 # ---------------------------------------------------------------------------
 # 公共工具:读/写 draft_content.json
 # ---------------------------------------------------------------------------
+#: 目标时长与实际草稿时长偏差告警阈值(微秒;第18期 §5.3 明确要求 >3s 告警)
+DURATION_GAP_WARN_US = 3_000_000
+
+
+def _append_duration_check_log(
+    log: list[str], target_us: int, actual_us: int
+) -> None:
+    """把"目标时长 vs 实际草稿时长"写入 status_log,偏差超过阈值时追加警告。
+
+    2026-12-22 第18期:console-5be26404f525 目标 35s 实际 24.664s 却无任何
+    留痕,排查只能反推 timeline_plan/voiceover。此处显式打印两者与差值,
+    偏差 >3s 时给出警告(不改变压缩行为,只做可观测性)。
+    """
+    target_us = int(target_us or 0)
+    actual_us = int(actual_us or 0)
+    diff_us = actual_us - target_us
+    log.append(
+        f"node_07_duration_check:target_ms={target_us // 1000},"
+        f"actual_ms={actual_us // 1000},diff_ms={diff_us // 1000}"
+    )
+    if abs(diff_us) > DURATION_GAP_WARN_US:
+        log.append(
+            f"[node_07] 警告:草稿实际时长 {actual_us // 1000}ms 与目标时长 "
+            f"{target_us // 1000}ms 相差 {diff_us // 1000}ms(超过 3000ms),"
+            "请检查脚本字数/配音时长是否不足或 storyline_targets 是否被改写"
+        )
+
+
 def _compute_total_duration_us(video_track: dict) -> int:
     return sum(int(seg.get("target_timerange", {}).get("duration", 0)) for seg in video_track.get("segments", []))
 
@@ -202,6 +230,8 @@ def speed_fit(state: WorkflowState) -> dict:
         retry = dict(state.get("retry_counts") or {})
         retry["node_07"] = retry.get("node_07", 0) + 1
         log = list(state.get("status_log", []) or [])
+        actual_us = int(draft.get("duration") or _compute_total_duration_us(video_track))
+        _append_duration_check_log(log, target_us, actual_us)
         _write_build_spec_snapshot(draft, draft_path, state, log)
         update: dict = {**state, "retry_counts": retry, "status_log": log}
         update["snapshot2_path"] = _produce_snapshot2(draft_path)
@@ -223,6 +253,7 @@ def speed_fit(state: WorkflowState) -> dict:
     )
     log = list(state.get("status_log", []) or [])
     log.extend(jianying_running_tags("node_07", (write_result,)))
+    _append_duration_check_log(log, target_us, int(draft.get("duration", 0)))
 
     retry = dict(state.get("retry_counts") or {})
     retry["node_07"] = retry.get("node_07", 0) + 1

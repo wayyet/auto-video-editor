@@ -11,7 +11,10 @@ from pathlib import Path
 
 import pytest
 
-from storyline_capabilities.script_template_rec import load_template_catalog
+from storyline_capabilities.script_template_rec import (
+    DEFAULT_MAX_CONTENT_CHARS,
+    load_template_catalog,
+)
 
 
 def _write_lib(root: Path, templates: list[dict], *, files: dict[str, str] | None = None) -> Path:
@@ -143,3 +146,82 @@ def test_fingerprint_stable_and_content_sensitive(tmp_path: Path) -> None:
     (tmp_path / "templates" / "a.txt").write_text("内容B", encoding="utf-8")
     cat3 = load_template_catalog(root)
     assert not cat3.available and cat3.fingerprint != cat1.fingerprint
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-22 第17期:节日氛围模板 festival_zh_v1 入库与 fingerprint
+# ---------------------------------------------------------------------------
+FESTIVAL_SHA256 = "decf9d1cda1dcbde7a8dbf205550846a1b7dd9528f9fe19e33963541fe54bc59"
+
+
+def test_real_library_loads_festival_template_with_expected_metadata() -> None:
+    """真实模板库:7 条记录(中 6 英 1),节日模板元数据/SHA/tags 正确,原有权重不变。"""
+    cat = load_template_catalog()
+    assert cat.warnings == []
+    assert len(cat.entries) == 7
+    by_id = {e.template_id: e for e in cat.entries}
+    assert set(by_id) == {
+        "daily_vlog_zh_v1",
+        "documentary_zh_v1",
+        "product_review_zh_v1",
+        "travel_story_zh_v2",
+        "travel_guide_zh_v1",
+        "travel_guide_en_v1",
+        "festival_zh_v1",
+    }
+    festival = by_id["festival_zh_v1"]
+    assert festival.rel_path == "templates/festival_zh.txt"
+    assert festival.language == "zh"
+    assert festival.version == 1
+    assert festival.priority_weight == 1.5
+    assert festival.tags == ("Life", "Family")
+    assert festival.description == "节日氛围文案，覆盖冬至、圣诞节与春节的团聚与祝福"
+    assert festival.content_sha256 == FESTIVAL_SHA256
+    assert festival.content.startswith("【节日氛围文案模板】")
+    assert "开场·节日钩子:" in festival.content
+    assert "结尾·把仪式感留下:" in festival.content
+    assert len(festival.content) <= DEFAULT_MAX_CONTENT_CHARS  # 不触发注入截断
+    # 两条旅游攻略保持 2.0;其余普通模板默认 1.0
+    assert by_id["travel_guide_zh_v1"].priority_weight == 2.0
+    assert by_id["travel_guide_en_v1"].priority_weight == 2.0
+    for tid in (
+        "daily_vlog_zh_v1",
+        "documentary_zh_v1",
+        "product_review_zh_v1",
+        "travel_story_zh_v2",
+    ):
+        assert by_id[tid].priority_weight == 1.0
+
+
+def test_fingerprint_changes_when_festival_content_or_weight_changes(tmp_path: Path) -> None:
+    """§6.4:正文改动(同步 SHA)或权重 1.5→1.0 都必须改变库 fingerprint。"""
+    text = "【节日氛围文案模板】正文甲"
+    root = _write_lib(
+        tmp_path,
+        files={"festival_zh.txt": text},
+        templates=[
+            _entry(
+                "festival_zh",
+                tags=["Life", "Family"],
+                sha=hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                priority_weight=1.5,
+            )
+        ],
+    )
+    cat_base = load_template_catalog(root)
+    assert cat_base.available and not cat_base.warnings
+
+    # 1) 修改正文并同步 SHA → fingerprint 变化
+    new_text = "【节日氛围文案模板】正文乙"
+    (root / "templates" / "festival_zh.txt").write_text(new_text, encoding="utf-8")
+    meta = json.loads((root / "meta.json").read_text(encoding="utf-8"))
+    meta["templates"][0]["content_sha256"] = hashlib.sha256(new_text.encode("utf-8")).hexdigest()
+    (root / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    cat_content = load_template_catalog(root)
+    assert cat_content.available and cat_content.fingerprint != cat_base.fingerprint
+
+    # 2) 权重 1.5 → 1.0 → fingerprint 再次变化
+    meta["templates"][0]["priority_weight"] = 1.0
+    (root / "meta.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    cat_weight = load_template_catalog(root)
+    assert cat_weight.available and cat_weight.fingerprint != cat_content.fingerprint

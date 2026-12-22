@@ -1217,6 +1217,17 @@ def latest_bgm_harvest(request: Request) -> JSONResponse:
     return JSONResponse(status_code=200, content={"ok": True, "job": job})
 
 
+@router.get("/bgm/keywords")
+def get_bgm_keyword_table(request: Request) -> JSONResponse:
+    """返回维护关键词表(内置情绪/节日标签 + 收割新增曲名),供监控页初始化展示。"""
+    _verify_same_origin(request)
+    try:
+        table = bgm_harvest_service.keyword_table_snapshot()
+    except Exception as e:  # noqa: BLE001
+        raise HTTPException(status_code=500, detail="读取 BGM 维护关键词表失败:内部错误") from e
+    return JSONResponse(status_code=200, content={"ok": True, "keyword_table": table})
+
+
 @router.get("/bgm/harvest/{job_id}")
 def get_bgm_harvest(request: Request, job_id: str) -> JSONResponse:
     """查询指定 BGM 收割作业快照;未知或已淘汰 job_id 返回 404。"""

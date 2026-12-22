@@ -434,8 +434,8 @@ def install_client(client: Any) -> None:
     """把 client 设为仓库的默认 LLM 客户端。
 
     2026-11-17 P1 起经公共装配 ``agent_gate.bootstrap.install_llm_backend``:
-    同一实例同时注入 VLM 与英文翻译(真实后端 → LLMTranslateClient;
-    StubLLMClient → 保持翻译侧 Mock)。
+    同一实例同时注入 VLM、英文翻译与英文字幕生成(真实后端 →
+    LLMTranslateClient / LLMSubtitleGenerateClient;StubLLMClient → 保持 Mock)。
     """
     from agent_gate.bootstrap import install_llm_backend
 

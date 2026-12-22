@@ -23,6 +23,7 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 from jy_common import jianying_bgm_harvest as core
+from storyline_capabilities import bgm_selector
 
 logger = logging.getLogger(__name__)
 
@@ -162,6 +163,50 @@ def _apply_event(job: dict[str, Any], event: Any) -> None:
         job["issues"] = cleaned
 
 
+def _extract_new_bgm_names(result_dict: dict[str, Any]) -> list[str]:
+    """从核心结果读取本次新增 BGM 名称(优先 new_names,缺省解析 new_files 文件名)。"""
+    names: list[str] = []
+    for raw in result_dict.get("new_names") or []:
+        name = str(raw or "").strip()
+        if name:
+            names.append(name)
+    if not names:
+        for raw in result_dict.get("new_files") or []:
+            base = str(raw or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+            if not base:
+                continue
+            stem = base.rsplit(".", 1)[0] if "." in base else base
+            # 收割文件名为 "{music_id}_{safe_name}.ext";无下划线则整段作名称
+            name = stem.split("_", 1)[1] if "_" in stem else stem
+            name = name.strip()
+            if name:
+                names.append(name)
+    out: list[str] = []
+    seen: set[str] = set()
+    for name in names:
+        key = name.casefold()
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(name)
+    return out
+
+
+def _update_keyword_table(result_dict: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """收割完成后把本次新增曲名逐个追加到维护关键词表(去重、保留原数据)。"""
+    names = _extract_new_bgm_names(result_dict)
+    if names:
+        res = bgm_selector.append_harvested_keywords(names)
+        added = [str(x) for x in (res.get("added") or [])]
+        return added, bgm_selector.keyword_table_for_ui(res.get("table"))
+    return [], bgm_selector.keyword_table_for_ui()
+
+
+def keyword_table_snapshot() -> dict[str, Any]:
+    """供 API 初始化展示的维护关键词表 DTO。"""
+    return bgm_selector.keyword_table_for_ui()
+
+
 def _finish_job(job_id: str, result: Any) -> None:
     global _ACTIVE_JOB_ID
     with _LOCK:
@@ -184,6 +229,11 @@ def _finish_job(job_id: str, result: Any) -> None:
                 issues.append(issue)
         counts["issues_total"] = len(issues)
         new_files = [_redact_text(item) for item in (result_dict.get("new_files") or [])]
+        try:
+            added_keywords, keyword_table = _update_keyword_table(result_dict)
+        except Exception:  # noqa: BLE001 - 关键词表更新失败不影响收割终态
+            logger.exception("[bgm_harvest] 更新维护关键词表失败")
+            added_keywords, keyword_table = [], bgm_selector.keyword_table_for_ui()
 
         job["status"] = status
         job["stage"] = "done"
@@ -196,6 +246,8 @@ def _finish_job(job_id: str, result: Any) -> None:
         job["result"] = {
             "new_files": new_files,
             "stage_failed": result_dict.get("stage_failed"),
+            "added_keywords": added_keywords,
+            "keyword_table": keyword_table,
         }
         job["finished_at"] = _now_iso()
         if status == "failed":
@@ -443,11 +495,16 @@ def build_public_job(job: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
     result_public = None
     if result_raw is not None:
         new_files_all = [_redact_text(x) for x in (result_raw.get("new_files") or [])]
+        added_keywords = [
+            _redact_text(x)[:120] for x in (result_raw.get("added_keywords") or []) if str(x or "").strip()
+        ]
         result_public = {
             "new_files": new_files_all[:MAX_NEW_FILES_IN_DTO],
             "new_files_truncated": len(new_files_all) > MAX_NEW_FILES_IN_DTO,
             "new_files_total": len(new_files_all),
             "stage_failed": result_raw.get("stage_failed"),
+            "added_keywords": added_keywords,
+            "keyword_table": result_raw.get("keyword_table"),
         }
     error_raw = job.get("error") if isinstance(job.get("error"), dict) else None
     error_public = None
@@ -504,6 +561,7 @@ __all__ = [
     "TERMINAL_STATUSES",
     "build_public_job",
     "get_job",
+    "keyword_table_snapshot",
     "latest_job",
     "reset_jobs",
     "start_or_attach",

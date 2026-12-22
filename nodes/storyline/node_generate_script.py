@@ -15,7 +15,10 @@ import json
 from draft_ops.draft_integrity import resolve_required_features
 from jy_common.user_directives import normalize_hook_title, parse_user_directives
 from state import WorkflowState
-from storyline_capabilities.generate_script import generate_script
+from storyline_capabilities.generate_script import (
+    generate_script,
+    validate_script_duration,
+)
 from storyline_capabilities.vlm_client import StubLLMClient, get_default_client
 from nodes.storyline._common import (
     _read_groups,
@@ -157,6 +160,11 @@ def storyline_generate_script_node(state: WorkflowState) -> dict:
     if directives.get("warnings"):
         # 解析诊断只进产物文件,不进 status_log(「提示词不进监控事件」契约)
         result["user_directives_warnings"] = list(directives.get("warnings") or [])
+    # 第18期 §5.3:目标时长 ↔ 文案字数预计朗读时长校验(偏差 >3s 写 status_log 告警)
+    duration_check = validate_script_duration(
+        result, target_duration_ms(state), resolve_lang(state)
+    )
+    result["duration_budget_check"] = duration_check
     out_path.write_text(
         json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8"
     )
@@ -172,9 +180,12 @@ def storyline_generate_script_node(state: WorkflowState) -> dict:
             f"{trace_path}; raw_head={str(trace.get('raw_head') or '')[:200]!r}"
         )
 
+    status_log = append_status_tag(state, "storyline_generate_script_done")
+    if duration_check.get("warning"):
+        status_log.append(f"storyline_script_duration_warning:{duration_check['warning']}")
     update = {
         "storyline_script_artifact": str(out_path),
-        "status_log": append_status_tag(state, "storyline_generate_script_done"),
+        "status_log": status_log,
     }
     if resolved_title:
         # state["hook_title"] 键在 state.py 早已声明(NotRequired);node_09b 的
