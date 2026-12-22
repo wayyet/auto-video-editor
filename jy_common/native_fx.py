@@ -76,20 +76,32 @@ def text_animation_cache_available(
     anim_meta: dict[str, Any],
     cache_root: str | Path | None,
 ) -> bool:
-    """动画元数据(effect_id+md5)对应的剪映本地缓存目录是否存在。
+    """动画元数据(effect_id+md5)对应的缓存目录是否可用(第18期双根解析)。
 
-    剪映按 ``Cache/effect/<effect_id>/<md5>`` 解析文字动画资源;目录缺失时剪映
-    会在**打开草稿时**按需下载,下载不完整/失败即「动画丢失」(2026-11-19
-    根因实证:螺旋上升只落 4 个不完整文件)。写入侧先查,查不到就不承诺动画。
+    统一经 :func:`jy_common.resource_cache.effect_cache_exists` 解析:先查项目
+    归档根 ``resource/effect/<effect_id>/<md5>``,缺失再回退调用方给定的剪映
+    缓存根 ``Cache/effect``。若模板条目带 ``verification.cache_manifest_sha256``,
+    归档目录与原缓存目录都按同一 manifest 摘要验证。
 
     注意:目录存在≠一定可渲染(坏包也占目录),所以本检查只是守卫的一半,
     另一半是池条目的 ``verified`` 标志(只能由 GUI 实证授予)。
     """
     effect_id = str(anim_meta.get("effect_id") or "")
     md5 = str(anim_meta.get("md5") or "")
-    if not effect_id or not md5 or not cache_root:
+    if not effect_id or not md5:
         return False
-    return (Path(cache_root) / effect_id / md5).is_dir()
+    expected = str(
+        (anim_meta.get("verification") or {}).get("cache_manifest_sha256") or ""
+    )
+    from jy_common.resource_cache import effect_cache_exists
+
+    return effect_cache_exists(
+        "animation",
+        effect_id,
+        md5,
+        legacy_root=cache_root,
+        expected_manifest_sha256=expected or None,
+    )
 
 
 def build_native_text_animation_material(
@@ -164,11 +176,13 @@ def flower_effect_cache_available(
     flower_meta: dict[str, Any],
     cache_root: str | Path | None,
 ) -> bool:
-    """花字元数据(effect_id+md5)对应的剪映本地缓存目录是否存在。
+    """花字元数据(effect_id+md5)对应的缓存目录是否可用(第18期双根解析)。
 
-    花字资源包按 ``Cache/artistEffect/<effect_id>/<md5>`` 解析(**独立于**字幕
-    动画的 ``Cache/effect`` —— 审查 R-04,`JIANYING_ARTIST_EFFECT_CACHE_ROOT`),
-    Golden Sample 草稿 path 字段与 flower_cache_inventory.json 双重实证。
+    统一经 :func:`jy_common.resource_cache.effect_cache_exists` 解析:先查项目
+    归档根 ``resource/artistEffect/<effect_id>/<md5>``,缺失再回退调用方给定的
+    剪映花字缓存根 ``Cache/artistEffect``(独立于 ``Cache/effect`` —— 审查
+    R-04,``JIANYING_ARTIST_EFFECT_CACHE_ROOT``,Golden Sample 草稿 path 字段与
+    flower_cache_inventory.json 双重实证)。
 
     注意:目录存在≠一定可渲染,本检查只是守卫的一半;另一半是池条目的
     ``verified`` + ``verification.cache_manifest_sha256`` 完整性比对
@@ -176,9 +190,13 @@ def flower_effect_cache_available(
     """
     effect_id = str(flower_meta.get("effect_id") or "")
     md5 = str(flower_meta.get("md5") or "")
-    if not effect_id or not md5 or not cache_root:
+    if not effect_id or not md5:
         return False
-    return (Path(cache_root) / effect_id / md5).is_dir()
+    from jy_common.resource_cache import effect_cache_exists
+
+    return effect_cache_exists(
+        "flower", effect_id, md5, legacy_root=cache_root
+    )
 
 
 __all__ = [

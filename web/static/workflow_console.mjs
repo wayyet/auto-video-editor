@@ -54,6 +54,10 @@ export const CONSOLE_API_PATHS = Object.freeze({
   refreshJianyingContent: "/api/console/jianying-content/refresh",
   refreshJianyingContentLatest: "/api/console/jianying-content/refresh/latest",
   refreshJianyingContentStatus: (jobId) => `/api/console/jianying-content/refresh/${encodeURIComponent(jobId)}`,
+  // 2026-12-23(第18期):当前草稿资源归档作业(独立作业/显式写项目 resource/)
+  archiveJianyingResources: "/api/console/jianying-content/archive",
+  archiveJianyingResourcesLatest: "/api/console/jianying-content/archive/latest",
+  archiveJianyingResourcesStatus: (jobId) => `/api/console/jianying-content/archive/${encodeURIComponent(jobId)}`,
   // 2026-12-21(第17期):背景音乐收割作业(启动/轮询/最近一次,只读剪映草稿与缓存)
   harvestBgm: "/api/console/bgm/harvest",
   harvestBgmLatest: "/api/console/bgm/harvest/latest",

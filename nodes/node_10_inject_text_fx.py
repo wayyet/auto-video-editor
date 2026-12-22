@@ -12,10 +12,12 @@
 1. **默认动画池化**:``config.TEXT_FX_INTRO_POOL_MODE`` = auto(缺省)时,
    每任务从 intro 段全部 VIP 入场动画按 ``sha256(job_id|"text_intro_pool")``
    确定性选 1 个 —— 同一支视频所有字幕同一动画,zh/en 双稿一致;= fixed 时走
-   ``config.TEXT_FX_INTRO_ANIMATION`` + 旧默认名兜底。
-2. **缓存可用性守卫**(动画丢失根因修复):选取只落在「verified(GUI 实证)
-   + 缓存目录存在」的条目上;seed 命中不可用条目按池序向后回退,全不可用则
-   降级不进 spec —— 宁可没有动画,不出丢失徽章。
+   ``config.TEXT_FX_INTRO_ANIMATION`` + 旧默认名兜底。出场动画(第18期补齐)
+   同款池化:outro 段按 ``sha256(job_id|"text_outro_pool")`` 选 1 个,与入场
+   动画**追加共存**进每条字幕的 ``animations``(kind=out)。
+2. **缓存可用性守卫**(动画丢失根因修复):入场/出场选取都只落在「verified
+   (GUI 实证)+ 缓存目录存在」的条目上;seed 命中不可用条目按池序向后回退,
+   全不可用则降级不进 spec —— 宁可没有动画,不出丢失徽章。
 3. **花字**(nodes/_text_flower):三条件守卫(verified + Cache/artistEffect
    目录 + manifest sha256)选取;SDK 编译侧另有三重门禁(双 ID 一致 +
    cache_verified + 交叉表 supported)。
@@ -51,6 +53,8 @@ from config import (
     TEXT_FLOWER_ENABLED,
     TEXT_FX_INTRO_ANIMATION,
     TEXT_FX_INTRO_POOL_MODE,
+    TEXT_FX_OUTRO_ANIMATION,
+    TEXT_FX_OUTRO_POOL_MODE,
 )
 from jy_common.job_identity import resolve_job_id
 from jy_common.native_fx import text_animation_cache_available
@@ -70,17 +74,95 @@ FLOWER_LIBRARY_PATH = "templates/text_flower_resource_library.json"
 BUBBLE_LIBRARY_PATH = "templates/text_bubble_resource_library.json"
 
 
-def _intro_usable(anim_meta: dict) -> bool:
+def _animation_usable(anim_meta: dict) -> bool:
     """池条目可用守卫(2026-11-19 动画丢失根因修复)。
 
     双条件缺一不可:``verified=True``(只能由剪映 GUI 实证授予,元数据扫描
     不携带)且本地缓存目录 ``Cache/effect/<effect_id>/<md5>`` 存在。目录存在
     不代表可渲染(坏包占目录,「螺旋上升」实证),故以 verified 为主判据、
-    缓存存在为辅(防缓存被清理后的陈旧 verified)。
+    缓存存在为辅(防缓存被清理后的陈旧 verified)。入场/出场动画共用同一
+    剪映缓存根与守卫口径。
     """
     if not anim_meta.get("verified"):
         return False
     return text_animation_cache_available(anim_meta, JIANYING_CACHE_ROOT)
+
+
+#: 旧名兼容(既有引用/测试沿用)
+def _intro_usable(anim_meta: dict) -> bool:
+    return _animation_usable(anim_meta)
+
+
+def _pick_text_animation_pool(
+    template_lib: TemplateLibrary,
+    *,
+    kind: str,
+    job_id: str,
+    mode: str,
+    fixed_names: tuple[str, ...],
+) -> tuple[dict | None, dict[str, Any]]:
+    """入场/出场动画池选取公共实现(池化 + verified/缓存双重门禁)。
+
+    ``kind`` ∈ {"intro", "outro"};auto 模式 seed 输入
+    ``f"{job_id}|text_{kind}_pool"``(intro→text_intro_pool / outro→
+    text_outro_pool),同任务同结果、zh/en 一致、跨任务多样化。
+    """
+    audit: dict[str, Any] = {
+        "mode": "fixed" if mode == "fixed" else "auto",
+        "cache_root": JIANYING_CACHE_ROOT,
+        "pool_size": 0,
+        "usable_count": 0,
+        "seed_start_index": None,
+        "selected_index": None,
+        "fallback_offset": None,
+        "degraded_reason": None,
+    }
+    if template_lib.is_empty or not template_lib.has_text_lib:
+        audit["degraded_reason"] = "text_library_missing"
+        return None, audit
+    rows = template_lib.list_text_animation_rows(kind, vip_only=True)
+    audit["pool_size"] = len(rows)
+    if not rows:
+        audit["degraded_reason"] = f"{kind}_pool_empty"
+        return None, audit
+    usable_ids = {id(row) for row in rows if _animation_usable(row)}
+    audit["usable_count"] = len(usable_ids)
+    if not usable_ids:
+        audit["degraded_reason"] = "no_usable_verified_cache"
+        return None, audit
+    if mode != "fixed":
+        seed_input = f"{job_id}|text_{kind}_pool"
+        seed = int(hashlib.sha256(seed_input.encode("utf-8")).hexdigest()[:8], 16)
+        start = seed % len(rows)
+        audit["seed_start_index"] = start
+        for offset in range(len(rows)):
+            candidate = rows[(start + offset) % len(rows)]
+            if id(candidate) in usable_ids:
+                audit["selected_index"] = (start + offset) % len(rows)
+                audit["fallback_offset"] = offset
+                return candidate, audit
+        return None, audit
+    for name in fixed_names:
+        if not name:
+            continue
+        anim = template_lib.pick_text_animation(kind, name)
+        if anim is not None and _animation_usable(anim):
+            audit["selected_index"] = next(
+                (
+                    i
+                    for i, r in enumerate(rows)
+                    if r.get("name") == anim.get("name")
+                ),
+                None,
+            )
+            return anim, audit
+    # fixed 兜底:可用子集按池序第一个(不再无条件回退 rows[0] —— 它可能不可用)
+    for idx, row in enumerate(rows):
+        if id(row) in usable_ids:
+            audit["selected_index"] = idx
+            return row, audit
+    audit["degraded_reason"] = "no_usable_resource"
+    return None, audit
 
 
 def _pick_intro_animation(
@@ -97,60 +179,75 @@ def _pick_intro_animation(
     返回 ``(选中条目或 None, 选取审计)``;审计含池大小/可用数/seed 起点/
     最终选中 index/回退偏移/缓存根 —— 事件流与测试均可复算选择结果(审查 P2-01)。
     """
-    audit: dict[str, Any] = {
-        "mode": "fixed" if TEXT_FX_INTRO_POOL_MODE == "fixed" else "auto",
-        "cache_root": JIANYING_CACHE_ROOT,
-        "pool_size": 0,
-        "usable_count": 0,
-        "seed_start_index": None,
-        "selected_index": None,
-        "fallback_offset": None,
-        "degraded_reason": None,
+    return _pick_text_animation_pool(
+        template_lib,
+        kind="intro",
+        job_id=job_id,
+        mode=TEXT_FX_INTRO_POOL_MODE,
+        fixed_names=(TEXT_FX_INTRO_ANIMATION, *_LEGACY_INTRO_NAMES),
+    )
+
+
+def _pick_outro_animation(
+    template_lib: TemplateLibrary, job_id: str = ""
+) -> tuple[dict | None, dict[str, Any]]:
+    """出场动画选取(第18期补齐,2026-12-22;参照 ``_pick_intro_animation``)。
+
+    从 ``outro`` 段全部 VIP 出场动画中按 ``sha256(job_id|"text_outro_pool")``
+    确定性轮转,施加同样的「``verified=True`` + 本机缓存目录存在」双重门禁;
+    fixed 模式(config ``TEXT_FX_OUTRO_POOL_MODE=fixed``)先试
+    ``TEXT_FX_OUTRO_ANIMATION`` 指定名,再回落可用子集池序第一个;无可用条目
+    返回 ``(None, audit)``,调用方降级(不进 spec)。
+    """
+    return _pick_text_animation_pool(
+        template_lib,
+        kind="outro",
+        job_id=job_id,
+        mode=TEXT_FX_OUTRO_POOL_MODE,
+        fixed_names=(TEXT_FX_OUTRO_ANIMATION,),
+    )
+
+
+def _animation_selection_group(
+    anim_meta: dict | None,
+    audit: dict[str, Any],
+    *,
+    kind: str,
+    label: str,
+    tag: str,
+    warnings: list[str],
+) -> dict[str, Any]:
+    """单类动画(入场/出场)选取摘要块;降级时记 warning 并返回 degraded。"""
+    group: dict[str, Any] = {
+        "kind": kind,
+        "status": "degraded_no_resource",
+        "animations_selected": 0,
+        "degraded": 0,
+        "selection_audit": audit,
+        "selected": None,
     }
-    if template_lib.is_empty or not template_lib.has_text_lib:
-        audit["degraded_reason"] = "text_library_missing"
-        return None, audit
-    intro_rows = template_lib.list_text_animation_rows("intro", vip_only=True)
-    audit["pool_size"] = len(intro_rows)
-    if not intro_rows:
-        audit["degraded_reason"] = "intro_pool_empty"
-        return None, audit
-    usable_ids = {id(row) for row in intro_rows if _intro_usable(row)}
-    audit["usable_count"] = len(usable_ids)
-    if not usable_ids:
-        audit["degraded_reason"] = "no_usable_verified_cache"
-        return None, audit
-    if TEXT_FX_INTRO_POOL_MODE != "fixed":
-        seed_input = f"{job_id}|text_intro_pool"
-        seed = int(hashlib.sha256(seed_input.encode("utf-8")).hexdigest()[:8], 16)
-        start = seed % len(intro_rows)
-        audit["seed_start_index"] = start
-        for offset in range(len(intro_rows)):
-            candidate = intro_rows[(start + offset) % len(intro_rows)]
-            if id(candidate) in usable_ids:
-                audit["selected_index"] = (start + offset) % len(intro_rows)
-                audit["fallback_offset"] = offset
-                return candidate, audit
-        return None, audit
-    for name in (TEXT_FX_INTRO_ANIMATION, *_LEGACY_INTRO_NAMES):
-        anim = template_lib.pick_text_animation("intro", name)
-        if anim is not None and _intro_usable(anim):
-            audit["selected_index"] = next(
-                (
-                    i
-                    for i, r in enumerate(intro_rows)
-                    if r.get("name") == anim.get("name")
-                ),
-                None,
-            )
-            return anim, audit
-    # fixed 兜底:可用子集按池序第一个(不再无条件回退 rows[0] —— 它可能不可用)
-    for idx, row in enumerate(intro_rows):
-        if id(row) in usable_ids:
-            audit["selected_index"] = idx
-            return row, audit
-    audit["degraded_reason"] = "no_usable_resource"
-    return None, audit
+    if anim_meta is None:
+        group["degraded"] = 1
+        if kind == "in":
+            # 保持第17期既有入场降级告警文案不变(日志/测试兼容)
+            warnings.append(f"[{tag}] 无可用入场动画资源,动画降级不进 spec")
+        else:
+            warnings.append(f"[{tag}] 无可用{label}动画资源,{label}动画降级不进 spec")
+        return group
+    # 选中信息进摘要与 status_log 标签(text_fx_summary 已在死键治理中移除;
+    # 第17期改为稳定 *_text_fx_summary 事件,不再写 state 字段)
+    group["status"] = "selected"
+    group["animations_selected"] = 1
+    group["selected"] = {
+        "kind": kind,
+        "name": str(anim_meta.get("name") or ""),
+        "effect_id": str(anim_meta.get("effect_id") or ""),
+        "resource_id": str(anim_meta.get("resource_id") or anim_meta.get("effect_id") or ""),
+        "duration_s": float(anim_meta.get("duration_s") or 0.0),
+        "md5": str(anim_meta.get("md5") or ""),
+        "verification": "cache_verified",
+    }
+    return group
 
 
 def _select_text_animations(
@@ -158,33 +255,48 @@ def _select_text_animations(
     tag: str,
     job_id: str = "",
 ) -> tuple[list[str], dict]:
-    """入场动画选取(**纯选取,不改草稿**),返回 (告警, 摘要)。"""
-    warnings: list[str] = []
-    anim_meta, selection_audit = _pick_intro_animation(template_lib, job_id)
+    """入场 + 出场动画选取(**纯选取,不改草稿**),返回 (告警, 摘要)。
 
+    第18期(2026-12-22):``summary`` 同时携带 in/out 两类动画条目 ——
+    ``intro`` / ``outro`` 两个分组块 + 扁平列表 ``selected_animations``;
+    顶层 ``status`` / ``selected`` / ``selection_audit`` 保持入场兼容口径
+    (第17期摘要事件字段不破坏),``animations_selected`` 为两类合计,``degraded``
+    为降级类别计数。
+    """
+    warnings: list[str] = []
+    intro_meta, intro_audit = _pick_intro_animation(template_lib, job_id)
+    outro_meta, outro_audit = _pick_outro_animation(template_lib, job_id)
+    intro_group = _animation_selection_group(
+        intro_meta,
+        intro_audit,
+        kind="in",
+        label="入场",
+        tag=tag,
+        warnings=warnings,
+    )
+    outro_group = _animation_selection_group(
+        outro_meta,
+        outro_audit,
+        kind="out",
+        label="出场",
+        tag=tag,
+        warnings=warnings,
+    )
+    selected_animations = [
+        group["selected"]
+        for group in (intro_group, outro_group)
+        if group.get("selected")
+    ]
     summary: dict[str, Any] = {
-        "status": "degraded_no_resource",
-        "animations_selected": 0,
-        "degraded": 0,
-        "selection_audit": selection_audit,
-        "selected": None,
+        "status": "selected" if selected_animations else "degraded_no_resource",
+        "animations_selected": len(selected_animations),
+        "degraded": intro_group["degraded"] + outro_group["degraded"],
+        "selection_audit": intro_group["selection_audit"],
+        "selected": intro_group["selected"],
+        "intro": intro_group,
+        "outro": outro_group,
+        "selected_animations": selected_animations,
     }
-    if anim_meta is None:
-        summary["degraded"] = 1
-        warnings.append(f"[{tag}] 无可用入场动画资源,动画降级不进 spec")
-    else:
-        # 选中信息进摘要与 status_log 标签(text_fx_summary 已在死键治理中移除;
-        # 第17期改为稳定 *_text_fx_summary 事件,不再写 state 字段)
-        summary["status"] = "selected"
-        summary["animations_selected"] = 1
-        summary["selected"] = {
-            "name": str(anim_meta.get("name") or ""),
-            "effect_id": str(anim_meta.get("effect_id") or ""),
-            "resource_id": str(anim_meta.get("resource_id") or anim_meta.get("effect_id") or ""),
-            "duration_s": float(anim_meta.get("duration_s") or 0.0),
-            "md5": str(anim_meta.get("md5") or ""),
-            "verification": "cache_verified",
-        }
     return warnings, summary
 
 
@@ -210,7 +322,26 @@ def _build_status_event(
     bubble_summary: dict,
     language: str,
 ) -> dict[str, Any]:
-    """中英文统一的结构化摘要(写稳定 status_log 事件,不落 state 字段)。"""
+    """中英文统一的结构化摘要(写稳定 status_log 事件,不落 state 字段)。
+
+    第18期(2026-12-22):``text_animation`` 顶层保留入场兼容口径字段,新增
+    ``intro`` / ``outro`` 分组块与 ``outro`` 选取审计,便于分别排查两类动画。
+    """
+    intro_group = summary.get("intro") or {}
+    outro_group = summary.get("outro") or {}
+
+    def _group_block(group: dict, fallback: dict | None = None) -> dict[str, Any]:
+        src = group or fallback or {}
+        audit = src.get("selection_audit") or {}
+        return {
+            "status": src.get("status"),
+            "animations_selected": src.get("animations_selected", 0),
+            "degraded": src.get("degraded", 0),
+            "selected": src.get("selected"),
+            "selection_audit": _redact_audit(audit),
+            "degraded_reason": audit.get("degraded_reason"),
+        }
+
     return {
         "language": language,
         "spec_status": summary.get("spec_status"),
@@ -223,6 +354,9 @@ def _build_status_event(
             "selected": summary.get("selected"),
             "selection_audit": _redact_audit(summary.get("selection_audit")),
             "degraded_reason": (summary.get("selection_audit") or {}).get("degraded_reason"),
+            "intro": _group_block(intro_group, fallback=summary),
+            "outro": _group_block(outro_group),
+            "selected_animations": summary.get("selected_animations") or [],
         },
         "text_flower": {
             "status": flower_summary.get("status"),
@@ -288,13 +422,19 @@ def apply_text_fx(
     )
 
     log = list(status_log or [])
-    selected = summary.get("selected") or {}
-    if selected.get("name"):
-        # 审计标签(P2-01):池大小/可用数/seed 起点/选中 index/回退偏移齐全,
-        # 不打开草稿也能复算并解释选择结果(降级时走 warnings)
-        audit = summary.get("selection_audit") or {}
+    # 动画选取审计标签(P2-01;第18期补出场):池大小/可用数/seed 起点/选中
+    # index/回退偏移齐全,不打开草稿也能复算并解释选择结果(降级时走 warnings)
+    for group_key, tag_suffix in (
+        ("intro", "text_anim_selected"),
+        ("outro", "text_anim_outro_selected"),
+    ):
+        group = summary.get(group_key) or (summary if group_key == "intro" else {})
+        selected = group.get("selected") or {}
+        if not selected.get("name"):
+            continue
+        audit = group.get("selection_audit") or summary.get("selection_audit") or {}
         log.append(
-            f"{node_tag}_text_anim_selected:{selected['name']}@{selected.get('effect_id')}"
+            f"{node_tag}_{tag_suffix}:{selected['name']}@{selected.get('effect_id')}"
             f"(pool={audit.get('pool_size')},usable={audit.get('usable_count')},"
             f"start={audit.get('seed_start_index')},pick={audit.get('selected_index')},"
             f"offset={audit.get('fallback_offset')},mode={audit.get('mode')})"
@@ -354,7 +494,8 @@ def _emit_text_decoration_spec(
 ) -> dict[str, Any]:
     """文本装饰计划 → DraftBuildSpec.text_decorations(SDK 编译数据源)。
 
-    数据源:动画取 ``animation_summary["selected"]``,花字取
+    数据源:动画取 ``animation_summary["selected_animations"]``(第18期起同时
+    含入场 kind=in 与出场 kind=out,兼容旧 ``selected`` 入场单条),花字取
     ``flower_summary["selected"]``,气泡取 ``bubble_summary["selected"]``;逐字幕
     展开到 spec ``subtitles`` 段的全部字幕(subtitle_id 即 ``text-zh-``/``text-en-``
     口径)。气泡 ``verification`` 取库条目真实值(编译器气泡分支门禁靠它拦截未验证
@@ -380,10 +521,14 @@ def _emit_text_decoration_spec(
     )
 
     bubble_summary = bubble_summary or {}
-    anim_meta = animation_summary.get("selected") or {}
+    selected_anims = list(animation_summary.get("selected_animations") or [])
+    if not selected_anims:
+        legacy_selected = animation_summary.get("selected") or {}
+        if legacy_selected.get("effect_id"):
+            selected_anims = [{**legacy_selected, "kind": "in"}]
     flower_meta = flower_summary.get("selected") or {}
     bubble_meta = bubble_summary.get("selected") or {}
-    has_animation = bool(anim_meta.get("effect_id"))
+    has_animation = any(bool(a.get("effect_id")) for a in selected_anims)
     flower_selected = (
         str(flower_summary.get("status") or "") == "selected"
         and bool(flower_meta.get("effect_id"))
@@ -442,19 +587,21 @@ def _emit_text_decoration_spec(
             "bubbles_planned": 0,
         }
 
-    animations = None
-    if has_animation:
+    animations: list[TextAnimationEntry] = []
+    for anim_meta in selected_anims:
+        if not anim_meta.get("effect_id"):
+            continue
         duration_s = float(anim_meta.get("duration_s") or 0.0)
-        animations = [
+        animations.append(
             TextAnimationEntry(
-                kind="in",
+                kind=str(anim_meta.get("kind") or "in"),  # type: ignore[arg-type]
                 effect_id=str(anim_meta.get("effect_id") or ""),
                 resource_id=str(anim_meta.get("resource_id") or anim_meta.get("effect_id") or ""),
                 name=str(anim_meta.get("name") or ""),
                 md5=str(anim_meta.get("md5") or ""),
                 duration_us=(int(round(duration_s * 1_000_000)) or None),
             )
-        ]
+        )
     text_effect = None
     if flower_selected:
         verification = str(flower_meta.get("verification") or "")
@@ -500,7 +647,7 @@ def _emit_text_decoration_spec(
     write_build_spec(draft_dir, spec)
     log.append(
         f"[{node_tag}] 文本装饰计划已入 spec:{len(specs)} 条字幕"
-        f"(动画={1 if has_animation else 0},花字={'有' if flower_selected else '无'},"
+        f"(动画={len(animations)},花字={'有' if flower_selected else '无'},"
         f"气泡={'有' if bubble_selected else '无'})"
     )
     return {

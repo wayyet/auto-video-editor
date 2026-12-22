@@ -33,14 +33,18 @@ from config import (
     TEXT_FLOWER_NAME,
     TEXT_FLOWER_POOL_MODE,
 )
-from jy_common.cache_manifest import build_cache_manifest
 from jy_common.native_fx import flower_effect_cache_available
+from jy_common.resource_cache import resolve_effect_cache_dir
 from jy_common.template_library import TemplateLibrary
 
 
 def flower_entry_status(flower_meta: dict[str, Any], cache_root: str | Path | None) -> str:
     """花字池条目可用性状态(审查 R-05/TF-03~06;「VIP 元数据存在」「缓存存在」
     「验证未过期」三个状态不压缩)。
+
+    2026-12-23 第18期:目录与 manifest 校验统一经
+    :func:`jy_common.resource_cache.resolve_effect_cache_dir` 双根解析
+    (归档根优先,原剪映缓存根回退);摘要口径仍为 ``build_cache_manifest``。
 
     Returns:
         ``disabled`` / ``unverified`` / ``cache_missing`` / ``cache_unverified`` /
@@ -52,20 +56,23 @@ def flower_entry_status(flower_meta: dict[str, Any], cache_root: str | Path | No
         return "unverified"
     effect_id = str(flower_meta.get("effect_id") or "")
     md5 = str(flower_meta.get("md5") or "")
-    if not effect_id or not md5 or not cache_root:
-        return "cache_missing"
-    if not flower_effect_cache_available(flower_meta, cache_root):
+    if not effect_id or not md5:
         return "cache_missing"
     expected_sha = str((flower_meta.get("verification") or {}).get("cache_manifest_sha256") or "")
     if not expected_sha:
-        # 有 GUI 实证但验证记录未固化 manifest 摘要 → 不得静默当作完整可用
+        # 有 GUI 实证但验证记录未固化 manifest 摘要 → 不得静默当作完整可用;
+        # 但要区分「缓存完全不存在」(cache_missing)与「存在但未固化摘要」。
+        if not flower_effect_cache_available(flower_meta, cache_root):
+            return "cache_missing"
         return "cache_unverified"
-    manifest = build_cache_manifest(cache_root, effect_id, md5)
-    if manifest is None:
-        return "cache_missing"
-    if manifest["manifest_sha256"] != expected_sha:
+    resolution = resolve_effect_cache_dir(
+        "flower", effect_id, md5, expected_sha, legacy_root=cache_root
+    )
+    if resolution.status == "ready":
+        return "ready"
+    if resolution.status == "verification_stale":
         return "verification_stale"
-    return "ready"
+    return "cache_missing"
 
 
 def _pick_flower(

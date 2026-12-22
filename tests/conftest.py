@@ -87,12 +87,13 @@ def _hermetic_anim_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
 
     lib_path = ROOT / "templates" / "text_resource_library.json"
     try:
-        intro_rows = _json.loads(lib_path.read_text(encoding="utf-8")).get("intro", [])
+        text_lib = _json.loads(lib_path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        intro_rows = []
-    for row in intro_rows:
-        if isinstance(row, dict) and row.get("verified"):
-            _fabricate(row.get("effect_id"), row.get("md5"))
+        text_lib = {}
+    for section in ("intro", "loop", "outro"):
+        for row in (text_lib.get(section) or []):
+            if isinstance(row, dict) and row.get("verified"):
+                _fabricate(row.get("effect_id"), row.get("md5"))
 
     from jy_common.hook_title import HOOK_ANIMATION_CANDIDATES
 
@@ -115,6 +116,10 @@ def _hermetic_anim_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
         "nodes._text_flower.JIANYING_ARTIST_EFFECT_CACHE_ROOT", str(flower_cache_root)
     )
     monkeypatch.setattr("config.JIANYING_ARTIST_EFFECT_CACHE_ROOT", str(flower_cache_root))
+    # 第18期:项目资源归档根封闭化,避免读/写真实仓库 resource/ 目录。
+    resource_root = tmp_path_factory.mktemp("jy-resource-archive")
+    monkeypatch.setattr("config.AUTO_VIDEO_RESOURCE_ROOT", str(resource_root))
+    monkeypatch.setattr("config.AUTO_VIDEO_ARCHIVE_POOL_READY_ANIMATIONS", False, raising=False)
     return cache_root
 
 

@@ -1,0 +1,930 @@
+{
+  "_source": "jy_common.cache_manifest.build_cache_manifest(只读扫描本机剪映缓存)",
+  "_collected_at": "2026-12-22",
+  "audit_draft": "AutoVideo_textfx_audit_20261223",
+  "gui_evidence": "预绑定2入场(兔子弹跳/逐字旋入)+2出场(二段缩放/发光闪出)的审计草稿在剪映5.9.0.11632 GUI打开并完整播放至13.5s,Ctrl+S保存后draft_content.json保留四条动画素材(GUI回写path/id)且无动画丢失提示;缓存目录落盘并计算manifest。既有intro verified记录不回写新日期,仅新增outro verified。",
+  "resources": [
+    {
+      "section": "intro",
+      "name": "兔子弹跳",
+      "effect_id": "8398145",
+      "resource_id": "7187785892382118461",
+      "md5": "5d157129853f479ea15f75075c1ef070",
+      "cache_dir_relative": "Cache/effect/8398145/5d157129853f479ea15f75075c1ef070",
+      "manifest": {
+        "effect_id": "8398145",
+        "md5": "5d157129853f479ea15f75075c1ef070",
+        "cache_root": "Cache/effect",
+        "file_count": 10,
+        "total_size": 262939,
+        "config_version": "6.6.0",
+        "files": [
+          {
+            "path": "anim.prefab",
+            "size": 483,
+            "sha256": "0b1d5aa2aefaa56709e5c804f09f976fd4dad07806cad573f978546209c3e10a"
+          },
+          {
+            "path": "config.json",
+            "size": 63,
+            "sha256": "5b8e908551c36fbc1605791ad8c0226c9933422ef6515914d2b09fac4e44cf4c"
+          },
+          {
+            "path": "content.json",
+            "size": 60,
+            "sha256": "15a46e822a6181ccad1579c43d889e052ad196238aa97c40faa96f93c69980f0"
+          },
+          {
+            "path": "gles2_bvcwvg.vert",
+            "size": 256,
+            "sha256": "1abd6421f35467b621f7d5f84c95a5276d1494c984a61e9fd59e27afd60f80e6"
+          },
+          {
+            "path": "gles2_yvsong.frag",
+            "size": 460,
+            "sha256": "adc15dd405c2be620a1baa517303e1526d5faa073d017d350388b7350a054858"
+          },
+          {
+            "path": "kiss.png",
+            "size": 249701,
+            "sha256": "2ce7971febac6eff2dbe6a92ffee41933a6a702315002a659574c0a3c35820df"
+          },
+          {
+            "path": "kiss.png.meta",
+            "size": 262,
+            "sha256": "d807a4af9dcbf52d720e0f21e93b36a13ce464ae02b61223e9532a158516bd65"
+          },
+          {
+            "path": "Sprite2D.material",
+            "size": 594,
+            "sha256": "2f6b78900944387ceeedff8f163ae0d9127f975aeeec25554ae0dfe8f30c9be7"
+          },
+          {
+            "path": "Sprite2D.xshader",
+            "size": 1348,
+            "sha256": "0a1457f9f14861c54dbe2de3e23096a1918bfdf9dd0b22e0de78b3b747f18db5"
+          },
+          {
+            "path": "TextAnim.lua",
+            "size": 9712,
+            "sha256": "0edadeba2b0b7836e18db828f7721760dbcd00f1332e0d1406f8022a921fb9be"
+          }
+        ],
+        "manifest_sha256": "bda03cebc97c7d290e36984acc77bbbdd71dce9b900efaaf3307abe438e48fa9"
+      }
+    },
+    {
+      "section": "intro",
+      "name": "逐字旋入",
+      "effect_id": "13137035",
+      "resource_id": "7229520427196879421",
+      "md5": "9838c6772ddbd48126f30baf74200f99",
+      "cache_dir_relative": "Cache/effect/13137035/9838c6772ddbd48126f30baf74200f99",
+      "manifest": {
+        "effect_id": "13137035",
+        "md5": "9838c6772ddbd48126f30baf74200f99",
+        "cache_root": "Cache/effect",
+        "file_count": 20,
+        "total_size": 70984,
+        "config_version": "4.0.0",
+        "files": [
+          {
+            "path": "algorithmConfig.json",
+            "size": 365,
+            "sha256": "a8a1736b9bde295deef9c44c8b1580499150b5ed74508de38e23a16023576737"
+          },
+          {
+            "path": "anim.prefab",
+            "size": 498,
+            "sha256": "e177fc891551665eb07501d001cc5d314433de8a2864b51f8c14d7e5395ac021"
+          },
+          {
+            "path": "config.json",
+            "size": 191,
+            "sha256": "24e9f8a3211c4f92bdaf5b3b4f9304f98b7c8ee593252e9c104f2226f4f9cc4b"
+          },
+          {
+            "path": "content.json",
+            "size": 173,
+            "sha256": "74e1bd257f5105f3e15a23d52570017e2109699e6069d88277f740aa45d787af"
+          },
+          {
+            "path": "extra.json",
+            "size": 91,
+            "sha256": "ae93e1bf9f72e64b1751cf8ac1cbe8dd09beb32e47bfd78d913ba5e13c468975"
+          },
+          {
+            "path": "js-meta.json",
+            "size": 2,
+            "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+          },
+          {
+            "path": "lua/src/AE.lua",
+            "size": 1575,
+            "sha256": "0c079625cb0c532bcf6de3f85c9cc73f4ab2e7b76dd8ecaffd9370310666c230"
+          },
+          {
+            "path": "lua/src/common/AEAdapter.lua",
+            "size": 5108,
+            "sha256": "ab64c3dc9eb1c5426e65adb13798a1bdd910ccbae25e69ef158bff015836aecb"
+          },
+          {
+            "path": "lua/src/common/Utils.lua",
+            "size": 10123,
+            "sha256": "5400f60545df78185df84e14fddc27e0d7b7a5b7d50e72f8798bad9c2476504a"
+          },
+          {
+            "path": "lua/src/info_sticker/Helper.lua",
+            "size": 6189,
+            "sha256": "97096bdeca97bc83783c1ab05b8f16e561407f77e34f8c63303a3b1cc6e460d8"
+          },
+          {
+            "path": "lua/src/info_sticker/Patch0.lua",
+            "size": 1252,
+            "sha256": "7fcfa04b61c91a47f7d52b8e0303046db708979eb66bb22aa07dc5f4ed2aaad8"
+          },
+          {
+            "path": "lua/src/TextEntry.lua",
+            "size": 2954,
+            "sha256": "8d6e10f890717f19137817fb74b8e4034cbc7f7d7cbc953479af073339860058"
+          },
+          {
+            "path": "lua/src/TextMain.lua",
+            "size": 2951,
+            "sha256": "a9ea5fa4ab1dca6d037c04f155fdc906361316cba102aae78931bdb881d6262c"
+          },
+          {
+            "path": "lua/TextAnim.lua",
+            "size": 30067,
+            "sha256": "bed39f208d69842c2f4c797d89ad080531557b8440f16095e2a8f2b666b85356"
+          },
+          {
+            "path": "lua-meta.json",
+            "size": 3454,
+            "sha256": "04e1272af358ca13eeca84eaf6acc6a863f6cf02d534fa3288cb06017eb3b4a1"
+          },
+          {
+            "path": "LuaRTTI.MarkGen.lua",
+            "size": 167,
+            "sha256": "abc34a16ba9189d5d2026e44a0f42259c48c79a349c90e6e1686c57ab66c150e"
+          },
+          {
+            "path": "main.scene",
+            "size": 3707,
+            "sha256": "ea850ccea581d3f0db4e70dee588c172198e3b6d1382b39cbdbcb31c859d45ba"
+          },
+          {
+            "path": "mesh/Quad.mesh",
+            "size": 1255,
+            "sha256": "4bd91fe353c7f4c24a728f014e66d6ce2d629f8d2929d49ea68ce73276639404"
+          },
+          {
+            "path": "rt/outputTex.rt",
+            "size": 567,
+            "sha256": "67301e61a2c3b58c2e64fc12c6f8061f7a41a2b09de5952a21f017ff0839fc1e"
+          },
+          {
+            "path": "sticker.config",
+            "size": 295,
+            "sha256": "c7993588b4310dfa49f7f3fecdef5b22f1b24e19c67e502dc65ace089fcd934f"
+          }
+        ],
+        "manifest_sha256": "be2f30559a0464fef078322cf0fd694f815707ac0e16bdd4a27f50c9998bfe00"
+      }
+    },
+    {
+      "section": "outro",
+      "name": "二段缩放",
+      "effect_id": "14394793",
+      "resource_id": "7238519014866031162",
+      "md5": "bc54fc23dff39b105104f5bb15043ff9",
+      "cache_dir_relative": "Cache/effect/14394793/bc54fc23dff39b105104f5bb15043ff9",
+      "manifest": {
+        "effect_id": "14394793",
+        "md5": "bc54fc23dff39b105104f5bb15043ff9",
+        "cache_root": "Cache/effect",
+        "file_count": 24,
+        "total_size": 111260,
+        "config_version": "13.3.0",
+        "files": [
+          {
+            "path": "algorithmConfig.json",
+            "size": 364,
+            "sha256": "1280ace81958e7624d5a3a78159475b24217f2b987115be2932e27a764e7c1a0"
+          },
+          {
+            "path": "anim.prefab",
+            "size": 561,
+            "sha256": "d19b9ff3854e7ad3d31e344ae9a9aa344c59adac8be227da1660312c5066c4ff"
+          },
+          {
+            "path": "config.json",
+            "size": 192,
+            "sha256": "ac71191ac7a3f4d4115e18a1fa9f489fcb715554094c40d3f7340028cb9bea98"
+          },
+          {
+            "path": "content.json",
+            "size": 158,
+            "sha256": "26f8b0e90920073f814c1aaa62b20bcd71dba56f78061894a003c7956ded013a"
+          },
+          {
+            "path": "extra.json",
+            "size": 91,
+            "sha256": "ae93e1bf9f72e64b1751cf8ac1cbe8dd09beb32e47bfd78d913ba5e13c468975"
+          },
+          {
+            "path": "js-meta.json",
+            "size": 2,
+            "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+          },
+          {
+            "path": "lua/src/AE.lua",
+            "size": 3758,
+            "sha256": "07494504d3e3a77deb15470dc0606455885226d09b65bf4717e4f8de3decf91a"
+          },
+          {
+            "path": "lua/src/common/AEAdapter.lua",
+            "size": 5199,
+            "sha256": "94af13d46dc874ab11fbdbc89f96a0977b4106edabfbabfc604f9872716438b5"
+          },
+          {
+            "path": "lua/src/common/Utils.lua",
+            "size": 10797,
+            "sha256": "a4b13a7be1d7cd72620e5d4f3c71cdef895f4e53815f2f567fd05fb13e1589a2"
+          },
+          {
+            "path": "lua/src/info_sticker/Helper.lua",
+            "size": 6189,
+            "sha256": "97096bdeca97bc83783c1ab05b8f16e561407f77e34f8c63303a3b1cc6e460d8"
+          },
+          {
+            "path": "lua/src/info_sticker/Patch0.lua",
+            "size": 1252,
+            "sha256": "7fcfa04b61c91a47f7d52b8e0303046db708979eb66bb22aa07dc5f4ed2aaad8"
+          },
+          {
+            "path": "lua/src/TextEntry.lua",
+            "size": 2960,
+            "sha256": "447fe7cab8f859803dd13c32bac7d48ae3f3a79ad3fb9858cecd990fe5147d10"
+          },
+          {
+            "path": "lua/src/TextMain.lua",
+            "size": 2824,
+            "sha256": "19c99f963a58c324849a2ce9364a7e3e84fd4ad4d79dd6a05756fe8f1ed1e208"
+          },
+          {
+            "path": "lua/TextAnim.lua",
+            "size": 32893,
+            "sha256": "23fa9351ad49e899321e5ff9e09bd61cbfb72a414225c3efd5841c4f529a655c"
+          },
+          {
+            "path": "lua-meta.json",
+            "size": 3454,
+            "sha256": "04e1272af358ca13eeca84eaf6acc6a863f6cf02d534fa3288cb06017eb3b4a1"
+          },
+          {
+            "path": "LuaRTTI.MarkGen.lua",
+            "size": 167,
+            "sha256": "abc34a16ba9189d5d2026e44a0f42259c48c79a349c90e6e1686c57ab66c150e"
+          },
+          {
+            "path": "main.scene",
+            "size": 3798,
+            "sha256": "cf42db5e76c1d2533860332ff2c38b41986373b660c9c3ee9e2f3809105a5a0b"
+          },
+          {
+            "path": "material/opacity.material",
+            "size": 700,
+            "sha256": "462ef23a4d0f7fe2dfa46ef5ec525fb2d6b65821487521a690ddbc0e819f1849"
+          },
+          {
+            "path": "raw_summary.json",
+            "size": 31708,
+            "sha256": "e6ef5e9d7d048f8a449c23012bd5b253173418c8f470a3716630bffa1b3842e8"
+          },
+          {
+            "path": "rt/outputTex.rt",
+            "size": 567,
+            "sha256": "6a0743186f0e52b892f61742892a5c48264b2b65c78b27b8921223467940cab8"
+          },
+          {
+            "path": "sticker.config",
+            "size": 295,
+            "sha256": "2cc253cd7e542ee14ada7bd516b502306be5c6c1c8ee68c7c38539f046717069"
+          },
+          {
+            "path": "xshader/opacity.frag",
+            "size": 1239,
+            "sha256": "39d206b0f5292ee50cdd71493dc9f386b0ac7d76573b3dcf3de80986a557b1cd"
+          },
+          {
+            "path": "xshader/opacity.vert",
+            "size": 229,
+            "sha256": "d3fdfab44be3cba32b8003324ec3dffb3b0fb7d5320d91a0ab988afb64b74656"
+          },
+          {
+            "path": "xshader/opacity.xshader",
+            "size": 1863,
+            "sha256": "1aae17ff9f2814e190de3cf1acc9f4c8e6f7c811df48c812cf23502c29e1f2ea"
+          }
+        ],
+        "manifest_sha256": "c8126095e32698e46922ccb5d539aa532434eb0f4833d5dbe278f4c18be5d33c"
+      }
+    },
+    {
+      "section": "outro",
+      "name": "发光闪出",
+      "effect_id": "32281161",
+      "resource_id": "7308275717505028617",
+      "md5": "980fe827d603f3785e69854b6e5967a4",
+      "cache_dir_relative": "Cache/effect/32281161/980fe827d603f3785e69854b6e5967a4",
+      "manifest": {
+        "effect_id": "32281161",
+        "md5": "980fe827d603f3785e69854b6e5967a4",
+        "cache_root": "Cache/effect",
+        "file_count": 106,
+        "total_size": 268797,
+        "config_version": "12.4.0",
+        "files": [
+          {
+            "path": "algorithmConfig.json",
+            "size": 368,
+            "sha256": "4c471941aa023409661a42dec1fd8c5a970ab36baa6e7e0ae4f80694c3247c72"
+          },
+          {
+            "path": "anim.prefab",
+            "size": 762,
+            "sha256": "2b0d12d79bfbc6ba7a5d9ee17a9edbbda5e41f9ddb91ca2c9b5f8f2063e501e3"
+          },
+          {
+            "path": "config.json",
+            "size": 64,
+            "sha256": "223b9c2da7762de582502f0932c825aca25460f1d2405395a44687c1eafaf623"
+          },
+          {
+            "path": "content.json",
+            "size": 122,
+            "sha256": "6c2bdb46550394e5d31038ffe96bde049bb016a6590eed2541d97dab30f2a463"
+          },
+          {
+            "path": "data_val.json",
+            "size": 579,
+            "sha256": "abef95bf0b93913c9bd2d55759de173682866689892cbdc0ec658d78b59886de"
+          },
+          {
+            "path": "effect_platform_children.tag",
+            "size": 2873,
+            "sha256": "afeaf7ec33c9090c5b6600cd08d4b61e4069f593b8e95a78a1d3a60fa2f35005"
+          },
+          {
+            "path": "effects/blur/blur.vert",
+            "size": 356,
+            "sha256": "b46417a03ae0641dd79586750b1a83b0fed4a6970cf2ac6e449c0a24d5a8c645"
+          },
+          {
+            "path": "effects/blur/blur1.frag",
+            "size": 2027,
+            "sha256": "3b39bbe945b3fd39fa2efc8d648dec022acf3b502d84f54c910722a3c3678c11"
+          },
+          {
+            "path": "effects/blur/blur11.frag",
+            "size": 1967,
+            "sha256": "6be1c2728e655bf9cd8b3f997d86f9f22bf1780273de109b378fada0d4f6a549"
+          },
+          {
+            "path": "effects/blur/blur2.frag",
+            "size": 2027,
+            "sha256": "390afa8ecba141441fd7941f917ee68f3e537fbc939b7ed0cc7c2a63f1af5b90"
+          },
+          {
+            "path": "effects/blur/blur22.frag",
+            "size": 2041,
+            "sha256": "6ef272ef279d2f4822a33aabdca376ecbe1dd4b36138b118dbd304acd6f7cec8"
+          },
+          {
+            "path": "effects/blur/blur3.frag",
+            "size": 2027,
+            "sha256": "1e64c4c2edcb66fa921ca0f351b567095041c35bc5e77cf381057fd052cd7ef3"
+          },
+          {
+            "path": "effects/blur/blur33.frag",
+            "size": 2029,
+            "sha256": "30ae0e60e8fd7d3463daa5c3f7786224e97a9c7536075be782d4fb3a6b6ed876"
+          },
+          {
+            "path": "effects/clear.frag",
+            "size": 94,
+            "sha256": "7f3d2d5c866e57f24204df70032307e4e6c7d0be93a28184f49c25ee30993490"
+          },
+          {
+            "path": "effects/compose/compose.frag",
+            "size": 2886,
+            "sha256": "c1fb458bb83548723bbee8efc88f392fa78ee8c880a075ac7a928c6ea1d57d25"
+          },
+          {
+            "path": "effects/compose/compose.vert",
+            "size": 356,
+            "sha256": "b46417a03ae0641dd79586750b1a83b0fed4a6970cf2ac6e449c0a24d5a8c645"
+          },
+          {
+            "path": "effects/Deep_Glow/Lua/GlowBlurLayerScript.lua",
+            "size": 1563,
+            "sha256": "03a4903ec02105aecd9e3e294c844813683fc61e630afd9b8f189bc34f042db7"
+          },
+          {
+            "path": "effects/Deep_Glow/Lua/TextScript.lua",
+            "size": 1868,
+            "sha256": "5a8f0f60773ec8a4fa4dc495fc6248e18095370f2c703dd0fc5a47ba3de13762"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/Blend/Blend.frag",
+            "size": 2907,
+            "sha256": "ba0e45dd751dbc379eff05b9e998ef6721dd5edec662535b3c40e325a3a3f454"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/Blend/Blend.vert",
+            "size": 355,
+            "sha256": "6a9cf0a0f5bcb9be97b6f46f3cf5931980e886a2b5f10a1fd47a7d171823a316"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/Blend/Blend1.frag",
+            "size": 2793,
+            "sha256": "122a3f6b123637655b9586df61c851a605c5058ae2f6922ce7ed5397ca92de06"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/GlowGaussianBlur/GlowGaussianBlur.vert",
+            "size": 254,
+            "sha256": "4767d7ff878bf571f5a018947fff6e22e2375018f339081d39c0e6918d0adf44"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/GlowGaussianBlur/GlowGaussianBlurX1.frag",
+            "size": 2437,
+            "sha256": "975fade5bace9eab7ed9ff753b1d50c886f3d2ace6d8997797eca2888ae9ce9d"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/GlowGaussianBlur/GlowGaussianBlurX2.frag",
+            "size": 2482,
+            "sha256": "b3c57501863bcf526c125c8c3f5e2d9a5ce36d1cafb7a38e7ad3c083db103a98"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/GlowGaussianBlur/GlowGaussianBlurY1.frag",
+            "size": 2469,
+            "sha256": "c51429020fcc6f76d91672e303756adac4c49151f8e2eb32bc51921eae634085"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/GlowGaussianBlur/GlowGaussianBlurY2.frag",
+            "size": 2510,
+            "sha256": "e177e0cb33b67de149116ad011abc7a40b35bb57060f4e10623a4e20a751bdfa"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/GlowGaussianBlur_Color/GlowGaussianBlur.vert",
+            "size": 254,
+            "sha256": "4767d7ff878bf571f5a018947fff6e22e2375018f339081d39c0e6918d0adf44"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/GlowGaussianBlur_Color/GlowGaussianBlurX1.frag",
+            "size": 1788,
+            "sha256": "87b854763e9cd7574b455db9ef515843749d3cdbdbc74def2c2caa135a06b948"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/GlowGaussianBlur_Color/GlowGaussianBlurY1.frag",
+            "size": 1833,
+            "sha256": "ff777936b4819a56dc19d8da05f37e90213892bdfcad7bc792072b62c3f1b7a6"
+          },
+          {
+            "path": "effects/Deep_Glow/MatAndShader/Mesh/Quad.mesh",
+            "size": 1238,
+            "sha256": "da56c946a36db797a2fe955a9e2adb1a0ff3e6a2787985fa62cc2e81e0347a82"
+          },
+          {
+            "path": "effects/Deep_Glow/Rt/BlurRT_1.rt",
+            "size": 569,
+            "sha256": "5b7aaa59aa6d83b13335aa3a721b2050a001e8ebd4e6e74054e0e7aa6facaffc"
+          },
+          {
+            "path": "effects/Deep_Glow/Rt/BlurRT_2.rt",
+            "size": 569,
+            "sha256": "4df521b660c54376048709ac34e5954b44bb095181ad1097bc6465d4eb2e0095"
+          },
+          {
+            "path": "effects/Deep_Glow/Rt/BlurRT_3.rt",
+            "size": 569,
+            "sha256": "6c7855a6e9577a359ef2b478da2a926803217eab768b3dbd2659f6f9077fd8ee"
+          },
+          {
+            "path": "effects/Deep_Glow/Rt/textRT.rt",
+            "size": 569,
+            "sha256": "47bcde4649beb46463a597fb328787d867339605ffcf0857a657a0d431ab9a2d"
+          },
+          {
+            "path": "effects/drawall.vert",
+            "size": 318,
+            "sha256": "762fd7ef64b5bddad225dba440bac5ba1d13a342968d8d15da71e0f9cce6afed"
+          },
+          {
+            "path": "effects/drawall_bigger.vert",
+            "size": 397,
+            "sha256": "d72897878fac79f7cfc7f468ba2b249769d6955620daa0daf9a68df8a4bbd88d"
+          },
+          {
+            "path": "effects/drawbox.vert",
+            "size": 364,
+            "sha256": "6ef04013e18582e4f03afeaf8d3d6f9b6a80192648694ab84bb4d126a98f3425"
+          },
+          {
+            "path": "effects/normal/normal.frag",
+            "size": 543,
+            "sha256": "017b272e0ada3ce476c7b92885c67b63876bd2d6fba48909c497509d153f99f4"
+          },
+          {
+            "path": "effects/normal/normal.material",
+            "size": 733,
+            "sha256": "62bec07ff68eec9059cddfc3f47a43012bff3cd3502da823bf8835e9d0262b85"
+          },
+          {
+            "path": "effects/normal/normal.vert",
+            "size": 229,
+            "sha256": "9d8259cc7242b21fc2a0d0150a98d1c1e9c2d35fe210e48496d23d89ca3df26c"
+          },
+          {
+            "path": "effects/normal/normal.xshader",
+            "size": 1428,
+            "sha256": "f7a41dcd52b37a3c1c4c4152241a8a5b6c045b3c7c6e7f3cf8b379cc952f523f"
+          },
+          {
+            "path": "effects/text1/quad.frag",
+            "size": 2987,
+            "sha256": "19c4dd5b860f93b792d9c4f590087e71369bd15488604f8d1da674dac385e685"
+          },
+          {
+            "path": "effects/text1/quad.vert",
+            "size": 426,
+            "sha256": "eb8ee7022ef28c692ea8a36c892a3030ae99c12eba989f0edd9a0bb1cb0a4c22"
+          },
+          {
+            "path": "effects/text1/text1.frag",
+            "size": 2615,
+            "sha256": "d29d38a3c96caa6fc233817d25c544274991bf2906d55fbf4b5d3d979362bdda"
+          },
+          {
+            "path": "effects/text1/text1.material",
+            "size": 1255,
+            "sha256": "4e728b50250ab513f6bc4dd072d3ea659b547e8e5c13e4ace8f7064ec82f5047"
+          },
+          {
+            "path": "effects/text1/text1.xshader",
+            "size": 13311,
+            "sha256": "8f64c189f06193ea51bc9a6793e217ae50f0c9b125dc46e4bd55b56f04550200"
+          },
+          {
+            "path": "effects/text2/blur1.frag",
+            "size": 2074,
+            "sha256": "bb367b5cf7913f1877d72f0de0b41484a0ba8d5309e8e50e2a1e33601b394caa"
+          },
+          {
+            "path": "effects/text2/blur1b.frag",
+            "size": 2054,
+            "sha256": "237f3e9fa3edc7b40d23976a1e7ccb703cff254f1fdebc784ebc0ceba05e61fb"
+          },
+          {
+            "path": "effects/text2/blur2.frag",
+            "size": 2068,
+            "sha256": "dead9ab5319b6c43afd687571358d8d6dbec8a068d50c67ed078cd289e7ccc8d"
+          },
+          {
+            "path": "effects/text2/blur2b.frag",
+            "size": 2052,
+            "sha256": "e29f6ac309f29b15f9d668880a2b20b79a204d85d72c53cc0f447c5991206146"
+          },
+          {
+            "path": "effects/text2/bluro.frag",
+            "size": 2054,
+            "sha256": "b333a10ff07029c3c00ea92194cd0a71bee5822db9d304001b088fbb0c031bca"
+          },
+          {
+            "path": "effects/text2/blurob.frag",
+            "size": 2050,
+            "sha256": "3b821bcb3ad05531ce0aa09b645848e406b73a904bd2fb49c80f500fbe119fce"
+          },
+          {
+            "path": "effects/text2/deepglow.frag",
+            "size": 433,
+            "sha256": "95faae7ab2b6d0268a2aa6c4480d42405f6ebc2d9d79842fbc6c7f21c2648b04"
+          },
+          {
+            "path": "effects/text2/edge.frag",
+            "size": 3650,
+            "sha256": "16ec7ea23e76c934518d0c26e8e993a14bd311899d5750f86c58925dc100671f"
+          },
+          {
+            "path": "effects/text2/quad.frag",
+            "size": 2800,
+            "sha256": "7ca822c78600c8de5d315d4a1186817340562b82c09a249ce48e14af497b79f1"
+          },
+          {
+            "path": "effects/text2/quad.vert",
+            "size": 426,
+            "sha256": "eb8ee7022ef28c692ea8a36c892a3030ae99c12eba989f0edd9a0bb1cb0a4c22"
+          },
+          {
+            "path": "effects/text2/reverse.frag",
+            "size": 264,
+            "sha256": "70ba9f7988c2ebe4eaa0db152360608377c693d3db97d638fdff7e1e74c78bad"
+          },
+          {
+            "path": "effects/text2/text2.frag",
+            "size": 175,
+            "sha256": "338a6fa55afb7cd8451cee7bf34b9bd2146704a38f83de374ebce48eaf04d656"
+          },
+          {
+            "path": "effects/text2/text2.material",
+            "size": 1255,
+            "sha256": "7adfa4e8a870104327abb8b387ea21d36fb39d99bffca981939f1fa4f42d5481"
+          },
+          {
+            "path": "effects/text2/text2.xshader",
+            "size": 17272,
+            "sha256": "028d8255ec9e88a45d89cc8bd840e4faddac16c4f6a98215abab0ec424b09884"
+          },
+          {
+            "path": "extra.json",
+            "size": 60,
+            "sha256": "6c92d5525195f78030ecbdba7c69744c5caf01b57b0827eef7a75596e204c047"
+          },
+          {
+            "path": "js-meta.json",
+            "size": 2,
+            "sha256": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+          },
+          {
+            "path": "lua-meta.json",
+            "size": 10804,
+            "sha256": "35845f28aa3b3645e6d1dae00c56d0a988866a65920d5c66b14ff5a32a2f0ec2"
+          },
+          {
+            "path": "LuaRTTI.MarkGen.lua",
+            "size": 904,
+            "sha256": "3fcfce3c93da1faf7a747d082aee9fdc9856d94aa229c6103dc682dddcab3ab0"
+          },
+          {
+            "path": "main.scene",
+            "size": 6858,
+            "sha256": "c37ea580f748c77f4bd352c21b44eb5771cd651e7a7e950a9b37f7621cc04071"
+          },
+          {
+            "path": "material/Cube.material",
+            "size": 1226,
+            "sha256": "43c810aa5bd8961ce28514434bd54e7ba203afd8d14a23e2acfe8d48dc7c0cf4"
+          },
+          {
+            "path": "mesh/Cube.mesh",
+            "size": 4422,
+            "sha256": "50a7d04bb34594f70216fda481242c61ba3093a7a62cc1f9a6356104e433ae19"
+          },
+          {
+            "path": "mesh/Cube_2.mesh",
+            "size": 2522,
+            "sha256": "4b9ea768c5ae9a29f8f336803be7031997541c1e3c775cd4997648fe4db63d8f"
+          },
+          {
+            "path": "mesh/Cube_3.mesh",
+            "size": 2522,
+            "sha256": "dda8e784469707489ca28056ba633443df033d3171cbcf336042da8f76472217"
+          },
+          {
+            "path": "mesh/Cube_4.mesh",
+            "size": 2522,
+            "sha256": "73dbc765898a1821b4fa0ccc6d6cb38f7a7f43606a6e1066c24337ef9a060aba"
+          },
+          {
+            "path": "mesh/Cube_5.mesh",
+            "size": 2522,
+            "sha256": "2af8c576fa6e1bda954bbb27541c668a202f05b7fc5ecc6460b2c40bb2451191"
+          },
+          {
+            "path": "mesh/quad.mesh",
+            "size": 998,
+            "sha256": "0b91706dfd6b792f2460cdb2a9fcc88960bdfd4149666f827cc974d800896438"
+          },
+          {
+            "path": "mesh/tri_3.mesh",
+            "size": 5081,
+            "sha256": "dcdaab7ae91015f55e05103d8913ecc1dab94a5b8eaf71a72ac98be5e01ec04d"
+          },
+          {
+            "path": "prefabs/helper.prefab",
+            "size": 2812,
+            "sha256": "f7d7b66b9337f28cc47b68da124e88772ecb24ab079afc92d8eb6931ecc5cd47"
+          },
+          {
+            "path": "raw_summary.json",
+            "size": 31708,
+            "sha256": "e6ef5e9d7d048f8a449c23012bd5b253173418c8f470a3716630bffa1b3842e8"
+          },
+          {
+            "path": "rt/outputTex.rt",
+            "size": 567,
+            "sha256": "f9c8a85037cf661972ce23f13478a65565d11d5384e9dfed152676dcc8922b6f"
+          },
+          {
+            "path": "rt/rt0.rt",
+            "size": 569,
+            "sha256": "a760e110714746ad066360b5a82ad2927d7ab5c6332944526130130d418b949d"
+          },
+          {
+            "path": "rt/rt1.rt",
+            "size": 569,
+            "sha256": "99343806251fa99c5d06c7826494e8c32964f7f84a11a3a791af3fb5d4d4cb77"
+          },
+          {
+            "path": "rt/rt2.rt",
+            "size": 569,
+            "sha256": "71083948700e4fcec53f0ccffe2eb00176e88fe3968ef128391c95ba3ab4ede0"
+          },
+          {
+            "path": "rt/t1/BlurRT_1.rt",
+            "size": 569,
+            "sha256": "1eaa48e7880dfc82216ae62054b3f8c6be1b7059ef9838355b4a8d68dabc2f4c"
+          },
+          {
+            "path": "rt/t1/BlurRT_2.rt",
+            "size": 569,
+            "sha256": "cca176b581451a7da2e4d23c90cbcbfd0498ed8f3a35600039f7b1c2e4ca84bd"
+          },
+          {
+            "path": "rt/t1/BlurRT_3.rt",
+            "size": 569,
+            "sha256": "44c222a55d04b7ada82d37ece9d1f4b5ecb0e4e1059d069b3ab339c8eac91c51"
+          },
+          {
+            "path": "rt/t1/BlurRT_4.rt",
+            "size": 569,
+            "sha256": "1a2896b7ee1f79f2267a14c803a120a5719473c73ea1b4e72242ddf423d22c35"
+          },
+          {
+            "path": "rt/t1/bt1.rt",
+            "size": 569,
+            "sha256": "e30ac4b52cb0b042eb187f7544408c4d18db6436e479b44d8c21f23221a2c6f0"
+          },
+          {
+            "path": "rt/t1/bt2.rt",
+            "size": 569,
+            "sha256": "0fe34de13bc265f322a18b692403f6dad60d144bd6a03584d4059691c2c117b1"
+          },
+          {
+            "path": "rt/t1/bt3.rt",
+            "size": 569,
+            "sha256": "337087dd623e5c58dad333d92ba9c5230ab99a897433fed9d28ea35f364bbc7b"
+          },
+          {
+            "path": "rt/t1/bto.rt",
+            "size": 569,
+            "sha256": "5d915a7eb800b90a7537e01fb0b5078bbec9aee964ff04e7b67499de3f413cd7"
+          },
+          {
+            "path": "rt/t1/textRT.rt",
+            "size": 569,
+            "sha256": "90ed063893ab8eb2c96dae8f542842ec0a39608212aa0a64ed234ccd5d0e210f"
+          },
+          {
+            "path": "rt/t2/BlurRT_1.rt",
+            "size": 569,
+            "sha256": "8fab4d5da4b29565c0ad6742bd1e051a85c51e7934c61d55a017584d976263d3"
+          },
+          {
+            "path": "rt/t2/BlurRT_2.rt",
+            "size": 569,
+            "sha256": "934e20403c8ddb86a1e4aadbf237c254ced6eacc887b4cd55b31919714459e77"
+          },
+          {
+            "path": "rt/t2/BlurRT_3.rt",
+            "size": 569,
+            "sha256": "202db192ddb61b292d99e9b06289feeb04e68fec1ef8ff7d2adbc83960eb5573"
+          },
+          {
+            "path": "rt/t2/BlurRT_4.rt",
+            "size": 569,
+            "sha256": "11df37a07809f410067fb3fb8535face207bf91ed073fc5003710db941f7b32c"
+          },
+          {
+            "path": "rt/t2/bt1.rt",
+            "size": 569,
+            "sha256": "295bfcb39c1ea645665e198119b20d01cc009a5b40c69ffceac55a0e26b8279b"
+          },
+          {
+            "path": "rt/t2/bt2.rt",
+            "size": 569,
+            "sha256": "0738f987bcd03d24d142ff5fc8beff895ae1e86b52402505aea945759c931f10"
+          },
+          {
+            "path": "rt/t2/bt3.rt",
+            "size": 569,
+            "sha256": "0223352d8534c4b87fd84bcd3e5b8f7f09f2fd435e6e7a12e6457d79a470ce42"
+          },
+          {
+            "path": "rt/t2/bto.rt",
+            "size": 569,
+            "sha256": "ea7e53981c5d391e7955ee7ce6f6295b0a751a0d0f62bb12f235dccc661308bb"
+          },
+          {
+            "path": "rt/t2/textRT.rt",
+            "size": 569,
+            "sha256": "fc160b79c9b0e789915d47284cbef31484c9f5ffb3bd7ce269d8335e280334e3"
+          },
+          {
+            "path": "sticker.config",
+            "size": 323,
+            "sha256": "898ea287ab8965d67de38e69e5478beefff7ba8abdafa04ecb96e77cfdad5d47"
+          },
+          {
+            "path": "TextAnim.lua",
+            "size": 34042,
+            "sha256": "c453a7b838576b0cd695da7ac85458b341726ef32a18aaabd1653e0a18d943e1"
+          },
+          {
+            "path": "texture/baseColor.texture",
+            "size": 639,
+            "sha256": "14aa1c1ed68fec5ef186812515c6ced3376eb7ce98b61335ba469ba51f460cde"
+          },
+          {
+            "path": "texture/IBL-irradiance.texture",
+            "size": 643,
+            "sha256": "7e7f3c8d613220ea64c2e76af6ce02ce65a10b85072591fa569bed9c4340ed5d"
+          },
+          {
+            "path": "texture/IBL-radiance.texture",
+            "size": 641,
+            "sha256": "a6583da0481220e8dda9c5f120b7dfdd101d22c45217c568bf14389b630a9a69"
+          },
+          {
+            "path": "Util.lua",
+            "size": 5605,
+            "sha256": "1e140a2a4e95bb1a45e1c9db2f413527d267784a845b71c5016dbcce32502620"
+          },
+          {
+            "path": "xshader/Cube.xshader",
+            "size": 2402,
+            "sha256": "5bffd9dfee71425a6777b05193f694fe197f4ee4b8b16c3c38d0efd934cc09be"
+          },
+          {
+            "path": "xshader/PBR.frag",
+            "size": 24354,
+            "sha256": "7fee775cce498350d707bd38914ee4e184ea48f02c8920b80db5d126bb6b1b1b"
+          },
+          {
+            "path": "xshader/PBR.vert",
+            "size": 1831,
+            "sha256": "5ce451322012d186869f195009ef6274a1b2d5ea4f4fdde1973f7b32f807a00e"
+          }
+        ],
+        "manifest_sha256": "114ebf288fdb5374af4bfd1223f690f8d61c8e787b22ac691992d6e60ae7a774"
+      }
+    }
+  ],
+  "gui_saved_draft_animations": [
+    {
+      "material_id": "text-anim-audit-00",
+      "animation_id": "text-anim-audit-00:in",
+      "name": "兔子弹跳",
+      "type": "in",
+      "duration_us": 500000,
+      "resource_id": "7187785892382118461",
+      "effect_id": null,
+      "md5": null,
+      "path": "Cache/effect/8398145/5d157129853f479ea15f75075c1ef070"
+    },
+    {
+      "material_id": "text-anim-audit-01",
+      "animation_id": "text-anim-audit-01:in",
+      "name": "逐字旋入",
+      "type": "in",
+      "duration_us": 1500000,
+      "resource_id": "7229520427196879421",
+      "effect_id": null,
+      "md5": null,
+      "path": "Cache/effect/13137035/9838c6772ddbd48126f30baf74200f99"
+    },
+    {
+      "material_id": "text-anim-audit-02",
+      "animation_id": "text-anim-audit-02:out",
+      "name": "二段缩放",
+      "type": "out",
+      "duration_us": 1500000,
+      "resource_id": "7238519014866031162",
+      "effect_id": null,
+      "md5": null,
+      "path": "Cache/effect/14394793/bc54fc23dff39b105104f5bb15043ff9"
+    },
+    {
+      "material_id": "text-anim-audit-03",
+      "animation_id": "text-anim-audit-03:out",
+      "name": "发光闪出",
+      "type": "out",
+      "duration_us": 1800000,
+      "resource_id": "7308275717505028617",
+      "effect_id": null,
+      "md5": null,
+      "path": "Cache/effect/32281161/980fe827d603f3785e69854b6e5967a4"
+    }
+  ]
+}

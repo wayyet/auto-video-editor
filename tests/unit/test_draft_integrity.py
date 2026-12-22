@@ -793,6 +793,27 @@ def test_build_qa_categories_text_animation_zero_plan_required_degraded(tmp_path
     assert gate_failed is True
 
 
+def test_build_qa_categories_text_animation_zero_plan_resource_unavailable_na(
+    tmp_path, monkeypatch
+) -> None:
+    """第18期:本机无「verified+缓存存在」动画资源时,text_animation 按资源不可用不适用、不阻断。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", False)
+    monkeypatch.setattr("config.JIANYING_CACHE_ROOT", str(tmp_path / "no-cache"))
+    draft_dir = _compiled_text_draft(_sdk_compiled_draft_dir(tmp_path))
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": True, "text_flower": False},
+        ),
+        zh_draft=_sdk_texts_draft(), en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_animation"]
+    assert cat["status"] == CAT_NOT_APPLICABLE, cat
+    assert "缓存" in (cat.get("note") or "")
+    assert not any(i["category"] == "text_animation" for i in new_issues)
+    assert gate_failed is False
+
+
 def test_build_qa_categories_text_animation_zero_plan_not_required_na(tmp_path, monkeypatch) -> None:
     """第17期 D:未要求动画且无计划 → N/A,不误报阻断。"""
     monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", False)

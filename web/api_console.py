@@ -59,6 +59,8 @@ from web import (
     console_service,
     jianying_content_jobs,
     jianying_content_service,
+    jianying_resource_archive_jobs,
+    jianying_resource_archive_service,
 )
 from web.console_service import (
     CONSOLE_GATE_AGENTS,
@@ -1149,6 +1151,91 @@ def get_jianying_content_refresh(request: Request, job_id: str) -> JSONResponse:
     job = jianying_content_jobs.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="计算任务不存在或已过期")
+    return JSONResponse(status_code=200, content={**job, "ok": True})
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-23 第18期:当前草稿资源归档(只写项目 resource/,不修改草稿/verified)
+# ---------------------------------------------------------------------------
+class JianyingResourceArchiveRequest(BaseModel):
+    """``POST /api/console/jianying-content/archive`` 请求体(只允许 thread_id)。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    thread_id: str
+
+
+async def _parse_jianying_archive_thread_id(request: Request) -> str:
+    raw_body = await request.body()
+    if raw_body.strip():
+        try:
+            body = json.loads(raw_body)
+        except ValueError as e:
+            raise _bad_request("请求体不是合法 JSON") from e
+    else:
+        body = {}
+    if not isinstance(body, dict):
+        raise _bad_request("请求体必须为 JSON 对象")
+    if "thread_id" not in body:
+        raise _bad_request("缺少 thread_id")
+    try:
+        payload = JianyingResourceArchiveRequest.model_validate(body)
+    except ValidationError as e:
+        raise _bad_request("请求体仅允许 thread_id 字符串字段") from e
+    tid = payload.thread_id.strip()
+    if not tid:
+        raise _bad_request("thread_id 不能为空")
+    try:
+        tid = validate_thread_id(tid)
+    except ConsoleUploadError as e:
+        raise _bad_request("thread_id 形状非法") from e
+    return tid
+
+
+@router.post("/jianying-content/archive")
+async def start_jianying_resource_archive(request: Request) -> JSONResponse:
+    """显式归档当前草稿引用的花字/动画资源到项目 ``resource/``。
+
+    - 同源 + CSRF 门禁;请求体仅允许 ``thread_id``;
+    - 任务不存在 404(启动前先验证任务上下文);锁忙/并发 409;
+    - 不修改剪映草稿、不自动授予资源 verified、不调用剪映客户端;
+    - 与只读计算作业相互独立(独立作业表/独立 busy 状态)。
+    """
+    _verify_same_origin(request)
+    _enforce_csrf(request)
+    tid = await _parse_jianying_archive_thread_id(request)
+    try:
+        await run_in_threadpool(jianying_content_service.read_task_context, tid)
+    except ConsoleUploadError as e:
+        raise _upload_error(e) from e
+    except ConsoleLaunchError as e:
+        raise _launch_error(e) from e
+    except Exception as e:  # noqa: BLE001 - 不泄露内部堆栈/路径
+        raise HTTPException(status_code=500, detail="归档资源失败:内部错误") from e
+    try:
+        job = jianying_resource_archive_jobs.start_or_attach(tid)
+    except jianying_resource_archive_jobs.JobBusyError as e:
+        raise HTTPException(status_code=409, detail=e.message) from e
+    return JSONResponse(status_code=202, content={**job, "ok": True})
+
+
+@router.get("/jianying-content/archive/latest")
+def latest_jianying_resource_archive(request: Request) -> JSONResponse:
+    """返回最近一次归档作业(页面初始化恢复;无作业时 job=null)。"""
+    _verify_same_origin(request)
+    return JSONResponse(
+        status_code=200,
+        content={"ok": True, "job": jianying_resource_archive_jobs.latest_job()},
+    )
+
+
+@router.get("/jianying-content/archive/{job_id}")
+def get_jianying_resource_archive(request: Request, job_id: str) -> JSONResponse:
+    """轮询归档作业进度/终态;未知或已淘汰 job_id 返回 404。"""
+    _verify_same_origin(request)
+    job = jianying_resource_archive_jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="归档任务不存在或已过期")
     return JSONResponse(status_code=200, content={**job, "ok": True})
 
 

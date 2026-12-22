@@ -170,6 +170,24 @@
     .jy-issues li.jy-issue-warning{ color:var(--chip-wait-text); }
     .jy-issues li.jy-issue-empty{ color:var(--muted); list-style:none; margin-left:-14px; }
     .jy-result{ font-family:var(--mono); font-size:11px; color:var(--text); margin-top:4px; word-break:break-all; }
+    /* 第18期:当前草稿资源归档(顶栏按钮/状态与左下独立面板,复用双主题变量) */
+    #btnArchiveJianyingResources{ white-space:nowrap; }
+    #jianyingArchiveStatus{
+      min-width:0; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      font-family:var(--mono); font-size:11px; color:var(--muted);
+    }
+    #jianyingArchiveStatus.jy-syncing{ color:var(--chip-run-text); }
+    #jianyingArchiveStatus.jy-success{ color:var(--chip-done-text); }
+    #jianyingArchiveStatus.jy-partial{ color:var(--chip-wait-text); }
+    #jianyingArchiveStatus.jy-error{ color:var(--err-text); }
+    #jyArchivePanel{
+      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
+      max-height:220px; overflow:auto;
+    }
+    #jyArchiveBadge.jy-run{ color:var(--chip-run-text); border-color:var(--st-run); }
+    #jyArchiveBadge.jy-ok{ color:var(--chip-done-text); border-color:var(--st-done); }
+    #jyArchiveBadge.jy-warn{ color:var(--chip-wait-text); border-color:var(--st-wait); }
+    #jyArchiveBadge.jy-err{ color:var(--chip-fail-text); border-color:var(--st-fail); }
     /* 第17期:顶栏右侧动作区与背景音乐收割按钮/左下状态面板(复用双主题变量) */
     .topbar-actions{ display:flex; align-items:center; gap:10px; margin-left:auto; }
     #btnHarvestBgm{ white-space:nowrap; }
@@ -239,6 +257,8 @@
     <h1>Workflow Monitor</h1>
     <button class="btn" id="btnSyncJianyingContent" type="button" title="只读计算当前任务的文字、花字与动画状态；不改草稿、不触发工作流">更新文字/花字/动画</button>
     <span id="jianyingSyncStatus" role="status" aria-live="polite" aria-busy="false"></span>
+    <button class="btn" id="btnArchiveJianyingResources" type="button" title="归档当前草稿引用的花字/动画资源到项目 resource/；只读草稿、不改草稿、不自动授予 verified">归档当前草稿资源</button>
+    <span id="jianyingArchiveStatus" role="status" aria-live="polite" aria-busy="false"></span>
     <input id="threadInput" spellcheck="false" placeholder="thread_id,如 video-wiring-001" />
     <span id="chip">未连接</span>
     <span id="counts"></span>
@@ -306,6 +326,21 @@
         <div id="jyComputeResult" class="jy-result" hidden></div>
         <div id="jyComputeHint" class="hint">点击顶部「更新文字/花字/动画」只读计算当前任务的文字、花字与动画状态。</div>
       </section>
+      <section id="jyArchivePanel" aria-label="草稿资源归档状态">
+        <div class="jy-panel-head">
+          <h2>草稿资源归档</h2>
+          <span id="jyArchiveBadge" class="st" role="status" aria-live="polite">尚未归档</span>
+          <span id="jyArchiveStage" class="hint"></span>
+        </div>
+        <div id="jyArchiveProgress" class="jy-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="尚未归档" hidden>
+          <div id="jyArchiveBar" class="jy-bar"></div>
+        </div>
+        <div id="jyArchiveCurrent" class="jy-line" hidden></div>
+        <div id="jyArchiveCounts" class="jy-line" hidden></div>
+        <ul id="jyArchiveIssues" class="jy-issues" hidden></ul>
+        <div id="jyArchiveResult" class="jy-result" hidden></div>
+        <div id="jyArchiveHint" class="hint">点击顶部「归档当前草稿资源」把当前草稿引用的花字/动画资源包归档到项目 resource/ 目录。归档只写项目 resource/，不修改剪映草稿，也不会自动授予资源 verified；归档成功不等于剪映能够渲染该资源。</div>
+      </section>
     </div>
     <div id="nodes">
       <details id="jianyingContentDetails" class="jy-details" hidden>
@@ -351,6 +386,12 @@
       beginSync, buildSyncPayload, createJianyingSyncState, getComputePanelView,
       getSyncButtonView, isJobTerminal, resolveRequestedThreadId, restoreJobState,
     } from "/static/jianying_content_sync.mjs";
+    import {
+      JIANYING_ARCHIVE_POLL_MS, applyArchiveFailure, applyArchiveJobSnapshot,
+      applyArchiveStarted, beginArchive, buildArchivePayload, createArchiveState,
+      getArchiveButtonView, getArchivePanelView, getArchiveStatusView,
+      isArchiveJobTerminal, restoreArchiveJob,
+    } from "/static/jianying_resource_archive.mjs";
     import {
       applyHarvestFailure, applyHarvestStarted, applyJobSnapshot as applyBgmJobSnapshot,
       applyPollError, beginHarvest, createBgmHarvestState, getBgmHarvestButtonView,
@@ -398,6 +439,17 @@
     const jyComputeIssues = $("jyComputeIssues");
     const jyComputeResult = $("jyComputeResult");
     const jyComputeHint = $("jyComputeHint");
+    const btnArchiveJianyingResources = $("btnArchiveJianyingResources");
+    const jianyingArchiveStatus = $("jianyingArchiveStatus");
+    const jyArchiveBadge = $("jyArchiveBadge");
+    const jyArchiveStage = $("jyArchiveStage");
+    const jyArchiveProgress = $("jyArchiveProgress");
+    const jyArchiveBar = $("jyArchiveBar");
+    const jyArchiveCurrent = $("jyArchiveCurrent");
+    const jyArchiveCounts = $("jyArchiveCounts");
+    const jyArchiveIssues = $("jyArchiveIssues");
+    const jyArchiveResult = $("jyArchiveResult");
+    const jyArchiveHint = $("jyArchiveHint");
     const btnHarvestBgm = $("btnHarvestBgm");
     const bgmHarvestPanel = $("bgmHarvestPanel");
     const bgmHarvestBadge = $("bgmHarvestBadge");
@@ -430,6 +482,9 @@
     let jianyingSyncState = createJianyingSyncState();  // 第17期:剪映内容只读同步状态
     let jianyingPollSeq = 0;     // 计算作业轮询代次(切任务/重新点击使旧轮询失效)
     let jianyingPollTimer = null;
+    let archiveState = createArchiveState();  // 第18期:草稿资源归档状态(独立作业/独立轮询)
+    let archivePollSeq = 0;
+    let archivePollTimer = null;
     let bgmHarvestState = createBgmHarvestState();  // 第17期:背景音乐收割作业状态(与 SSE/历史任务完全独立)
     let bgmPollSeq = 0;       // BGM 轮询代次;404/卸载/重新点击使旧轮询失效
     let bgmPollTimer = null;
@@ -1592,6 +1647,186 @@
         const data = await r.json();
         if (data && data.keyword_table) renderBgmKeywordTable(data.keyword_table, []);
       } catch (e) { /* 读取失败保持空表,不阻塞页面 */ }
+    })();
+
+    // ------------------------------------------------------------------
+    // 第18期:当前草稿资源归档(显式写项目 resource/;独立作业/轮询,不触碰 SSE/历史任务)
+    // ------------------------------------------------------------------
+    function renderArchivePanel() {
+      const view = getArchivePanelView(archiveState);
+      const btnView = getArchiveButtonView(archiveState);
+      const statusView = getArchiveStatusView(archiveState);
+      btnArchiveJianyingResources.disabled = btnView.disabled;
+      btnArchiveJianyingResources.textContent = btnView.label;
+      jianyingArchiveStatus.textContent = statusView.text;
+      jianyingArchiveStatus.setAttribute("aria-busy", statusView.busy ? "true" : "false");
+      jianyingArchiveStatus.className = statusView.className || "";
+      jyArchiveBadge.textContent = view.badgeLabel;
+      jyArchiveBadge.className = "st" + (view.badgeClass ? ` ${view.badgeClass}` : "");
+      jyArchiveStage.textContent = view.stageLabel || "";
+      if (view.active) {
+        jyArchiveProgress.hidden = false;
+        jyArchiveProgress.setAttribute("aria-valuenow", String(view.percent));
+        jyArchiveProgress.setAttribute("aria-valuetext", view.progressText || view.badgeLabel);
+        jyArchiveBar.style.width = `${view.percent}%`;
+        jyArchiveBar.className = "jy-bar" + (view.badgeClass ? ` ${view.badgeClass}` : "");
+        jyArchiveCurrent.hidden = !view.currentText;
+        jyArchiveCurrent.textContent = view.currentText ? `当前状态：${view.currentText}` : "";
+        jyArchiveCounts.hidden = !view.countsText;
+        jyArchiveCounts.textContent = view.countsText;
+        jyArchiveIssues.hidden = !view.showIssues;
+        jyArchiveIssues.innerHTML = view.issues.length
+          ? view.issues.map((it) =>
+            `<li class="jy-issue-${it.level}">[${escapeHtml(it.levelLabel)}] ${escapeHtml(it.message)}</li>`
+          ).join("")
+          : "";
+        jyArchiveResult.hidden = !view.showResult;
+        jyArchiveResult.textContent = view.showResult ? `最终结果：${view.resultSummary}` : "";
+      } else {
+        jyArchiveProgress.hidden = true;
+        jyArchiveCurrent.hidden = true;
+        jyArchiveCurrent.textContent = "";
+        jyArchiveCounts.hidden = true;
+        jyArchiveCounts.textContent = "";
+        jyArchiveIssues.hidden = true;
+        jyArchiveIssues.innerHTML = "";
+        jyArchiveResult.hidden = true;
+        jyArchiveResult.textContent = "";
+      }
+      jyArchiveHint.hidden = view.active && !view.staleNotice;
+      jyArchiveHint.textContent = view.staleNotice || view.hintText;
+    }
+
+    function stopArchivePoll() {
+      if (archivePollTimer) {
+        clearTimeout(archivePollTimer);
+        archivePollTimer = null;
+      }
+    }
+
+    function scheduleArchivePoll(jobId, seq, attempt) {
+      stopArchivePoll();
+      if (!jobId || seq !== archivePollSeq) return;
+      archivePollTimer = setTimeout(
+        () => pollArchiveJob(jobId, seq, attempt),
+        attempt > 0 ? 1500 : JIANYING_ARCHIVE_POLL_MS,
+      );
+    }
+
+    async function pollArchiveJob(jobId, seq, attempt) {
+      archivePollTimer = null;
+      if (seq !== archivePollSeq) return;
+      let data = null;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.archiveJianyingResourcesStatus(jobId), {
+          headers: { Accept: "application/json" }, cache: "no-store",
+        });
+        data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          if (r.status === 404) {
+            if (seq !== archivePollSeq) return;
+            archiveState = applyArchiveFailure(archiveState, {
+              status: 404,
+              detail: "归档状态已丢失（服务可能已重启），请重新点击",
+            });
+            renderArchivePanel();
+            return;
+          }
+          throw { status: r.status, detail: String((data && data.detail) || r.statusText || "") };
+        }
+      } catch (err) {
+        if (seq !== archivePollSeq) return;
+        if (attempt + 1 >= 3) {
+          archiveState = applyArchiveFailure(archiveState, err);
+          renderArchivePanel();
+          return;
+        }
+        archiveState = {
+          ...archiveState,
+          pollNotice: "进度查询失败，正在重试…",
+          statusText: "进度查询失败，正在重试…",
+        };
+        renderArchivePanel();
+        scheduleArchivePoll(jobId, seq, attempt + 1);
+        return;
+      }
+      if (seq !== archivePollSeq) return;
+      const job = data && data.job_id ? data : null;
+      if (!job) {
+        archiveState = applyArchiveFailure(archiveState, { status: 0, detail: "响应格式异常" });
+        renderArchivePanel();
+        return;
+      }
+      archiveState = applyArchiveJobSnapshot(archiveState, { job });
+      renderArchivePanel();
+      if (isArchiveJobTerminal(job)) return;
+      if (!archiveState.inFlight) return;
+      scheduleArchivePoll(jobId, seq, 0);
+    }
+
+    btnArchiveJianyingResources.addEventListener("click", async () => {
+      const threadId = currentJianyingThreadId();
+      const started = beginArchive(archiveState, threadId);
+      if (!started.shouldFetch) {
+        archiveState = started.state;
+        renderArchivePanel();
+        return;
+      }
+      archiveState = started.state;
+      const seq = ++archivePollSeq;
+      stopArchivePoll();
+      renderArchivePanel();
+      try {
+        const job = await postJson(
+          CONSOLE_API_PATHS.archiveJianyingResources,
+          buildArchivePayload(threadId),
+        );
+        if (seq !== archivePollSeq) return;
+        archiveState = applyArchiveStarted(archiveState, { job });
+        renderArchivePanel();
+        if (isArchiveJobTerminal(job)) {
+          archiveState = applyArchiveJobSnapshot(archiveState, { job });
+          renderArchivePanel();
+          return;
+        }
+        scheduleArchivePoll(job.job_id, seq, 0);
+      } catch (err) {
+        if (seq !== archivePollSeq) return;
+        archiveState = applyArchiveFailure(archiveState, err);
+        renderArchivePanel();
+      }
+    });
+
+    function cleanupArchivePolling() {
+      archivePollSeq += 1;
+      stopArchivePoll();
+    }
+    window.addEventListener("pagehide", cleanupArchivePolling);
+    window.addEventListener("beforeunload", cleanupArchivePolling);
+
+    renderArchivePanel();
+
+    // 页面初始化恢复最近一次归档作业(不触碰 SSE 与历史任务状态)
+    (async () => {
+      const initSeq = archivePollSeq;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.archiveJianyingResourcesLatest, {
+          headers: { Accept: "application/json" }, cache: "no-store",
+        });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (archivePollSeq !== initSeq) return;
+        const job = data && data.job ? data.job : null;
+        if (!job || !job.job_id) return;
+        archiveState = restoreArchiveJob(archiveState, {
+          job,
+          currentThreadId: currentJianyingThreadId(),
+        });
+        renderArchivePanel();
+        if (!isArchiveJobTerminal(job) && archiveState.inFlight) {
+          scheduleArchivePoll(job.job_id, ++archivePollSeq, 0);
+        }
+      } catch (e) { /* 恢复失败保持空闲态,不阻塞页面 */ }
     })();
 
     // 页面就绪即展示历史任务

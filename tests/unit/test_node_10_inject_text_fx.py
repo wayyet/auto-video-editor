@@ -96,6 +96,38 @@ def _expected_pool_member(job_id: str) -> dict:
     raise AssertionError("unreachable: usable 子集非空必有命中")
 
 
+def _usable_outro_rows(cache_root: str | Path) -> list[dict]:
+    """真实池 JSON 里「verified 且缓存目录存在」的 outro 行(文件序即池序)。"""
+    lib_path = Path(__file__).resolve().parents[2] / "templates" / "text_resource_library.json"
+    with open(lib_path, "r", encoding="utf-8") as f:
+        outro = list(json.load(f).get("outro", []))
+    root = Path(cache_root)
+    return [
+        row
+        for row in outro
+        if row.get("verified")
+        and (root / str(row["effect_id"]) / str(row["md5"])).is_dir()
+    ]
+
+
+def _expected_outro_pool_member(job_id: str) -> dict:
+    """镜像 node_10 出场池选公式(第18期,seed = job_id|text_outro_pool)。"""
+    from nodes.node_10_inject_text_fx import JIANYING_CACHE_ROOT
+
+    lib_path = Path(__file__).resolve().parents[2] / "templates" / "text_resource_library.json"
+    with open(lib_path, "r", encoding="utf-8") as f:
+        outro = list(json.load(f).get("outro", []))
+    usable = _usable_outro_rows(JIANYING_CACHE_ROOT)
+    assert usable, "conftest 封闭化 fixture 应伪造至少一条 verified 出场条目缓存"
+    seed = int(hashlib.sha256(f"{job_id}|text_outro_pool".encode("utf-8")).hexdigest()[:8], 16)
+    start = seed % len(outro)
+    for offset in range(len(outro)):
+        candidate = outro[(start + offset) % len(outro)]
+        if candidate in usable:
+            return candidate
+    raise AssertionError("unreachable: usable 子集非空必有命中")
+
+
 # ---------------------------------------------------------------------------
 # 返回契约与发射
 # ---------------------------------------------------------------------------
@@ -118,7 +150,7 @@ def test_inject_text_fx_returns_delta_not_full_state(tmp_path: Path) -> None:
 
 
 def test_inject_text_fx_emits_animation_spec(tmp_path: Path) -> None:
-    """我方字幕 → spec 装饰(kind=in、19 位 resource_id);草稿不被改写。"""
+    """我方字幕 → spec 装饰(入场 kind=in + 出场 kind=out 各一条);草稿不被改写。"""
     d = _tmp_spec_dir(tmp_path)
     _seed_spec_subtitles(d)
     draft_file = d / "draft_content.json"
@@ -126,9 +158,9 @@ def test_inject_text_fx_emits_animation_spec(tmp_path: Path) -> None:
 
     out = inject_text_fx(_state(d))
     entries = _emitted_animations(d)
-    assert len(entries) == 2, "spec 全部字幕各得一条入场动画"
+    assert len(entries) == 4, "spec 全部字幕各得入场+出场两条动画"
+    assert [e.kind for e in entries] == ["in", "out", "in", "out"]
     for entry in entries:
-        assert entry.kind == "in"
         assert _VIP_ID_PATTERN.match(entry.resource_id), entry.resource_id
         assert entry.duration_us and entry.duration_us > 0
     assert "node_10_inject_text_fx_done" in out["status_log"]
@@ -255,9 +287,12 @@ def test_inject_text_fx_fixed_mode_uses_config_name(
         "nodes.node_10_inject_text_fx.TEXT_FX_INTRO_POOL_MODE", "fixed"
     )
     inject_text_fx(_state(d))
-    names = {e.name for e in _emitted_animations(d)}
+    entries = _emitted_animations(d)
+    intro_names = {e.name for e in entries if e.kind == "in"}
+    outro_names = {e.name for e in entries if e.kind == "out"}
     (first_usable,) = (_r["name"] for _r in _usable_intro_rows(JIANYING_CACHE_ROOT)[:1])
-    assert names == {first_usable}
+    assert intro_names == {first_usable}
+    assert len(outro_names) == 1, "出场动画同样按池选取 1 个"
 
 
 def test_inject_text_fx_missing_text_resource_degrades(
@@ -287,8 +322,9 @@ def test_inject_text_fx_uses_config_thread_id_as_seed(tmp_path: Path) -> None:
     _seed_spec_subtitles(d)
     tid = "console-pooltest1"
     out = inject_text_fx(_state(d), {"configurable": {"thread_id": tid}})
-    names = {e.name for e in _emitted_animations(d)}
-    assert names == {_expected_pool_member(tid)["name"]}
+    entries = _emitted_animations(d)
+    assert {e.name for e in entries if e.kind == "in"} == {_expected_pool_member(tid)["name"]}
+    assert {e.name for e in entries if e.kind == "out"} == {_expected_outro_pool_member(tid)["name"]}
     assert "node_10_inject_text_fx_done" in out["status_log"]
 
 
@@ -299,8 +335,9 @@ def test_inject_text_fx_falls_back_to_session_id(tmp_path: Path) -> None:
     sid = "console-pooltest2"
     state = {**_state(d), "session_id": sid}
     inject_text_fx(state)
-    names = {e.name for e in _emitted_animations(d)}
-    assert names == {_expected_pool_member(sid)["name"]}
+    entries = _emitted_animations(d)
+    assert {e.name for e in entries if e.kind == "in"} == {_expected_pool_member(sid)["name"]}
+    assert {e.name for e in entries if e.kind == "out"} == {_expected_outro_pool_member(sid)["name"]}
 
 
 # ---------------------------------------------------------------------------
@@ -320,8 +357,9 @@ def test_inject_text_fx_en_returns_delta_with_count_tag(tmp_path: Path) -> None:
     # 直接调用必须显式携带(生产环境 session_id 恒由入口写入;config 由图注入)
     out = inject_text_fx_en({"draft_dir_en_branch": str(d), "session_id": "console-en-delta"})
     entries = _emitted_animations(d)
-    assert len(entries) == 1
-    assert "node_10b_text_animations_selected:1" in out["status_log"]
+    assert len(entries) == 2
+    assert [e.kind for e in entries] == ["in", "out"]
+    assert "node_10b_text_animations_selected:2" in out["status_log"]
     assert "node_10b_inject_text_fx_en_done" in out["status_log"]
 
 
@@ -354,13 +392,18 @@ def test_inject_text_fx_en_node_matches_zh_with_same_config(
 
     zh_entries = _emitted_animations(zh_dir)
     en_entries = _emitted_animations(en_dir)
-    assert len(zh_entries) == len(en_entries) == 2
-    zh_fields = [(e.name, e.resource_id, e.effect_id, e.duration_us) for e in zh_entries]
-    en_fields = [(e.name, e.resource_id, e.effect_id, e.duration_us) for e in en_entries]
+    assert len(zh_entries) == len(en_entries) == 4
+    zh_fields = [(e.kind, e.name, e.resource_id, e.effect_id, e.duration_us) for e in zh_entries]
+    en_fields = [(e.kind, e.name, e.resource_id, e.effect_id, e.duration_us) for e in en_entries]
     assert zh_fields == en_fields
     expected = _expected_pool_member(tid)
-    assert zh_fields[0][0] == expected["name"]
-    assert zh_fields[0][1] == expected["resource_id"]
+    expected_outro = _expected_outro_pool_member(tid)
+    assert zh_entries[0].kind == "in"
+    assert zh_fields[0][1] == expected["name"]
+    assert zh_fields[0][2] == expected["resource_id"]
+    assert zh_entries[1].kind == "out"
+    assert zh_fields[1][1] == expected_outro["name"]
+    assert zh_fields[1][2] == expected_outro["resource_id"]
 
 
 def test_inject_text_fx_en_without_any_job_id_degrades(tmp_path: Path) -> None:
@@ -461,6 +504,138 @@ def test_selection_audit_recomputable_from_tag(tmp_path: Path) -> None:
     expected = _expected_pool_member(tid)
     assert expected["name"] in tags[0]
     assert "pool=" in tags[0] and "usable=" in tags[0] and "mode=auto" in tags[0]
+
+
+# ---------------------------------------------------------------------------
+# 第18期:出场动画选取与 in/out 共存(2026-12-22)
+# ---------------------------------------------------------------------------
+def _fake_lib_with_outro(rows: list[dict]):
+    from jy_common.template_library import TemplateLibrary
+
+    return TemplateLibrary({"default_style": {}}, fx_lib={}, text_lib={"outro": rows}, flower_lib={})
+
+
+def test_pick_outro_animation_walks_unusable_to_usable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """出场池同款双重门禁:未 verified / 缓存缺失跳过,命中可用条目并留审计。"""
+    from nodes.node_10_inject_text_fx import _pick_outro_animation
+
+    cache_root = tmp_path / "cache"
+    (cache_root / "E-out-ok" / "M-out-ok").mkdir(parents=True)
+    monkeypatch.setattr("nodes.node_10_inject_text_fx.JIANYING_CACHE_ROOT", str(cache_root))
+    rows = [
+        {"name": "未实证", "is_vip": True, "effect_id": "E-bad", "md5": "M-bad", "resource_id": "1", "verified": False, "duration_s": 1.0},
+        {"name": "缓存缺失", "is_vip": True, "effect_id": "E-no", "md5": "M-no", "resource_id": "2", "verified": True, "duration_s": 1.0},
+        {"name": "可用出场", "is_vip": True, "effect_id": "E-out-ok", "md5": "M-out-ok", "resource_id": "3", "verified": True, "duration_s": 1.0},
+    ]
+    lib = _fake_lib_with_outro(rows)
+    job_id = "outro-walk-test"
+    seed = int(hashlib.sha256(f"{job_id}|text_outro_pool".encode("utf-8")).hexdigest()[:8], 16)
+    start = seed % len(rows)
+    anim, audit = _pick_outro_animation(lib, job_id)
+    assert anim is not None and anim["name"] == "可用出场"
+    assert audit["pool_size"] == 3 and audit["usable_count"] == 1
+    assert audit["seed_start_index"] == start
+    assert audit["selected_index"] == 2
+    assert audit["fallback_offset"] == (2 - start) % 3
+
+
+def test_pick_outro_animation_no_usable_degrades(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """出场池全不可用(未验证或缓存缺失)→ (None, audit) 降级。"""
+    from nodes.node_10_inject_text_fx import _pick_outro_animation
+
+    monkeypatch.setattr("nodes.node_10_inject_text_fx.JIANYING_CACHE_ROOT", str(tmp_path / "empty"))
+    lib = _fake_lib_with_outro([
+        {"name": "未实证", "is_vip": True, "effect_id": "E-bad", "md5": "M-bad", "resource_id": "1", "verified": False, "duration_s": 1.0},
+    ])
+    anim, audit = _pick_outro_animation(lib, "outro-none")
+    assert anim is None
+    assert audit["usable_count"] == 0
+    assert audit["degraded_reason"] == "no_usable_verified_cache"
+
+
+def test_select_text_animations_carries_in_and_out(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """选取摘要同时携带 in/out 两个动画条目与各自审计(入场+出场共存)。"""
+    from jy_common.template_library import TemplateLibrary
+    from nodes.node_10_inject_text_fx import _select_text_animations
+
+    cache_root = tmp_path / "cache"
+    (cache_root / "E-in" / "M-in").mkdir(parents=True)
+    (cache_root / "E-out" / "M-out").mkdir(parents=True)
+    monkeypatch.setattr("nodes.node_10_inject_text_fx.JIANYING_CACHE_ROOT", str(cache_root))
+    lib = TemplateLibrary(
+        {"default_style": {}},
+        fx_lib={},
+        text_lib={
+            "intro": [
+                {"name": "入场一", "is_vip": True, "effect_id": "E-in", "md5": "M-in", "resource_id": "11", "verified": True, "duration_s": 0.5},
+            ],
+            "outro": [
+                {"name": "出场一", "is_vip": True, "effect_id": "E-out", "md5": "M-out", "resource_id": "22", "verified": True, "duration_s": 1.5},
+            ],
+        },
+        flower_lib={},
+    )
+    warnings, summary = _select_text_animations(lib, "test_tag", "job-both")
+    assert warnings == []
+    assert summary["status"] == "selected"
+    assert summary["animations_selected"] == 2
+    assert summary["degraded"] == 0
+    assert summary["intro"]["selected"]["kind"] == "in"
+    assert summary["intro"]["selected"]["name"] == "入场一"
+    assert summary["outro"]["selected"]["kind"] == "out"
+    assert summary["outro"]["selected"]["name"] == "出场一"
+    assert [a["kind"] for a in summary["selected_animations"]] == ["in", "out"]
+    assert summary["outro"]["selection_audit"]["pool_size"] == 1
+    assert summary["outro"]["selection_audit"]["usable_count"] == 1
+
+
+def test_inject_text_fx_emits_intro_and_outro_animations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """入场+出场同时写入每条字幕 animations(kind in/out 追加共存)+审计事件。"""
+    import nodes.node_10_inject_text_fx as node10
+
+    outro_meta = {
+        "name": "二段缩放", "is_vip": True, "duration_s": 1.5,
+        "resource_id": "7238519014866031162", "effect_id": "14394793",
+        "md5": "bc54fc23dff39b105104f5bb15043ff9", "verified": True,
+    }
+    outro_audit = {
+        "mode": "auto", "cache_root": str(tmp_path / "cache"), "pool_size": 46,
+        "usable_count": 1, "seed_start_index": 0, "selected_index": 0,
+        "fallback_offset": 0, "degraded_reason": None,
+    }
+    monkeypatch.setattr(
+        node10, "_pick_outro_animation",
+        lambda lib, job_id="": (dict(outro_meta), dict(outro_audit)),
+    )
+    d = _tmp_spec_dir(tmp_path)
+    _seed_spec_subtitles(d)
+    out = inject_text_fx(_state(d))
+    entries = _emitted_animations(d)
+    assert [e.kind for e in entries] == ["in", "out", "in", "out"]
+    for entry in entries:
+        if entry.kind == "out":
+            assert entry.effect_id == "14394793"
+            assert entry.resource_id == "7238519014866031162"
+            assert entry.duration_us == 1_500_000
+    assert any(t.startswith("node_10_text_anim_outro_selected:二段缩放@14394793") for t in out["status_log"])
+    events = [t for t in out["status_log"] if t.startswith("node_10_text_fx_summary:")]
+    payload = json.loads(events[0].split(":", 1)[1])
+    assert payload["text_animation"]["status"] == "selected"
+    assert payload["text_animation"]["animations_selected"] == 2
+    assert payload["text_animation"]["intro"]["status"] == "selected"
+    assert payload["text_animation"]["outro"]["status"] == "selected"
+    assert payload["text_animation"]["outro"]["selected"]["name"] == "二段缩放"
+    assert payload["text_animation"]["outro"]["selection_audit"]["cache_root"] == "<local_cache_root>"
+    assert payload["text_animation"]["selected_animations"][1]["kind"] == "out"
+    assert payload["spec_emission"]["animations_planned"] == 4
 
 
 # ---------------------------------------------------------------------------

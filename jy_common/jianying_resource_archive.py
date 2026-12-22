@@ -1,0 +1,1494 @@
+"""花字/动画资源归档核心(2026-12-23 第18期,阶段 4/5)。
+
+职责(纯 Python,不依赖 FastAPI):
+- ``resource/resource_registry.json`` 机器权威注册表 schema 校验/幂等更新/冲突处理;
+- OS 级跨进程文件锁(``resource/.sync.lock``,msvcrt/fcntl,崩溃自动释放);
+- transaction journal + ``.staging`` 暂存 + 旧目录备份 + 原子 registry 替换 + 启动恢复;
+- Markdown 派生视图 ``resource_registry.md``(JSON 提交成功即业务成功,失败标 pending);
+- 源目录路径 containment / 无链接 / 常规文件 / 源目标 manifest 一致校验。
+
+安全约束:
+- 注册表/结果 DTO 不保存或输出本机绝对路径、字幕原文、堆栈;
+- 归档动作不修改模板库 ``verified``、不修改草稿 JSON;
+- ``gui_verified`` 初始恒为 ``unknown``。
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import re
+import shutil
+import stat
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Callable
+
+import config
+from jy_common.cache_manifest import (
+    CacheManifestSecurityError,
+    build_cache_manifest_safe,
+    validate_cache_identity,
+)
+
+SCHEMA_VERSION = "1.0"
+KIND_SUBDIRS: dict[str, str] = {"flower": "artistEffect", "animation": "effect"}
+REGISTRY_FILENAME = "resource_registry.json"
+MARKDOWN_FILENAME = "resource_registry.md"
+STAGING_DIRNAME = ".staging"
+TRANSACTIONS_DIRNAME = ".transactions"
+LOCK_FILENAME = ".sync.lock"
+
+PROJECT_RELATIVE_PREFIX = "resource"
+_REGISTRY_KEY_RE = re.compile(r"^(flower|animation):[A-Za-z0-9_-]+:[0-9a-f]{32}$")
+_SAFE_RELATIVE_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
+_FORBIDDEN_KEYS = frozenset(
+    {"source_cache_path", "subtitle_texts", "text_preview", "cache_root_abs"}
+)
+_ISSUE_MESSAGES: dict[str, str] = {
+    "source_missing": "资源缓存目录不存在，已跳过",
+    "invalid_identity": "资源身份字段缺失或不合法",
+    "identity_conflict": "资源身份冲突，已跳过",
+    "copy_failed": "资源复制或完整性校验失败，已跳过",
+    "style_mismatch": "草稿样式引用与材料不一致，未归档",
+    "ambiguous_ref": "材料引用存在歧义，未归档",
+    "association_unconfirmed": "草稿引用链未确认，未归档",
+    "source_empty": "资源缓存目录为空，已跳过",
+    "source_changed_during_scan": "源资源在扫描期间发生变化，已跳过",
+    "unsafe_source": "源资源目录包含链接或特殊文件，已拒绝",
+    "path_outside_root": "源资源路径越界，已拒绝",
+    "symlink_rejected": "源资源目录包含符号链接，已拒绝",
+    "reparse_point_rejected": "源资源目录包含重解析点，已拒绝",
+    "special_file_rejected": "源资源目录包含特殊文件，已拒绝",
+    "target_locked": "目标目录被占用，未覆盖",
+    "lock_busy": "归档写入锁被占用，请稍后重试",
+    "transaction_recovery_required": "事务恢复状态不明，需人工处理",
+    "registry_corrupt": "资源注册表损坏，已中止",
+    "registry_write_failed": "写入资源注册表失败",
+    "markdown_projection_failed": "生成资源注册表 Markdown 失败",
+    "draft_changed_during_scan": "草稿在扫描期间发生变化，未提交归档",
+    "draft_unreadable": "草稿不可读或无法解析",
+    "manifest_mismatch": "源/目标资源包摘要不一致，已跳过",
+    "source_invalid": "源目录位于归档目标或暂存区域，已拒绝",
+}
+
+
+class ResourceArchiveError(Exception):
+    """归档固定错误(不携带本机绝对路径/原始堆栈)。"""
+
+    def __init__(self, code: str, message: str = "", *, status_code: int = 500) -> None:
+        super().__init__(code)
+        self.code = code
+        self.message = message or _ISSUE_MESSAGES.get(code, code)
+        self.status_code = int(status_code)
+
+
+class RegistryCorruptError(ResourceArchiveError):
+    def __init__(self, message: str = "") -> None:
+        super().__init__(
+            "registry_corrupt",
+            message or _ISSUE_MESSAGES["registry_corrupt"],
+            status_code=500,
+        )
+
+
+class ArchiveLockBusyError(ResourceArchiveError):
+    def __init__(self, message: str = "") -> None:
+        super().__init__(
+            "lock_busy",
+            message or _ISSUE_MESSAGES["lock_busy"],
+            status_code=409,
+        )
+
+
+class TransactionRecoveryRequired(ResourceArchiveError):
+    def __init__(self, message: str = "") -> None:
+        super().__init__(
+            "transaction_recovery_required",
+            message or _ISSUE_MESSAGES["transaction_recovery_required"],
+            status_code=500,
+        )
+
+
+def _now_iso() -> str:
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _issue(code: str, *, kind: str = "", effect_id: str = "", md5: str = "") -> dict[str, str]:
+    return {
+        "code": code,
+        "kind": str(kind or ""),
+        "effect_id": str(effect_id or ""),
+        "md5": str(md5 or ""),
+        "message": _ISSUE_MESSAGES.get(code, code),
+    }
+
+
+def _dedupe_issues(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen: set[tuple[tuple[str, str], ...]] = set()
+    out: list[dict[str, Any]] = []
+    for issue in issues:
+        if not isinstance(issue, dict):
+            continue
+        code = str(issue.get("code") or "")
+        if not code:
+            continue
+        item = {
+            "code": code,
+            "kind": str(issue.get("kind") or ""),
+            "effect_id": str(issue.get("effect_id") or ""),
+            "md5": str(issue.get("md5") or ""),
+            "message": str(issue.get("message") or _ISSUE_MESSAGES.get(code, code)),
+        }
+        key = tuple(sorted(item.items()))
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    out.sort(
+        key=lambda it: (
+            it["code"],
+            it["kind"],
+            it["effect_id"],
+            it["md5"],
+            it["message"],
+        )
+    )
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 配置/路径与锁
+# ---------------------------------------------------------------------------
+def default_resource_root(resource_root: str | Path | None = None) -> Path:
+    if resource_root is not None and str(resource_root).strip():
+        return Path(str(resource_root))
+    raw = str(getattr(config, "AUTO_VIDEO_RESOURCE_ROOT", "") or "").strip()
+    if raw:
+        return Path(raw)
+    return Path(__file__).resolve().parent.parent / "resource"
+
+
+def _registry_file(root: Path) -> Path:
+    return root / REGISTRY_FILENAME
+
+
+def _markdown_file(root: Path) -> Path:
+    return root / MARKDOWN_FILENAME
+
+
+def _is_link_like(path: Path) -> bool:
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+    return bool(attrs & reparse_flag)
+
+
+def _safe_delete_tree(path: Path) -> None:
+    """删除自有事务/暂存目录(不跟随链接;链接直接 unlink)。"""
+    if not path.exists() and not _is_link_like(path):
+        return
+    if _is_link_like(path):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        return
+    if path.is_dir():
+        try:
+            children = list(os.scandir(path))
+        except OSError:
+            children = []
+        for child in children:
+            child_path = Path(child.path)
+            if _is_link_like(child_path):
+                try:
+                    os.unlink(child_path)
+                except OSError:
+                    pass
+            elif child_path.is_dir():
+                _safe_delete_tree(child_path)
+            else:
+                try:
+                    os.unlink(child_path)
+                except OSError:
+                    pass
+        try:
+            os.rmdir(path)
+        except OSError:
+            pass
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _write_bytes_atomic(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def _write_json_atomic(path: Path, data: Any) -> None:
+    raw = (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+    _write_bytes_atomic(path, raw)
+
+
+class ResourceArchiveLock:
+    """OS 级跨进程排他锁(锁文件仅承载锁;崩溃由 OS 释放)。"""
+
+    def __init__(self, path: str | Path, *, owner: str = "", timeout: float = 5.0) -> None:
+        self.path = Path(path)
+        self.owner = owner
+        self.timeout = float(timeout)
+        self._fd: int | None = None
+
+    def acquire(self) -> None:
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(str(self.path), os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError as exc:
+            raise ResourceArchiveError("lock_open_failed", "无法打开归档写入锁") from exc
+        try:
+            if os.fstat(fd).st_size == 0:
+                try:
+                    os.write(fd, b"\n")
+                except OSError:
+                    pass
+            deadline = time.monotonic() + max(0.0, self.timeout)
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    if os.name == "nt":
+                        import msvcrt
+
+                        msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except OSError as exc:
+                    if time.monotonic() >= deadline:
+                        raise ArchiveLockBusyError() from exc
+                    time.sleep(0.05)
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                os.ftruncate(fd, 0)
+                os.write(fd, f"pid={os.getpid()} owner={self.owner}\n".encode("utf-8"))
+            except OSError:
+                pass
+        except Exception:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+            raise
+        self._fd = fd
+
+    def release(self) -> None:
+        fd = self._fd
+        self._fd = None
+        if fd is None:
+            return
+        try:
+            os.lseek(fd, 0, os.SEEK_SET)
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def __enter__(self) -> "ResourceArchiveLock":
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.release()
+
+
+# ---------------------------------------------------------------------------
+# 注册表 schema / 持久化 / Markdown 派生
+# ---------------------------------------------------------------------------
+def _validate_forbidden_fields(value: Any, path: str = "$") -> None:
+    if isinstance(value, dict):
+        for key, child in value.items():
+            if str(key) in _FORBIDDEN_KEYS:
+                raise RegistryCorruptError(f"注册表包含禁止字段: {key}")
+            _validate_forbidden_fields(child, f"{path}.{key}")
+    elif isinstance(value, list):
+        for idx, child in enumerate(value):
+            _validate_forbidden_fields(child, f"{path}[{idx}]")
+
+
+def validate_registry_document(doc: Any) -> dict[str, Any]:
+    if not isinstance(doc, dict):
+        raise RegistryCorruptError("注册表根必须为 JSON 对象")
+    _validate_forbidden_fields(doc)
+    if doc.get("schema_version") != SCHEMA_VERSION:
+        raise RegistryCorruptError("注册表 schema_version 不受支持")
+    resources = doc.get("resources")
+    if not isinstance(resources, list):
+        raise RegistryCorruptError("注册表 resources 必须为数组")
+    seen_keys: set[str] = set()
+    for entry in resources:
+        if not isinstance(entry, dict):
+            raise RegistryCorruptError("注册表资源条目必须为对象")
+        key = entry.get("key")
+        if not isinstance(key, str) or not _REGISTRY_KEY_RE.fullmatch(key):
+            raise RegistryCorruptError("注册表资源 key 非法")
+        if key in seen_keys:
+            raise RegistryCorruptError("注册表存在重复 key")
+        seen_keys.add(key)
+        kind = entry.get("kind")
+        if kind not in KIND_SUBDIRS:
+            raise RegistryCorruptError("注册表资源 kind 非法")
+        for field in ("effect_id", "md5", "resource_id", "cache_manifest_sha256", "path"):
+            if not isinstance(entry.get(field), str) or not entry[field]:
+                raise RegistryCorruptError(f"注册表资源缺字段: {field}")
+        identity = validate_cache_identity(entry.get("effect_id"), entry.get("md5"))
+        if identity is None:
+            raise RegistryCorruptError("注册表资源 effect_id/md5 非法")
+        expected_prefix = (
+            f"{PROJECT_RELATIVE_PREFIX}/{KIND_SUBDIRS[kind]}/{identity[0]}/{identity[1]}"
+        )
+        if entry.get("path") != expected_prefix:
+            raise RegistryCorruptError("注册表资源 path 非项目相对规范路径")
+        if entry.get("gui_verified") not in ("unknown", "verified", "rejected"):
+            raise RegistryCorruptError("注册表 gui_verified 非法")
+        assoc = entry.get("associations")
+        if not isinstance(assoc, dict):
+            raise RegistryCorruptError("注册表 associations 必须为对象")
+        for field in ("tasks", "drafts", "material_ids", "subtitle_ids"):
+            if not isinstance(assoc.get(field, []), list):
+                raise RegistryCorruptError("注册表 associations 字段必须为数组")
+    return doc
+
+
+def load_registry(resource_root: str | Path | None = None) -> tuple[dict[str, Any], bool]:
+    """读取并校验注册表;损坏/不可解析 fail-closed(不覆盖旧文件)。
+
+    Returns:
+        ``(registry_doc, file_exists)``;文件缺失返回空注册表(允许首次初始化)。
+    """
+    root = default_resource_root(resource_root)
+    path = _registry_file(root)
+    if not path.exists():
+        return {
+            "schema_version": SCHEMA_VERSION,
+            "updated_at": _now_iso(),
+            "resources": [],
+        }, False
+    try:
+        raw = path.read_text(encoding="utf-8")
+        doc = json.loads(raw)
+    except (OSError, ValueError, RecursionError) as exc:
+        raise RegistryCorruptError() from exc
+    return validate_registry_document(doc), True
+
+
+def registry_bytes(doc: dict[str, Any]) -> bytes:
+    ordered = {
+        "schema_version": SCHEMA_VERSION,
+        "updated_at": str(doc.get("updated_at") or _now_iso()),
+        "resources": sorted(
+            list(doc.get("resources") or []), key=lambda r: str(r.get("key") or "")
+        ),
+    }
+    return (json.dumps(ordered, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def registry_digest(resource_root: str | Path | None = None) -> str | None:
+    path = _registry_file(default_resource_root(resource_root))
+    if not path.is_file():
+        return None
+    return _sha256_file(path)
+
+
+def _md_cell(value: Any) -> str:
+    text = str(value if value is not None else "")
+    text = text.replace("\r", " ").replace("\n", " ").replace("|", "\\|")
+    return text
+
+
+def render_registry_markdown(doc: dict[str, Any]) -> str:
+    lines = [
+        "# 资源归档注册表(派生视图)",
+        "",
+        "> 本文件由 `resource/resource_registry.json` 自动派生；机器权威源为 JSON，"
+        "本视图不承担恢复职责。",
+        "",
+        "| 资源名称 | 类型 | effect_id | md5 | 项目相对路径 | 关联任务/草稿/材料 ID | manifest 摘要 | GUI 验证状态 | 更新时间 |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    resources = sorted(
+        list(doc.get("resources") or []), key=lambda r: str(r.get("key") or "")
+    )
+    for entry in resources:
+        assoc = entry.get("associations") or {}
+        parts: list[str] = []
+        if assoc.get("tasks"):
+            parts.append("任务:" + ",".join(str(x) for x in assoc["tasks"]))
+        if assoc.get("drafts"):
+            parts.append("草稿:" + ",".join(str(x) for x in assoc["drafts"]))
+        if assoc.get("material_ids"):
+            parts.append("材料:" + ",".join(str(x) for x in assoc["material_ids"]))
+        if assoc.get("subtitle_ids"):
+            parts.append("字幕:" + ",".join(str(x) for x in assoc["subtitle_ids"]))
+        lines.append(
+            "| "
+            + " | ".join(
+                _md_cell(v)
+                for v in (
+                    entry.get("name", ""),
+                    entry.get("kind", ""),
+                    entry.get("effect_id", ""),
+                    entry.get("md5", ""),
+                    entry.get("path", ""),
+                    "; ".join(parts),
+                    entry.get("cache_manifest_sha256", ""),
+                    entry.get("gui_verified", "unknown"),
+                    entry.get("updated_at", ""),
+                )
+            )
+            + " |"
+        )
+    if not resources:
+        lines.append("| — | — | — | — | — | — | — | — | — |")
+    lines.append("")
+    lines.append(f"更新时间: {doc.get('updated_at', '')}")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _write_markdown_atomic(path: Path, content: str) -> None:
+    _write_bytes_atomic(path, content.encode("utf-8"))
+
+
+def _project_markdown(root: Path, doc: dict[str, Any]) -> str:
+    """由 JSON 权威源派生 Markdown;失败返回 ``pending``(不回滚 JSON)。"""
+    try:
+        _write_markdown_atomic(_markdown_file(root), render_registry_markdown(doc))
+        return "updated"
+    except Exception:  # noqa: BLE001 - 派生视图失败不破坏已提交 JSON
+        return "pending"
+
+
+def _associations_from_candidate(candidate: dict[str, Any]) -> dict[str, list[str]]:
+    assoc = candidate.get("associations") if isinstance(candidate.get("associations"), dict) else {}
+    out: dict[str, list[str]] = {}
+    for field in ("tasks", "drafts", "material_ids", "subtitle_ids"):
+        values = assoc.get(field) or []
+        if isinstance(values, (list, tuple, set)):
+            out[field] = sorted({str(v) for v in values if str(v)})
+        else:
+            out[field] = []
+    return out
+
+
+def _merge_associations(
+    old: dict[str, Any], new: dict[str, list[str]]
+) -> dict[str, list[str]]:
+    out: dict[str, list[str]] = {}
+    for field in ("tasks", "drafts", "material_ids", "subtitle_ids"):
+        values = set(str(v) for v in (old or {}).get(field) or [])
+        values.update(str(v) for v in new.get(field) or [])
+        out[field] = sorted(values)
+    return out
+
+
+def _project_relative_path(kind: str, effect_id: str, md5: str) -> str:
+    return f"{PROJECT_RELATIVE_PREFIX}/{KIND_SUBDIRS[kind]}/{effect_id}/{md5}"
+
+
+def _manifest_at_target(root: Path, entry: dict[str, Any]) -> dict[str, Any] | None:
+    kind = str(entry.get("kind") or "")
+    if kind not in KIND_SUBDIRS:
+        return None
+    try:
+        return build_cache_manifest_safe(
+            root / KIND_SUBDIRS[kind],
+            str(entry.get("effect_id") or ""),
+            str(entry.get("md5") or ""),
+            verify_stable=False,
+            strict_md5=True,
+        )
+    except CacheManifestSecurityError:
+        return None
+
+
+def _source_evidence_for(candidate: dict[str, Any]) -> list[str]:
+    evidence = ["cache_manifest_verified"]
+    if candidate.get("association_status") == "pool_candidate":
+        evidence.insert(0, "resource_pool_verified_cache")
+    else:
+        evidence.insert(0, "draft_material_reference")
+    return evidence
+
+
+def _build_entry_from_candidate(
+    candidate: dict[str, Any],
+    manifest: dict[str, Any],
+    *,
+    existing: dict[str, Any] | None,
+    now: str,
+) -> dict[str, Any]:
+    kind = str(candidate["kind"])
+    effect_id = str(candidate["effect_id"])
+    md5 = str(candidate["md5"]).lower()
+    resource_id = str(candidate.get("resource_id") or "")
+    key = f"{kind}:{effect_id}:{md5}"
+    names = {str(candidate.get("name") or "")} | {
+        str(n) for n in candidate.get("name_aliases") or []
+    }
+    names.discard("")
+    associations = _associations_from_candidate(candidate)
+    evidence = sorted(set(_source_evidence_for(candidate)))
+    assoc_status = str(candidate.get("association_status") or "confirmed")
+    if existing is None:
+        entry = {
+            "key": key,
+            "kind": kind,
+            "name": sorted(names)[0] if names else "",
+            "name_aliases": sorted(names)[1:] if names else [],
+            "effect_id": effect_id,
+            "resource_id": resource_id,
+            "md5": md5,
+            "path": _project_relative_path(kind, effect_id, md5),
+            "cache_manifest_sha256": str(manifest["manifest_sha256"]),
+            "file_count": int(manifest.get("file_count") or 0),
+            "total_size": int(manifest.get("total_size") or 0),
+            "associations": associations,
+            "source_evidence": evidence,
+            "association_status": assoc_status,
+            "gui_verified": "unknown",
+            "created_at": now,
+            "updated_at": now,
+            "last_seen_at": now,
+        }
+        return entry
+    entry = copy.deepcopy(existing)
+    old_names = {str(entry.get("name") or "")} | {
+        str(n) for n in entry.get("name_aliases") or []
+    }
+    old_names.discard("")
+    all_names = old_names | names
+    sorted_names = sorted(all_names)
+    entry["name"] = sorted_names[0] if sorted_names else str(entry.get("name") or "")
+    entry["name_aliases"] = sorted_names[1:] if sorted_names else []
+    entry["resource_id"] = resource_id or str(entry.get("resource_id") or "")
+    old_sha = str(entry.get("cache_manifest_sha256") or "")
+    new_sha = str(manifest["manifest_sha256"])
+    if old_sha != new_sha:
+        entry["previous_manifest_sha256"] = old_sha
+        entry["cache_manifest_sha256"] = new_sha
+        entry["file_count"] = int(manifest.get("file_count") or 0)
+        entry["total_size"] = int(manifest.get("total_size") or 0)
+    old_assoc = entry.get("associations") if isinstance(entry.get("associations"), dict) else {}
+    entry["associations"] = _merge_associations(old_assoc, associations)
+    entry["source_evidence"] = sorted(
+        set(str(x) for x in entry.get("source_evidence") or []) | set(evidence)
+    )
+    entry["association_status"] = assoc_status
+    entry["gui_verified"] = str(entry.get("gui_verified") or "unknown")
+    entry["last_seen_at"] = now
+    return entry
+
+
+def _entry_meta_changed(existing: dict[str, Any], updated: dict[str, Any]) -> bool:
+    for field in (
+        "name",
+        "name_aliases",
+        "associations",
+        "source_evidence",
+        "association_status",
+        "resource_id",
+    ):
+        if existing.get(field) != updated.get(field):
+            return True
+    return False
+
+
+# ---------------------------------------------------------------------------
+# 归档主流程
+# ---------------------------------------------------------------------------
+def _copy_files_to_staging(
+    source_leaf: Path, staging_root: Path, effect_id: str, md5: str, files: list[dict[str, Any]]
+) -> Path:
+    stage_leaf = staging_root / effect_id / md5
+    if stage_leaf.exists():
+        _safe_delete_tree(stage_leaf)
+    stage_leaf.mkdir(parents=True, exist_ok=True)
+    for info in files:
+        rel = str(info.get("path") or "")
+        if not rel or ".." in Path(rel).parts or Path(rel).is_absolute():
+            raise ResourceArchiveError("copy_failed")
+        src = source_leaf / Path(rel)
+        dest = stage_leaf / Path(rel)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        with open(src, "rb") as fsrc, open(dest, "wb") as fdst:
+            shutil.copyfileobj(fsrc, fdst, length=1 << 20)
+    return stage_leaf
+
+
+def _new_journal(
+    txid: str, task_id: str, *, status: str = "preparing"
+) -> dict[str, Any]:
+    return {
+        "schema_version": SCHEMA_VERSION,
+        "transaction_id": txid,
+        "task_id": str(task_id or ""),
+        "status": status,
+        "projection_status": "pending",
+        "registry_before_sha256": None,
+        "registry_after_sha256": None,
+        "entries": [],
+        "error_code": None,
+        "created_at": _now_iso(),
+        "updated_at": _now_iso(),
+    }
+
+
+def _journal_path(root: Path, txid: str) -> Path:
+    return root / TRANSACTIONS_DIRNAME / txid / "journal.json"
+
+
+def _write_journal(root: Path, journal: dict[str, Any]) -> None:
+    journal["updated_at"] = _now_iso()
+    _write_json_atomic(_journal_path(root, str(journal["transaction_id"])), journal)
+
+
+def _install_entry(root: Path, entry: dict[str, Any]) -> None:
+    target = root / str(entry["target_rel"])
+    staged = root / str(entry.get("staged_rel") or "")
+    backup_rel = entry.get("backup_rel")
+    backup = root / str(backup_rel) if backup_rel else None
+    if target.exists() or _is_link_like(target):
+        if backup is None:
+            raise ResourceArchiveError("target_locked")
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        if backup.exists() or _is_link_like(backup):
+            _safe_delete_tree(backup)
+        try:
+            os.rename(target, backup)
+        except OSError as exc:
+            raise ResourceArchiveError("target_locked") from exc
+        entry["had_previous"] = True
+        entry["status"] = "backup_done"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        os.rename(staged, target)
+    except OSError as exc:
+        # 回滚本项旧目录
+        if entry.get("had_previous") and backup is not None and backup.exists():
+            if target.exists() or _is_link_like(target):
+                _safe_delete_tree(target)
+            try:
+                os.rename(backup, target)
+            except OSError:
+                raise TransactionRecoveryRequired() from exc
+            entry["had_previous"] = False
+            entry["status"] = "failed"
+        code = "target_locked" if isinstance(exc, PermissionError) else "copy_failed"
+        raise ResourceArchiveError(code) from exc
+    entry["status"] = "installed"
+
+
+def _rollback_installed_entry(root: Path, entry: dict[str, Any]) -> None:
+    target_rel = entry.get("target_rel")
+    if not target_rel:
+        return
+    target = root / str(target_rel)
+    backup_rel = entry.get("backup_rel")
+    backup = root / str(backup_rel) if backup_rel else None
+    status = str(entry.get("status") or "")
+    expected = str(entry.get("new_manifest_sha256") or "")
+    if backup is not None and backup.exists():
+        if target.exists() or _is_link_like(target):
+            # 仅删除可证明为本次安装的新目录(摘要与事务记录一致);覆盖 status
+            # 为 prepared 的场景:安装完成后、journal 落盘前崩溃。
+            manifest = _manifest_at_target(root, entry)
+            if (
+                status in ("installed", "backup_done", "prepared")
+                and manifest is not None
+                and str(manifest.get("manifest_sha256") or "") == expected
+            ):
+                _safe_delete_tree(target)
+            else:
+                raise TransactionRecoveryRequired("回滚时发现未知目标目录")
+        backup.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.rename(backup, target)
+        except OSError as exc:
+            raise TransactionRecoveryRequired() from exc
+        return
+    if entry.get("action") == "add" and (target.exists() or _is_link_like(target)):
+        manifest = _manifest_at_target(root, entry)
+        if (
+            manifest is not None
+            and str(manifest.get("manifest_sha256") or "") == expected
+        ):
+            # 摘要与事务记录一致:可证明为本次已安装的新增目录,回滚删除
+            _safe_delete_tree(target)
+            return
+        if status == "prepared":
+            # 可能是安装前即存在的未知目标,也可能安装后崩溃;摘要不一致时
+            # fail-closed,不自动删除未知内容。
+            raise TransactionRecoveryRequired("回滚时发现未知新增目标")
+        raise TransactionRecoveryRequired("新增目录摘要与事务记录不一致")
+
+
+def _cleanup_staging(root: Path, txid: str) -> None:
+    _safe_delete_tree(root / STAGING_DIRNAME / txid)
+
+
+def cleanup_old_transactions(
+    resource_root: str | Path | None = None,
+    *,
+    retention_days: float = 30.0,
+    now: datetime | None = None,
+) -> int:
+    """仅清理已完成/已回滚且超过保留期的已知 transaction;未知目录不动。"""
+    root = default_resource_root(resource_root)
+    txn_root = root / TRANSACTIONS_DIRNAME
+    if not txn_root.is_dir():
+        return 0
+    cutoff = (now or datetime.now().astimezone()) - timedelta(days=float(retention_days))
+    removed = 0
+    for child in txn_root.iterdir():
+        if not child.is_dir() or _is_link_like(child):
+            continue
+        jp = child / "journal.json"
+        if not jp.is_file():
+            continue
+        try:
+            journal = json.loads(jp.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(journal, dict):
+            continue
+        if journal.get("status") not in ("completed", "rolled_back"):
+            continue
+        created_raw = str(journal.get("created_at") or "")
+        try:
+            created = datetime.fromisoformat(created_raw)
+            if created.tzinfo is None:
+                created = created.astimezone()
+        except ValueError:
+            try:
+                created = datetime.fromtimestamp(child.stat().st_mtime).astimezone()
+            except OSError:
+                continue
+        if created < cutoff:
+            _safe_delete_tree(child)
+            removed += 1
+    return removed
+
+
+def _recover_transactions_locked(root: Path) -> dict[str, Any]:
+    """恢复未完成事务(调用方必须已持有跨进程锁)。"""
+    txn_root = root / TRANSACTIONS_DIRNAME
+    recovered = 0
+    rolled_back = 0
+    projection_rebuilt = 0
+    if not txn_root.is_dir():
+        return {
+            "recovered": recovered,
+            "rolled_back": rolled_back,
+            "projection_rebuilt": projection_rebuilt,
+        }
+    for child in sorted(txn_root.iterdir(), key=lambda p: p.name):
+        if not child.is_dir() or _is_link_like(child):
+            continue
+        jp = child / "journal.json"
+        if not jp.is_file():
+            continue
+        try:
+            journal = json.loads(jp.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError) as exc:
+            raise TransactionRecoveryRequired() from exc
+        if not isinstance(journal, dict):
+            raise TransactionRecoveryRequired()
+        txid = str(journal.get("transaction_id") or child.name)
+        status = str(journal.get("status") or "")
+        if status in ("completed", "rolled_back"):
+            if status == "completed" and journal.get("projection_status") == "pending":
+                try:
+                    doc, exists = load_registry(root)
+                except RegistryCorruptError:
+                    raise TransactionRecoveryRequired()
+                if exists:
+                    projection = _project_markdown(root, doc)
+                    journal["projection_status"] = projection
+                    if projection == "updated":
+                        projection_rebuilt += 1
+                    _write_journal(root, journal)
+            continue
+        if status not in ("preparing", "prepared", "committing", "registry_committed"):
+            raise TransactionRecoveryRequired()
+        current_sha = registry_digest(root)
+        after_sha = journal.get("registry_after_sha256")
+        before_sha = journal.get("registry_before_sha256")
+        entries = [e for e in journal.get("entries") or [] if isinstance(e, dict)]
+        if after_sha and current_sha == after_sha:
+            # 注册表已替换:前滚完成提交
+            try:
+                doc, _ = load_registry(root)
+            except RegistryCorruptError as exc:
+                raise TransactionRecoveryRequired() from exc
+            for entry in entries:
+                if entry.get("needs_install") and entry.get("status") != "failed":
+                    target = root / str(entry.get("target_rel") or "")
+                    if not target.is_dir():
+                        raise TransactionRecoveryRequired()
+                    manifest = _manifest_at_target(root, entry)
+                    if (
+                        manifest is None
+                        or str(manifest.get("manifest_sha256") or "")
+                        != str(entry.get("new_manifest_sha256") or "")
+                    ):
+                        raise TransactionRecoveryRequired()
+                    entry["status"] = "done"
+            journal["status"] = "registry_committed"
+            _write_journal(root, journal)
+            projection = _project_markdown(root, doc)
+            journal["projection_status"] = projection
+            journal["status"] = "completed"
+            journal["error_code"] = None
+            _write_journal(root, journal)
+            _cleanup_staging(root, txid)
+            recovered += 1
+            if projection == "updated":
+                projection_rebuilt += 1
+            continue
+        before_matches = (
+            (before_sha is None and current_sha is None)
+            or (before_sha is not None and current_sha == before_sha)
+        )
+        if before_matches:
+            # 注册表仍是旧版本:回滚目录
+            for entry in reversed(entries):
+                if not isinstance(entry, dict):
+                    continue
+                if entry.get("needs_install") and entry.get("status") in (
+                    "installed",
+                    "backup_done",
+                    "prepared",
+                ):
+                    _rollback_installed_entry(root, entry)
+                    entry["status"] = "rolled_back"
+            journal["status"] = "rolled_back"
+            journal["error_code"] = journal.get("error_code") or "recovered_rollback"
+            journal["projection_status"] = "pending"
+            _write_journal(root, journal)
+            _cleanup_staging(root, txid)
+            rolled_back += 1
+            continue
+        raise TransactionRecoveryRequired()
+    return {
+        "recovered": recovered,
+        "rolled_back": rolled_back,
+        "projection_rebuilt": projection_rebuilt,
+    }
+
+
+def recover_transactions(
+    resource_root: str | Path | None = None, *, lock_timeout: float = 5.0
+) -> dict[str, Any]:
+    root = default_resource_root(resource_root)
+    root.mkdir(parents=True, exist_ok=True)
+    lock = ResourceArchiveLock(root / LOCK_FILENAME, owner="recovery", timeout=lock_timeout)
+    lock.acquire()
+    try:
+        return _recover_transactions_locked(root)
+    finally:
+        lock.release()
+
+
+def archive_resources(
+    candidates: list[dict[str, Any]],
+    *,
+    resource_root: str | Path | None = None,
+    flower_cache_root: str | Path | None = None,
+    animation_cache_root: str | Path | None = None,
+    task_id: str = "",
+    lock_timeout: float = 5.0,
+    progress_cb: Callable[[dict[str, Any]], None] | None = None,
+    transaction_id: str | None = None,
+    draft_candidate_count: int | None = None,
+    pool_candidate_count: int = 0,
+) -> dict[str, Any]:
+    """执行一次资源归档事务并返回脱敏 ``resource_sync`` 结果。"""
+    root = default_resource_root(resource_root)
+    root.mkdir(parents=True, exist_ok=True)
+
+    def _progress(stage: str, percent: int) -> None:
+        if progress_cb is not None:
+            try:
+                progress_cb({"stage": stage, "percent": percent})
+            except Exception:  # noqa: BLE001
+                pass
+
+    lock = ResourceArchiveLock(
+        root / LOCK_FILENAME, owner=f"archive:{task_id or 'unknown'}", timeout=lock_timeout
+    )
+    lock.acquire()
+    try:
+        _progress("recover", 5)
+        _recover_transactions_locked(root)
+        registry, registry_existed = load_registry(root)
+        _progress("scan", 15)
+
+        # 输入候选去重与冲突检测
+        deduped: dict[str, dict[str, Any]] = {}
+        extra_issues: list[dict[str, Any]] = []
+        for raw in candidates or []:
+            if not isinstance(raw, dict):
+                continue
+            kind = str(raw.get("kind") or "")
+            effect_id = str(raw.get("effect_id") or "")
+            md5 = str(raw.get("md5") or "").lower()
+            key = str(raw.get("key") or (f"{kind}:{effect_id}:{md5}" if effect_id and md5 else ""))
+            if not key:
+                continue
+            cand = copy.deepcopy(raw)
+            cand["key"] = key
+            cand["kind"] = kind
+            cand["effect_id"] = effect_id
+            cand["md5"] = md5
+            previous = deduped.get(key)
+            if previous is None:
+                deduped[key] = cand
+                continue
+            rid_a = str(previous.get("resource_id") or "")
+            rid_b = str(cand.get("resource_id") or "")
+            if rid_a and rid_b and rid_a != rid_b:
+                previous["identity_conflict"] = True
+                previous["archivable"] = False
+                previous["association_status"] = "identity_conflict"
+                extra_issues.append(
+                    _issue("identity_conflict", kind=kind, effect_id=effect_id, md5=md5)
+                )
+            # 合并关联字段
+            assoc_a = previous.setdefault("associations", {})
+            assoc_b = cand.get("associations") or {}
+            for field in ("tasks", "drafts", "material_ids", "subtitle_ids"):
+                merged = set(str(v) for v in assoc_a.get(field) or []) | set(
+                    str(v) for v in assoc_b.get(field) or []
+                )
+                assoc_a[field] = sorted(merged)
+        ordered_candidates = sorted(
+            deduped.values(),
+            key=lambda c: (str(c.get("kind")), str(c.get("effect_id")), str(c.get("md5")), str(c.get("key"))),
+        )
+        candidate_count = len(ordered_candidates)
+        if draft_candidate_count is None:
+            draft_candidate_count = sum(
+                1 for c in ordered_candidates if c.get("association_status") != "pool_candidate"
+            )
+
+        existing_by_key: dict[str, dict[str, Any]] = {
+            str(r.get("key")): copy.deepcopy(r)
+            for r in registry.get("resources") or []
+            if isinstance(r, dict)
+        }
+        planned_doc_entries: dict[str, dict[str, Any]] = {
+            k: copy.deepcopy(v) for k, v in existing_by_key.items()
+        }
+        changed_keys: set[str] = set()
+
+        issues: list[dict[str, Any]] = list(extra_issues)
+        counts = {
+            "added": 0,
+            "updated": 0,
+            "unchanged": 0,
+            "skipped": 0,
+            "failed": 0,
+            "source_ready": 0,
+            "source_missing": 0,
+            "invalid_identity": 0,
+            "identity_conflict": 0,
+            "copy_failed": 0,
+        }
+
+        txid = transaction_id or (
+            datetime.now().astimezone().strftime("%Y%m%d%H%M%S")
+            + "-"
+            + uuid.uuid4().hex[:8]
+        )
+        txn_dir = root / TRANSACTIONS_DIRNAME / txid
+        staging_base = root / STAGING_DIRNAME / txid
+        txn_dir.mkdir(parents=True, exist_ok=True)
+        journal = _new_journal(txid, task_id, status="preparing")
+        _write_journal(root, journal)
+
+        now = _now_iso()
+        entries: list[dict[str, Any]] = []
+        pending_outcome: list[tuple[str, str]] = []  # (entry key, action)
+        _progress("prepare", 30)
+
+        flower_cache = (
+            flower_cache_root
+            if flower_cache_root is not None
+            else str(getattr(config, "JIANYING_ARTIST_EFFECT_CACHE_ROOT", "") or "")
+        )
+        animation_cache = (
+            animation_cache_root
+            if animation_cache_root is not None
+            else str(getattr(config, "JIANYING_CACHE_ROOT", "") or "")
+        )
+
+        for cand in ordered_candidates:
+            kind = str(cand.get("kind") or "")
+            effect_id = str(cand.get("effect_id") or "")
+            md5 = str(cand.get("md5") or "").lower()
+            key = str(cand.get("key") or "")
+            resource_id = str(cand.get("resource_id") or "")
+            identity = validate_cache_identity(effect_id, md5)
+            status_value = str(cand.get("association_status") or "")
+            if (
+                identity is None
+                or not resource_id
+                or not cand.get("identity_valid", True)
+                or status_value == "invalid_identity"
+            ):
+                counts["invalid_identity"] += 1
+                counts["failed"] += 1
+                issues.append(_issue("invalid_identity", kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            existing = existing_by_key.get(key)
+            if (
+                status_value == "identity_conflict"
+                or bool(cand.get("identity_conflict"))
+                or (existing is not None and str(existing.get("resource_id") or "") != resource_id)
+            ):
+                counts["identity_conflict"] += 1
+                counts["failed"] += 1
+                issues.append(_issue("identity_conflict", kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            archivable = bool(cand.get("archivable", True))
+            if not archivable:
+                code = (
+                    "style_mismatch"
+                    if status_value == "style_mismatch"
+                    else ("ambiguous_ref" if status_value in ("ambiguous_ref", "identity_conflict") else "association_unconfirmed")
+                )
+                counts["failed"] += 1
+                issues.append(_issue(code, kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            if kind not in KIND_SUBDIRS:
+                counts["invalid_identity"] += 1
+                counts["failed"] += 1
+                issues.append(_issue("invalid_identity", kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            legacy_base = flower_cache if kind == "flower" else animation_cache
+            if not legacy_base or not str(legacy_base).strip():
+                counts["source_missing"] += 1
+                counts["skipped"] += 1
+                issues.append(_issue("source_missing", kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            legacy_root = Path(legacy_base)
+            source_leaf = legacy_root / effect_id / md5
+            # 不允许把 .staging / .transactions / 归档目标目录本身作为源目录
+            try:
+                root_resolved = root.resolve()
+                leaf_resolved = source_leaf.resolve()
+                if leaf_resolved == root_resolved or leaf_resolved.is_relative_to(root_resolved):
+                    counts["failed"] += 1
+                    issues.append(
+                        _issue("source_invalid", kind=kind, effect_id=effect_id, md5=md5)
+                    )
+                    continue
+            except OSError:
+                counts["failed"] += 1
+                issues.append(
+                    _issue("source_invalid", kind=kind, effect_id=effect_id, md5=md5)
+                )
+                continue
+            if not source_leaf.exists() or not source_leaf.is_dir():
+                counts["source_missing"] += 1
+                counts["skipped"] += 1
+                issues.append(_issue("source_missing", kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            try:
+                manifest = build_cache_manifest_safe(
+                    legacy_root, effect_id, md5, verify_stable=True, strict_md5=True
+                )
+            except CacheManifestSecurityError as exc:
+                counts["failed"] += 1
+                code = exc.code if exc.code in _ISSUE_MESSAGES else "unsafe_source"
+                issues.append(_issue(code, kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            except OSError:
+                counts["failed"] += 1
+                counts["copy_failed"] += 1
+                issues.append(_issue("copy_failed", kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            if manifest is None:
+                counts["source_missing"] += 1
+                counts["skipped"] += 1
+                issues.append(_issue("source_missing", kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            counts["source_ready"] += 1
+            if int(manifest.get("file_count") or 0) <= 0:
+                counts["failed"] += 1
+                issues.append(_issue("source_empty", kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            new_sha = str(manifest["manifest_sha256"])
+            target_rel = f"{KIND_SUBDIRS[kind]}/{effect_id}/{md5}"
+
+            if existing is not None and str(existing.get("cache_manifest_sha256") or "") == new_sha:
+                updated_entry = _build_entry_from_candidate(
+                    cand, manifest, existing=existing, now=now
+                )
+                meta_changed = _entry_meta_changed(existing, updated_entry)
+                if not meta_changed:
+                    updated_entry["updated_at"] = str(existing.get("updated_at") or now)
+                else:
+                    updated_entry["updated_at"] = now
+                planned_doc_entries[key] = updated_entry
+                changed_keys.add(key)
+                action = "update" if meta_changed else "unchanged"
+                entry = {
+                    "key": key,
+                    "kind": kind,
+                    "effect_id": effect_id,
+                    "md5": md5,
+                    "action": action,
+                    "status": "prepared",
+                    "needs_install": False,
+                    "target_rel": target_rel,
+                    "backup_rel": None,
+                    "staged_rel": "",
+                    "had_previous": False,
+                    "previous_manifest_sha256": str(existing.get("cache_manifest_sha256") or ""),
+                    "new_manifest_sha256": new_sha,
+                    "error_code": "",
+                }
+                entries.append(entry)
+                pending_outcome.append((key, action))
+                continue
+
+            # 新增或内容变化:复制到 staging 并复核
+            action = "add" if existing is None else "update"
+            staging_root = staging_base / KIND_SUBDIRS[kind]
+            stage_leaf = staging_root / effect_id / md5
+            try:
+                _copy_files_to_staging(
+                    source_leaf, staging_root, effect_id, md5, manifest.get("files") or []
+                )
+                staged_manifest = build_cache_manifest_safe(
+                    staging_root, effect_id, md5, verify_stable=True, strict_md5=True
+                )
+                if (
+                    staged_manifest is None
+                    or str(staged_manifest.get("manifest_sha256") or "") != new_sha
+                    or int(staged_manifest.get("file_count") or 0)
+                    != int(manifest.get("file_count") or 0)
+                ):
+                    raise ResourceArchiveError("manifest_mismatch")
+                # 复制后重验源目录未变化
+                source_after = build_cache_manifest_safe(
+                    legacy_root, effect_id, md5, verify_stable=True, strict_md5=True
+                )
+                if source_after is None or str(source_after.get("manifest_sha256") or "") != new_sha:
+                    raise ResourceArchiveError("source_changed_during_scan")
+            except CacheManifestSecurityError as exc:
+                _safe_delete_tree(stage_leaf)
+                counts["failed"] += 1
+                counts["copy_failed"] += 1
+                code = exc.code if exc.code in _ISSUE_MESSAGES else "copy_failed"
+                issues.append(_issue(code, kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            except ResourceArchiveError as exc:
+                _safe_delete_tree(stage_leaf)
+                counts["failed"] += 1
+                counts["copy_failed"] += 1
+                issues.append(_issue(exc.code, kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            except Exception:  # noqa: BLE001 - 单项失败不影响其它资源 (OSError 等)
+                _safe_delete_tree(stage_leaf)
+                counts["failed"] += 1
+                counts["copy_failed"] += 1
+                issues.append(_issue("copy_failed", kind=kind, effect_id=effect_id, md5=md5))
+                continue
+            updated_entry = _build_entry_from_candidate(
+                cand, manifest, existing=existing, now=now
+            )
+            updated_entry["updated_at"] = now
+            planned_doc_entries[key] = updated_entry
+            changed_keys.add(key)
+            backup_rel = None
+            if existing is not None:
+                backup_rel = f"{TRANSACTIONS_DIRNAME}/{txid}/backup/{target_rel}"
+            entry = {
+                "key": key,
+                "kind": kind,
+                "effect_id": effect_id,
+                "md5": md5,
+                "action": action,
+                "status": "prepared",
+                "needs_install": True,
+                "target_rel": target_rel,
+                "backup_rel": backup_rel,
+                "staged_rel": f"{STAGING_DIRNAME}/{txid}/{KIND_SUBDIRS[kind]}/{effect_id}/{md5}",
+                "had_previous": False,
+                "previous_manifest_sha256": str(
+                    (existing or {}).get("cache_manifest_sha256") or ""
+                ),
+                "new_manifest_sha256": new_sha,
+                "error_code": "",
+            }
+            entries.append(entry)
+            pending_outcome.append((key, action))
+            journal["entries"] = entries
+            _write_journal(root, journal)
+
+        journal["entries"] = entries
+        if not entries:
+            # 没有任何可写项:若注册表缺失则初始化空注册表,再派生 Markdown
+            projection_status = "updated"
+            if not registry_existed:
+                doc = {
+                    "schema_version": SCHEMA_VERSION,
+                    "updated_at": now,
+                    "resources": [],
+                }
+                data = registry_bytes(doc)
+                _write_bytes_atomic(_registry_file(root), data)
+                registry_sha = _sha256_bytes(data)
+                projection_status = _project_markdown(root, doc)
+            else:
+                registry_sha = registry_digest(root) or ""
+                md_path = _markdown_file(root)
+                if not md_path.exists():
+                    projection_status = _project_markdown(root, registry)
+            journal["status"] = "completed"
+            journal["projection_status"] = projection_status
+            _write_journal(root, journal)
+            _cleanup_staging(root, txid)
+            status_value = (
+                "completed_with_warnings"
+                if (counts["failed"] or counts["skipped"] or issues)
+                else "completed"
+            )
+            return {
+                "status": status_value,
+                "candidate_count": candidate_count,
+                "draft_candidate_count": int(draft_candidate_count or 0),
+                "pool_candidate_count": int(pool_candidate_count or 0),
+                **counts,
+                "issues": _dedupe_issues(issues),
+                "registry_version": registry_sha,
+                "projection_status": projection_status,
+            }
+
+        # ---- 进入提交阶段 ----
+        before_file = _registry_file(root)
+        before_bytes = before_file.read_bytes() if before_file.is_file() else None
+        before_sha = _sha256_bytes(before_bytes) if before_bytes is not None else None
+        journal["status"] = "committing"
+        journal["registry_before_sha256"] = before_sha
+        journal["registry_after_sha256"] = None
+        journal["entries"] = entries
+        _write_journal(root, journal)
+        _progress("commit", 60)
+
+        failed_entry_keys: set[str] = set()
+        for entry in entries:
+            if not entry.get("needs_install"):
+                continue
+            try:
+                _install_entry(root, entry)
+            except ResourceArchiveError as exc:
+                if exc.code == "transaction_recovery_required":
+                    journal["status"] = "recovery_required"
+                    journal["error_code"] = "transaction_recovery_required"
+                    _write_journal(root, journal)
+                    raise
+                failed_entry_keys.add(str(entry["key"]))
+                entry["status"] = "failed"
+                entry["error_code"] = exc.code
+                counts["failed"] += 1
+                if exc.code in ("copy_failed", "target_locked"):
+                    counts["copy_failed"] += 1
+                issues.append(
+                    _issue(
+                        exc.code if exc.code in _ISSUE_MESSAGES else "copy_failed",
+                        kind=str(entry.get("kind") or ""),
+                        effect_id=str(entry.get("effect_id") or ""),
+                        md5=str(entry.get("md5") or ""),
+                    )
+                )
+                _write_journal(root, journal)
+            except Exception:  # noqa: BLE001
+                failed_entry_keys.add(str(entry["key"]))
+                entry["status"] = "failed"
+                entry["error_code"] = "copy_failed"
+                counts["failed"] += 1
+                counts["copy_failed"] += 1
+                issues.append(
+                    _issue(
+                        "copy_failed",
+                        kind=str(entry.get("kind") or ""),
+                        effect_id=str(entry.get("effect_id") or ""),
+                        md5=str(entry.get("md5") or ""),
+                    )
+                )
+                _write_journal(root, journal)
+            else:
+                # journal 写入失败不得被误判为「仅本项复制失败」:向上抛出,
+                # 由恢复逻辑按 registry_before_sha256 回滚本次已安装目录。
+                _write_journal(root, journal)
+
+        # 组装最终注册表(仅成功项;unchanged 仅刷新 last_seen_at)
+        # 安装失败的 update 项恢复为旧注册表记录(旧目录已由 _install_entry 回滚)
+        final_entries = {
+            k: v for k, v in planned_doc_entries.items() if k not in failed_entry_keys
+        }
+        for failed_key in failed_entry_keys:
+            if failed_key in existing_by_key:
+                final_entries[failed_key] = existing_by_key[failed_key]
+        new_doc = {
+            "schema_version": SCHEMA_VERSION,
+            "updated_at": now,
+            "resources": sorted(final_entries.values(), key=lambda r: str(r.get("key") or "")),
+        }
+        new_bytes = registry_bytes(new_doc)
+        after_sha = _sha256_bytes(new_bytes)
+        journal["registry_after_sha256"] = after_sha
+        _write_journal(root, journal)
+        _progress("registry", 80)
+        try:
+            if before_bytes is None or new_bytes != before_bytes:
+                _write_bytes_atomic(_registry_file(root), new_bytes)
+        except Exception as exc:
+            # 注册表替换失败:回滚已安装目录,保持旧注册表
+            for entry in reversed(entries):
+                if entry.get("status") in ("installed", "backup_done"):
+                    try:
+                        _rollback_installed_entry(root, entry)
+                        entry["status"] = "rolled_back"
+                    except Exception:
+                        journal["status"] = "recovery_required"
+                        journal["error_code"] = "transaction_recovery_required"
+                        _write_journal(root, journal)
+                        raise TransactionRecoveryRequired() from exc
+            journal["status"] = "rolled_back"
+            journal["error_code"] = "registry_write_failed"
+            journal["projection_status"] = "pending"
+            _write_journal(root, journal)
+            _cleanup_staging(root, txid)
+            raise ResourceArchiveError("registry_write_failed") from exc
+
+        for entry in entries:
+            if entry.get("status") in ("installed", "prepared"):
+                entry["status"] = "done"
+        journal["status"] = "registry_committed"
+        _write_journal(root, journal)
+        _progress("projection", 90)
+        projection_status = _project_markdown(root, new_doc)
+        journal["status"] = "completed"
+        journal["projection_status"] = projection_status
+        _write_journal(root, journal)
+        _cleanup_staging(root, txid)
+        try:
+            cleanup_old_transactions(root)
+        except Exception:  # noqa: BLE001 - 清理失败不影响本次提交
+            pass
+
+        # 统计成功项
+        for entry in entries:
+            if entry.get("status") == "failed":
+                continue
+            action = str(entry.get("action") or "")
+            if action == "add":
+                counts["added"] += 1
+            elif action == "update":
+                counts["updated"] += 1
+            elif action == "unchanged":
+                counts["unchanged"] += 1
+        _progress("done", 100)
+        status_value = (
+            "completed_with_warnings"
+            if (counts["failed"] or counts["skipped"] or issues)
+            else "completed"
+        )
+        return {
+            "status": status_value,
+            "candidate_count": candidate_count,
+            "draft_candidate_count": int(draft_candidate_count or 0),
+            "pool_candidate_count": int(pool_candidate_count or 0),
+            **counts,
+            "issues": _dedupe_issues(issues),
+            "registry_version": after_sha,
+            "projection_status": projection_status,
+        }
+    finally:
+        lock.release()
+
+
+__all__ = [
+    "ArchiveLockBusyError",
+    "RegistryCorruptError",
+    "ResourceArchiveError",
+    "ResourceArchiveLock",
+    "TransactionRecoveryRequired",
+    "archive_resources",
+    "cleanup_old_transactions",
+    "default_resource_root",
+    "load_registry",
+    "recover_transactions",
+    "registry_bytes",
+    "registry_digest",
+    "render_registry_markdown",
+    "validate_registry_document",
+]

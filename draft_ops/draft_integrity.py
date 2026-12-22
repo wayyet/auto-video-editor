@@ -944,6 +944,42 @@ def default_required_features() -> dict[str, bool]:
     }
 
 
+def text_animation_resources_available(
+    cache_root: str | os.PathLike[str] | None = None,
+) -> bool:
+    """本机是否有「verified + 本地缓存目录存在」的入场/出场字幕动画资源。
+
+    第18期(2026-12-22)架构收敛:``text_animation`` 只在资源真正可用时才要求 ——
+    否则「选不到资源就跳过」与「被列为必需」会互相矛盾,把交付拖到最后一关
+    阻断(console-3a7d66ab5c63)。与 node_10 选取守卫同口径:verified 为主、
+    ``Cache/effect/<effect_id>/<md5>`` 存在为辅,只看 selector 消费的 intro/outro。
+    """
+    import config as _config
+    from jy_common.native_fx import text_animation_cache_available
+
+    root = cache_root if cache_root is not None else getattr(_config, "JIANYING_CACHE_ROOT", "")
+    if not root:
+        return False
+    lib_path = (
+        Path(__file__).resolve().parent.parent
+        / "templates"
+        / "text_resource_library.json"
+    )
+    try:
+        lib = json.loads(lib_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    for section in ("intro", "outro"):
+        for row in lib.get(section) or []:
+            if not isinstance(row, dict):
+                continue
+            if not row.get("is_vip") or not row.get("verified"):
+                continue
+            if text_animation_cache_available(row, root):
+                return True
+    return False
+
+
 def resolve_required_features(state: dict[str, Any]) -> dict[str, bool]:
     """解析本次运行的必需功能集:显式声明覆盖推导默认,键之外忽略。"""
     resolved = default_required_features()
@@ -1522,13 +1558,22 @@ def build_qa_categories(
                 if planned_anim == 0:
                     if anim_deg_issues == 0:
                         if required.get("text_animation"):
-                            _append_issue(
-                                "text_animation",
-                                "字幕动画",
-                                f"字幕动画被要求但 spec 字幕 {total_subs} 条均无动画计划"
-                                "(资源池无可用项或上游跳过)",
-                                severity=SEV_WARNING,
-                            )
+                            if text_animation_resources_available():
+                                _append_issue(
+                                    "text_animation",
+                                    "字幕动画",
+                                    f"字幕动画被要求但 spec 字幕 {total_subs} 条均无动画计划"
+                                    "(资源池无可用项或上游跳过)",
+                                    severity=SEV_WARNING,
+                                )
+                            elif _status_of("text_animation") == CAT_PASSED:
+                                # 资源可用时才要求:本机无任何「verified + 缓存存在」
+                                # 的入场/出场资源时,零计划不判 degraded、不阻断交付
+                                categories["text_animation"]["status"] = CAT_NOT_APPLICABLE
+                                categories["text_animation"]["note"] = (
+                                    "本机无可用的已验证入场/出场字幕动画缓存,"
+                                    "text_animation 按资源不可用不适用处理(不阻断交付)"
+                                )
                         elif _status_of("text_animation") == CAT_PASSED:
                             categories["text_animation"]["status"] = CAT_NOT_APPLICABLE
                             categories["text_animation"]["note"] = "未要求字幕动画(无动画计划)"

@@ -1084,7 +1084,21 @@
       "duration_s": 1.5,
       "resource_id": "7238519014866031162",
       "effect_id": "14394793",
-      "md5": "bc54fc23dff39b105104f5bb15043ff9"
+      "md5": "bc54fc23dff39b105104f5bb15043ff9",
+      "verified": true,
+      "verification": {
+        "status": "verified",
+        "verified_at": "2026-12-22",
+        "jianying_version": "5.9.0.11632",
+        "resource_identity": {
+          "resource_id": "7238519014866031162",
+          "effect_id": "14394793",
+          "md5": "bc54fc23dff39b105104f5bb15043ff9"
+        },
+        "cache_manifest_sha256": "c8126095e32698e46922ccb5d539aa532434eb0f4833d5dbe278f4c18be5d33c",
+        "evidence_path": "docs/第18期开发/字幕动画审计证据_20261222/",
+        "note": "审计草稿AutoVideo_textfx_audit_20261223:GUI打开并播放至13.5s后Ctrl+S保存;出场动画「二段缩放」material_animations条目存活(type=out),本地缓存14394793/bc54fc23dff39b105104f5bb15043ff9落盘24文件manifest实证"
+      }
     },
     {
       "name": "发光闪出",
@@ -1092,7 +1106,21 @@
       "duration_s": 1.8,
       "resource_id": "7308275717505028617",
       "effect_id": "32281161",
-      "md5": "980fe827d603f3785e69854b6e5967a4"
+      "md5": "980fe827d603f3785e69854b6e5967a4",
+      "verified": true,
+      "verification": {
+        "status": "verified",
+        "verified_at": "2026-12-22",
+        "jianying_version": "5.9.0.11632",
+        "resource_identity": {
+          "resource_id": "7308275717505028617",
+          "effect_id": "32281161",
+          "md5": "980fe827d603f3785e69854b6e5967a4"
+        },
+        "cache_manifest_sha256": "114ebf288fdb5374af4bfd1223f690f8d61c8e787b22ac691992d6e60ae7a774",
+        "evidence_path": "docs/第18期开发/字幕动画审计证据_20261222/",
+        "note": "审计草稿AutoVideo_textfx_audit_20261223:GUI打开并播放至13.5s后Ctrl+S保存;出场动画「发光闪出」material_animations条目存活(type=out),本地缓存32281161/980fe827d603f3785e69854b6e5967a4落盘106文件manifest实证"
+      }
     },
     {
       "name": "叠影并出",

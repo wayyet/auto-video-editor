@@ -113,6 +113,39 @@ def test_compile_text_intro_animation() -> None:
     assert result.summary["degradations"] == []
 
 
+def test_compile_text_intro_and_outro_animations() -> None:
+    """第18期:同字幕同时挂入场与出场动画 → 两者都应用且不互相替换。"""
+    intro = _supported_effect_id("text_intro")
+    outro = _supported_effect_id("text_outro")
+    spec = _spec_with_subtitle()
+    spec.text_decorations = [
+        TextDecorationSpec(
+            subtitle_id="text-zh-1",
+            animations=[
+                TextAnimationEntry(
+                    kind="in", effect_id=intro, resource_id=intro,
+                    name="测试入场", duration_us=500_000,
+                ),
+                TextAnimationEntry(
+                    kind="out", effect_id=outro, resource_id=outro,
+                    name="测试出场", duration_us=1_000_000,
+                ),
+            ],
+        ),
+    ]
+    result = _compile(spec)
+    assert result.summary["degradations"] == []
+    anim_bucket = result.payload["materials"]["material_animations"]
+    assert len(anim_bucket) == 1
+    entries = anim_bucket[0]["animations"]
+    assert sorted(e["type"] for e in entries) == ["in", "out"]
+    segs = _segments_by_material(result)
+    refs = segs["第一句"]["extra_material_refs"]
+    assert anim_bucket[0]["id"] in refs
+    assert result.summary["counts"]["animations_applied"] == 2
+    assert result.summary["counts"]["text_decorations_applied"] == 2
+
+
 def test_compile_animation_order_in_before_loop() -> None:
     """SDK 约束:先出入场后循环;spec 乱序给出时编译器排序兜底。"""
     intro = _supported_effect_id("text_intro")
@@ -303,14 +336,14 @@ def test_apply_text_fx_emits_spec(tmp_path: Path) -> None:
         tmp_path, [], node_tag="node_10",
         done_tag="node_10_inject_text_fx_done", job_id="sess-p4",
     )
-    # 动画选取(hermetic 缓存使 intro 池可用)
-    assert summary["animations_selected"] == 1
+    # 动画选取(hermetic 缓存使 intro + outro 池均可用)
+    assert summary["animations_selected"] == 2
     spec = load_build_spec(tmp_path)
     assert spec is not None
     assert [d.subtitle_id for d in spec.text_decorations] == ["text-zh-1"]
     deco = spec.text_decorations[0]
-    assert deco.animations and deco.animations[0].kind == "in"
-    assert deco.animations[0].effect_id
+    assert [a.kind for a in deco.animations] == ["in", "out"]
+    assert all(a.effect_id for a in deco.animations)
     if not TEXT_FLOWER_ENABLED:
         assert deco.text_effect is None
     assert any("文本装饰计划已入 spec" in tag for tag in log)
@@ -337,8 +370,9 @@ def test_apply_text_fx_degradation_keeps_spec(tmp_path: Path, monkeypatch: pytes
     )]
     replace_spec_sections(tmp_path, text_decorations=old)
 
-    # 让动画选取降级(空池);花字经 select_text_flower 空库自然降级
+    # 让动画选取降级(入场+出场均 None);花字经 select_text_flower 空库自然降级
     monkeypatch.setattr(node10, "_pick_intro_animation", lambda lib, job_id="": (None, {}))
+    monkeypatch.setattr(node10, "_pick_outro_animation", lambda lib, job_id="": (None, {}))
 
     log, summary = apply_text_fx(
         tmp_path, [], node_tag="node_10",

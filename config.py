@@ -698,6 +698,16 @@ TEXT_FX_INTRO_ANIMATION: str = os.environ.get("TEXT_FX_INTRO_ANIMATION", "新年
 # fixed = 用上面的 TEXT_FX_INTRO_ANIMATION 固定名(旧行为)。非法值按 auto 处理。
 TEXT_FX_INTRO_POOL_MODE: str = os.environ.get("TEXT_FX_INTRO_POOL_MODE", "auto").strip().lower() or "auto"
 
+# 字幕出场动画池模式(第18期补齐出场动画能力,2026-12-22):与入场池同款语义。
+# auto(缺省)= 每任务从 templates/text_resource_library.json outro 段全部 VIP
+# 出场动画中按 sha256(job_id|"text_outro_pool") 确定性选 1 个(zh/en 一致);
+# fixed = 用 TEXT_FX_OUTRO_ANIMATION 指定名(未命中回落可用子集池序第一个)。
+# 同样受「verified + 本地缓存目录存在」双重门禁约束,全不可用则降级不进 spec。
+TEXT_FX_OUTRO_POOL_MODE: str = (
+    os.environ.get("TEXT_FX_OUTRO_POOL_MODE", "auto").strip().lower() or "auto"
+)
+TEXT_FX_OUTRO_ANIMATION: str = os.environ.get("TEXT_FX_OUTRO_ANIMATION", "").strip()
+
 # 入场动画本地缓存可用性守卫(2026-11-19 动画丢失根因修复):池条目仅是 vendor
 # 元数据扫描,资源须已下载到剪映本地缓存才能渲染;剪映打开草稿才按需下载,
 # 下载不完整/失败即「动画丢失」。选取时只允许 verified(GUI 实证)且缓存目录
@@ -759,6 +769,22 @@ TEXT_FLOWER_NAME: str = (
 JIANYING_ARTIST_EFFECT_CACHE_ROOT: str = (
     os.environ.get("JIANYING_ARTIST_EFFECT_CACHE_ROOT", "").strip()
     or str(Path.home() / "AppData" / "Local" / "JianyingPro" / "User Data" / "Cache" / "artistEffect")
+)
+
+# 第18期资源归档:项目长期资源根(默认仓库根 resource/),与剪映本机缓存根分离。
+# 工作流缓存解析器先查 <AUTO_VIDEO_RESOURCE_ROOT>/artistEffect|effect/<effect_id>/<md5>,
+# 缺失时再回退 JIANYING_ARTIST_EFFECT_CACHE_ROOT / JIANYING_CACHE_ROOT 原语义。
+# 运行中修改环境变量不会刷新已加载配置,需重启服务。
+AUTO_VIDEO_RESOURCE_ROOT: str = (
+    os.environ.get("AUTO_VIDEO_RESOURCE_ROOT", "").strip()
+    or str(Path(__file__).resolve().parent / "resource")
+)
+
+# 可选:显式启用「资源池已就绪动画」归档(默认关闭;启用后只有缓存就绪且模板
+# verified 的 intro 动画作为 pool_candidate 归档,不计入草稿实际引用口径)。
+AUTO_VIDEO_ARCHIVE_POOL_READY_ANIMATIONS: bool = (
+    os.environ.get("ARCHIVE_POOL_READY_ANIMATIONS", "").strip().lower()
+    in ("1", "true", "yes", "on")
 )
 
 # ---------------------------------------------------------------------------
