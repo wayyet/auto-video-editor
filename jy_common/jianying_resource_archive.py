@@ -76,6 +76,195 @@ _ISSUE_MESSAGES: dict[str, str] = {
     "source_invalid": "源目录位于归档目标或暂存区域，已拒绝",
 }
 
+# 第18期阶段3:所有 issue code 的结构化分类(severity / blocks_completion / source_scope)。
+# - severity: info(仅提示) / warning(可继续但需注意) / error(资源或事务失败)
+# - blocks_completion: 是否阻止 job 判定为 complete(候选未处理/草稿分支不完整/事务失败)
+# - source_scope: draft(草稿扫描) / resource(候选与缓存归档) / transaction(锁/事务/注册表)
+_ISSUE_METADATA: dict[str, dict[str, Any]] = {
+    "duplicate_material_id_same_identity": {
+        "severity": "info",
+        "blocks_completion": False,
+        "source_scope": "draft",
+    },
+    "duplicate_ref_in_segment": {
+        "severity": "info",
+        "blocks_completion": False,
+        "source_scope": "draft",
+    },
+    "dangling_ref": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "draft",
+    },
+    "ambiguous_ref": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "draft",
+    },
+    "identity_conflict": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "draft",
+    },
+    "style_mismatch": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "draft",
+    },
+    "invalid_identity": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "animation_material_empty": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "draft",
+    },
+    "animation_entry_invalid": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "draft",
+    },
+    "material_missing_id": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "draft",
+    },
+    "materials_missing": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "draft",
+    },
+    "tracks_missing": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "draft",
+    },
+    "invalid_extra_material_refs": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "draft",
+    },
+    "draft_changed_during_scan": {
+        "severity": "warning",
+        "blocks_completion": True,
+        "source_scope": "draft",
+    },
+    "draft_unreadable": {
+        "severity": "warning",
+        "blocks_completion": True,
+        "source_scope": "draft",
+    },
+    "source_missing": {
+        "severity": "warning",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "source_empty": {
+        "severity": "warning",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "source_changed_during_scan": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "association_unconfirmed": {
+        "severity": "warning",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "copy_failed": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "manifest_mismatch": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "unsafe_source": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "path_outside_root": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "symlink_rejected": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "reparse_point_rejected": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "special_file_rejected": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "source_invalid": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "target_locked": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "source_unreadable": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "lock_busy": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "transaction",
+    },
+    "transaction_recovery_required": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "transaction",
+    },
+    "registry_corrupt": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "transaction",
+    },
+    "registry_write_failed": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "transaction",
+    },
+    "markdown_projection_failed": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "transaction",
+    },
+}
+
+
+def get_issue_metadata(code: str) -> dict[str, Any]:
+    """返回 issue code 的分类元数据(未知 code 默认 warning / 不阻断 / resource)。"""
+    meta = _ISSUE_METADATA.get(str(code or ""))
+    if meta is None:
+        return {
+            "severity": "warning",
+            "blocks_completion": False,
+            "source_scope": "resource",
+        }
+    return dict(meta)
+
 
 class ResourceArchiveError(Exception):
     """归档固定错误(不携带本机绝对路径/原始堆栈)。"""
@@ -130,18 +319,22 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _issue(code: str, *, kind: str = "", effect_id: str = "", md5: str = "") -> dict[str, str]:
+def _issue(code: str, *, kind: str = "", effect_id: str = "", md5: str = "") -> dict[str, Any]:
+    meta = get_issue_metadata(code)
     return {
         "code": code,
         "kind": str(kind or ""),
         "effect_id": str(effect_id or ""),
         "md5": str(md5 or ""),
         "message": _ISSUE_MESSAGES.get(code, code),
+        "severity": meta["severity"],
+        "blocks_completion": bool(meta["blocks_completion"]),
+        "source_scope": meta["source_scope"],
     }
 
 
 def _dedupe_issues(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[tuple[tuple[str, str], ...]] = set()
+    seen: set[tuple[tuple[str, Any], ...]] = set()
     out: list[dict[str, Any]] = []
     for issue in issues:
         if not isinstance(issue, dict):
@@ -149,12 +342,20 @@ def _dedupe_issues(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
         code = str(issue.get("code") or "")
         if not code:
             continue
-        item = {
+        meta = get_issue_metadata(code)
+        severity = str(issue.get("severity") or meta["severity"])
+        blocks = issue.get("blocks_completion")
+        blocks_completion = meta["blocks_completion"] if blocks is None else bool(blocks)
+        source_scope = str(issue.get("source_scope") or meta["source_scope"])
+        item: dict[str, Any] = {
             "code": code,
             "kind": str(issue.get("kind") or ""),
             "effect_id": str(issue.get("effect_id") or ""),
             "md5": str(issue.get("md5") or ""),
             "message": str(issue.get("message") or _ISSUE_MESSAGES.get(code, code)),
+            "severity": severity,
+            "blocks_completion": blocks_completion,
+            "source_scope": source_scope,
         }
         key = tuple(sorted(item.items()))
         if key in seen:
@@ -965,6 +1166,7 @@ def archive_resources(
     transaction_id: str | None = None,
     draft_candidate_count: int | None = None,
     pool_candidate_count: int = 0,
+    draft_branch_incomplete: bool = False,
 ) -> dict[str, Any]:
     """执行一次资源归档事务并返回脱敏 ``resource_sync`` 结果。"""
     root = default_resource_root(resource_root)
@@ -1058,6 +1260,50 @@ def archive_resources(
             "identity_conflict": 0,
             "copy_failed": 0,
         }
+
+        def _result_payload(registry_sha: str, proj_status: str) -> dict[str, Any]:
+            deduped_issues = _dedupe_issues(issues)
+            completion = (
+                "partial"
+                if (
+                    counts["failed"]
+                    or counts["skipped"]
+                    or draft_branch_incomplete
+                )
+                else "complete"
+            )
+            if (
+                counts["failed"]
+                or counts["skipped"]
+                or deduped_issues
+                or draft_branch_incomplete
+            ):
+                status_value = "completed_with_warnings"
+            else:
+                status_value = "completed"
+            return {
+                "status": status_value,
+                "completion": completion,
+                "has_warnings": bool(deduped_issues),
+                "blocking_issue_count": sum(
+                    1 for it in deduped_issues if it.get("blocks_completion")
+                ),
+                "candidate_count": candidate_count,
+                "draft_candidate_count": int(draft_candidate_count or 0),
+                "pool_candidate_count": int(pool_candidate_count or 0),
+                "counts": {
+                    "candidate": candidate_count,
+                    "added": counts["added"],
+                    "updated": counts["updated"],
+                    "unchanged": counts["unchanged"],
+                    "skipped": counts["skipped"],
+                    "failed": counts["failed"],
+                },
+                **counts,
+                "issues": deduped_issues,
+                "registry_version": registry_sha,
+                "projection_status": proj_status,
+            }
 
         txid = transaction_id or (
             datetime.now().astimezone().strftime("%Y%m%d%H%M%S")
@@ -1315,21 +1561,7 @@ def archive_resources(
             journal["projection_status"] = projection_status
             _write_journal(root, journal)
             _cleanup_staging(root, txid)
-            status_value = (
-                "completed_with_warnings"
-                if (counts["failed"] or counts["skipped"] or issues)
-                else "completed"
-            )
-            return {
-                "status": status_value,
-                "candidate_count": candidate_count,
-                "draft_candidate_count": int(draft_candidate_count or 0),
-                "pool_candidate_count": int(pool_candidate_count or 0),
-                **counts,
-                "issues": _dedupe_issues(issues),
-                "registry_version": registry_sha,
-                "projection_status": projection_status,
-            }
+            return _result_payload(registry_sha, projection_status)
 
         # ---- 进入提交阶段 ----
         before_file = _registry_file(root)
@@ -1457,21 +1689,7 @@ def archive_resources(
             elif action == "unchanged":
                 counts["unchanged"] += 1
         _progress("done", 100)
-        status_value = (
-            "completed_with_warnings"
-            if (counts["failed"] or counts["skipped"] or issues)
-            else "completed"
-        )
-        return {
-            "status": status_value,
-            "candidate_count": candidate_count,
-            "draft_candidate_count": int(draft_candidate_count or 0),
-            "pool_candidate_count": int(pool_candidate_count or 0),
-            **counts,
-            "issues": _dedupe_issues(issues),
-            "registry_version": after_sha,
-            "projection_status": projection_status,
-        }
+        return _result_payload(after_sha, projection_status)
     finally:
         lock.release()
 
@@ -1485,6 +1703,7 @@ __all__ = [
     "archive_resources",
     "cleanup_old_transactions",
     "default_resource_root",
+    "get_issue_metadata",
     "load_registry",
     "recover_transactions",
     "registry_bytes",

@@ -14,6 +14,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
+from jy_common.jianying_resource_archive import get_issue_metadata
 from web import jianying_resource_archive_service
 
 MAX_JOBS = 20
@@ -61,6 +62,9 @@ def _new_job(job_id: str, thread_id: str) -> dict[str, Any]:
         "job_id": job_id,
         "thread_id": thread_id,
         "status": "queued",
+        "completion": None,
+        "has_warnings": False,
+        "blocking_issue_count": 0,
         "stage": "queued",
         "stage_label": "准备中",
         "percent": 0,
@@ -163,14 +167,35 @@ def _run_job(job_id: str, thread_id: str) -> None:
                     if status == "completed_with_warnings"
                     else ("failed" if status == "failed" else "completed")
                 )
+                issues = job["issues"]
+                completion = str(result.get("completion") or "")
+                if status == "failed":
+                    completion = "failed"
+                elif completion not in ("complete", "partial", "failed"):
+                    completion = (
+                        "partial" if status == "completed_with_warnings" else "complete"
+                    )
+                has_warnings = bool(
+                    result.get("has_warnings", bool(issues))
+                )
+                job["completion"] = completion
+                job["has_warnings"] = has_warnings
+                job["blocking_issue_count"] = int(
+                    result.get("blocking_issue_count")
+                    if result.get("blocking_issue_count") is not None
+                    else sum(1 for it in issues if it.get("blocks_completion"))
+                )
                 job["stage"] = "done"
                 job["stage_label"] = "完成"
                 job["percent"] = 100
-                job["current_text"] = (
-                    "归档完成"
-                    if job["status"] == "completed"
-                    else "归档完成（部分成功）"
-                )
+                if completion == "failed":
+                    job["current_text"] = "归档失败"
+                elif completion == "partial":
+                    job["current_text"] = "归档完成（部分成功）"
+                elif has_warnings:
+                    job["current_text"] = "归档完成（有提示）"
+                else:
+                    job["current_text"] = "归档完成"
                 job["result_summary"] = _result_summary(result)
                 job["error"] = None
                 job["finished_at"] = _now_iso()
@@ -180,10 +205,14 @@ def _run_job(job_id: str, thread_id: str) -> None:
             if job is not None:
                 status_code, message = _map_error(exc)
                 job["status"] = "failed"
+                job["completion"] = "failed"
+                job["has_warnings"] = True
+                job["blocking_issue_count"] = 1
                 job["stage"] = "done"
                 job["stage_label"] = "失败"
                 job["error"] = {"status_code": status_code, "message": message}
                 code = str(getattr(exc, "code", "") or "archive_failed")
+                meta = get_issue_metadata(code)
                 job["current_text"] = f"归档失败：{message}"
                 job["result_summary"] = f"归档失败：{message}"
                 job["issues"] = list(job.get("issues") or []) + [
@@ -193,6 +222,9 @@ def _run_job(job_id: str, thread_id: str) -> None:
                         "effect_id": "",
                         "md5": "",
                         "message": message,
+                        "severity": "error",
+                        "blocks_completion": True,
+                        "source_scope": str(meta.get("source_scope") or "transaction"),
                     }
                 ]
                 job["issue_count"] = len(job["issues"])

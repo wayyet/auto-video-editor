@@ -20,6 +20,10 @@ import json
 import logging
 import os
 import re
+import shutil
+import tempfile
+import threading
+import unicodedata
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
@@ -96,6 +100,23 @@ KEYWORD_TABLE_ENV = "AVE_BGM_KEYWORD_TABLE_PATH"
 DEFAULT_KEYWORD_TABLE_RELPATH = ("runtime", "bgm_keyword_table.local.json")
 _REPO_ROOT = Path(__file__).resolve().parent.parent
 
+#: 展示分类 tag 的白名单 slug 规则(第18期:动态主题分类)
+TAG_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
+
+#: 展示 tag -> 选曲器可识别的 mood/tag(第18期 D7/R9)。
+#: 主题子分类关键词命中后,``_match_mood_tags`` 会归一化到这里的受支持 mood;
+#: 未在映射表中的动态 tag 仅作为 UI 展示分类,不假装参与选曲打分。
+TAG_MATCH_TAGS: dict[str, str] = {
+    "christmas": "festival",
+    "new_year": "festival",
+    "winter_solstice": "winter_solstice",
+    "summer": "fresh",
+    "graduation": "memory",
+    "travel": "travel",
+    "rock": "energetic",
+}
+SUPPORTED_MOOD_TAGS: frozenset[str] = frozenset(_MOOD_KEYWORDS.keys())
+
 
 def default_keyword_table_path() -> Path:
     """维护关键词表路径:环境变量 > 仓库 ``runtime/bgm_keyword_table.local.json``。"""
@@ -103,6 +124,26 @@ def default_keyword_table_path() -> Path:
     if override:
         return Path(override)
     return _REPO_ROOT.joinpath(*DEFAULT_KEYWORD_TABLE_RELPATH)
+
+
+def keyword_key(value: Any) -> str:
+    """关键词唯一键:NFKC 归一化 + 首尾空白 + 连续空白压缩 + casefold。
+
+    只做字符串规范化去重,不做中英文跨语言语义翻译去重。
+    """
+    if isinstance(value, bool) or value is None:
+        return ""
+    if not isinstance(value, str):
+        if isinstance(value, (int, float)):
+            value = str(value)
+        else:
+            return ""
+    normalized = unicodedata.normalize("NFKC", value)
+    return " ".join(normalized.strip().split()).casefold()
+
+
+def is_valid_tag_slug(tag: str) -> bool:
+    return isinstance(tag, str) and bool(TAG_SLUG_RE.fullmatch(tag.strip()))
 
 
 def _clean_keyword_list(raw: Any) -> list[str]:
@@ -114,12 +155,57 @@ def _clean_keyword_list(raw: Any) -> list[str]:
         kw = str(item or "").strip()
         if not kw:
             continue
-        key = kw.casefold()
-        if key in seen:
+        key = keyword_key(kw)
+        if not key or key in seen:
             continue
         seen.add(key)
         out.append(kw)
     return out
+
+
+_BAD_LABEL_RE = re.compile(r"[\\/<>]|[A-Za-z]:")
+
+
+def _sanitize_dynamic_label(raw: Any) -> str:
+    """动态标签显示名清洗:拒绝路径样字符/控制字符,限制 32 字符。"""
+    if not isinstance(raw, str):
+        return ""
+    text = " ".join(raw.strip().split())
+    if not text or len(text) > 32 or _BAD_LABEL_RE.search(text):
+        return ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in text):
+        return ""
+    return text
+
+
+def _extract_labels(raw: Any) -> dict[str, str]:
+    """从持久化文档读取可选 ``labels`` 元数据(非法条目跳过,fail-soft)。"""
+    if not isinstance(raw, dict):
+        return {}
+    labels_raw = raw.get("labels")
+    if not isinstance(labels_raw, dict):
+        return {}
+    out: dict[str, str] = {}
+    for tag, label in labels_raw.items():
+        tag_key = str(tag or "").strip()
+        if not tag_key:
+            continue
+        text = _sanitize_dynamic_label(label)
+        if text:
+            out[tag_key] = text
+    return out
+
+
+def load_keyword_labels(path: str | Path | None = None) -> dict[str, str]:
+    """仅加载运行期文件持久化的动态标签显示名;缺失/损坏返回空 dict。"""
+    target = Path(path) if path is not None else default_keyword_table_path()
+    try:
+        if not target.is_file():
+            return {}
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return _extract_labels(raw)
 
 
 def load_keyword_table(path: str | Path | None = None) -> dict[str, list[str]]:
@@ -145,70 +231,316 @@ def load_keyword_table(path: str | Path | None = None) -> dict[str, list[str]]:
         if not tag_key:
             continue
         existing = table.setdefault(tag_key, [])
-        existing_keys = {k.casefold() for k in existing}
+        existing_keys = {keyword_key(k) for k in existing}
         for kw in _clean_keyword_list(kws):
-            if kw.casefold() not in existing_keys:
+            kw_key = keyword_key(kw)
+            if kw_key and kw_key not in existing_keys:
                 existing.append(kw)
-                existing_keys.add(kw.casefold())
+                existing_keys.add(kw_key)
     return table
+
+
+def _backup_corrupt_file(target: Path) -> Optional[Path]:
+    """损坏文件隔离备份:不静默覆盖用户旧数据;失败返回 None。"""
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    backup = target.with_name(f"{target.name}.corrupt-{stamp}")
+    try:
+        shutil.copy2(target, backup)
+        return backup
+    except OSError as exc:
+        logger.warning("[bgm_selector] 备份损坏关键词表失败: %r", exc)
+        return None
+
+
+def _atomic_write_json(target: Path, payload: dict[str, Any]) -> None:
+    """同目录唯一临时文件 + fsync + os.replace 原子替换。"""
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(
+        prefix=f".{target.name}.", suffix=".tmp", dir=str(target.parent)
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False, indent=2)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, target)
+        if os.name != "nt":
+            try:
+                dir_fd = os.open(str(target.parent), os.O_RDONLY)
+                try:
+                    os.fsync(dir_fd)
+                finally:
+                    os.close(dir_fd)
+            except OSError:
+                pass
+    except Exception:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _load_document_for_merge(
+    target: Path,
+) -> tuple[dict[str, Any], dict[str, list[str]], dict[str, str], Optional[str], Optional[str]]:
+    """锁内读取运行期文档。
+
+    Returns:
+        (raw_doc, persisted_keywords, labels, warning, error)
+        - 文件不存在:空文档错误为 None;
+        - 文件损坏:先备份为 ``*.corrupt-<UTC>``,备份失败则返回 error 拒绝写入;
+          备份成功继续使用内置表并返回 warning 供日志留痕。
+    """
+    if not target.is_file():
+        return {}, {}, {}, None, None
+    try:
+        raw = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        backup = _backup_corrupt_file(target)
+        if backup is None:
+            logger.warning("[bgm_selector] 关键词表损坏且无法备份,拒绝覆盖: %r", exc)
+            return {}, {}, {}, None, "corrupt_backup_failed"
+        logger.warning(
+            "[bgm_selector] 关键词表损坏,已备份到 %s 后基于内置表恢复: %r",
+            backup.name, exc,
+        )
+        return {}, {}, {}, "corrupt_file_backed_up", None
+    if not isinstance(raw, dict):
+        backup = _backup_corrupt_file(target)
+        if backup is None:
+            return {}, {}, {}, None, "corrupt_backup_failed"
+        logger.warning("[bgm_selector] 关键词表顶层不是对象,已备份到 %s", backup.name)
+        return {}, {}, {}, "corrupt_file_backed_up", None
+    persisted = raw.get("keywords")
+    keywords_doc: dict[str, list[str]] = {}
+    if isinstance(persisted, dict):
+        for tag, kws in persisted.items():
+            tag_key = str(tag or "").strip()
+            if tag_key:
+                keywords_doc[tag_key] = _clean_keyword_list(kws)
+    labels = _extract_labels(raw)
+    return raw, keywords_doc, labels, None, None
+
+
+_KEYWORD_TABLE_LOCAL_LOCK = threading.RLock()
+
+
+def merge_harvest_keywords(
+    names: Iterable[str],
+    themes: Iterable[dict[str, Any]] | None = None,
+    *,
+    path: str | Path | None = None,
+    lock_timeout: float = 10.0,
+) -> dict[str, Any]:
+    """统一事务式合并入口:本次新增曲名 + 主题关键词一次读写落盘。
+
+    流程(第18期 §5.7):
+    1. 进程内线程锁 + 对目标文件获取跨进程写锁(锁文件 ``<name>.lock``);
+    2. 锁内重新读取磁盘最新内容,叠加内置默认词;
+    3. 追加曲名(``harvested``)与主题词(全表标准化唯一键,一词只属一个分类);
+    4. 仅在确有新增时写入同目录唯一临时文件 + fsync + os.replace;
+    5. 损坏文件先备份隔离,不静默覆盖;异常返回结构化错误,不抛到收割主流程。
+    """
+    with _KEYWORD_TABLE_LOCAL_LOCK:
+        return _merge_harvest_keywords_impl(
+            names, themes, path=path, lock_timeout=lock_timeout
+        )
+
+
+def _merge_harvest_keywords_impl(
+    names: Iterable[str],
+    themes: Iterable[dict[str, Any]] | None = None,
+    *,
+    path: str | Path | None = None,
+    lock_timeout: float = 10.0,
+) -> dict[str, Any]:
+    target = Path(path) if path is not None else default_keyword_table_path()
+    lock_path = target.with_name(target.name + ".lock")
+    try:
+        from jy_common.jianying_bgm_harvest import InterProcessLock
+
+        lock = InterProcessLock(lock_path, owner="bgm_keywords", timeout=lock_timeout)
+        lock.acquire()
+    except Exception as exc:  # noqa: BLE001 - 锁失败 fail-soft
+        logger.warning("[bgm_selector] 获取关键词表写锁失败: %r", exc)
+        return {
+            "added_track_names": [],
+            "skipped_track_names": [],
+            "added_theme_keywords": [],
+            "added": [],
+            "skipped": [],
+            "table": load_keyword_table(target),
+            "labels": load_keyword_labels(target),
+            "warning": None,
+            "error": "lock_failed",
+        }
+    try:
+        raw_doc, persisted_kw, labels, warning, load_error = _load_document_for_merge(target)
+        if load_error:
+            return {
+                "added_track_names": [],
+                "skipped_track_names": [],
+                "added_theme_keywords": [],
+                "added": [],
+                "skipped": [],
+                "table": load_keyword_table(target),
+                "labels": labels,
+                "warning": warning,
+                "error": load_error,
+            }
+        table: dict[str, list[str]] = {
+            tag: _clean_keyword_list(kws) for tag, kws in _MOOD_KEYWORDS.items()
+        }
+        for tag, kws in persisted_kw.items():
+            existing = table.setdefault(tag, [])
+            existing_keys = {keyword_key(k) for k in existing}
+            for kw in kws:
+                kw_key = keyword_key(kw)
+                if kw_key and kw_key not in existing_keys:
+                    existing.append(kw)
+                    existing_keys.add(kw_key)
+
+        # 新增词使用全表(含 harvested 与内置词)唯一键集合;不迁移/不删除旧词
+        existing_keys: set[str] = {
+            keyword_key(kw) for kws in table.values() for kw in kws if keyword_key(kw)
+        }
+        added_track_names: list[str] = []
+        skipped_track_names: list[str] = []
+        for raw in names or []:
+            if not isinstance(raw, str):
+                continue
+            name = raw.strip()
+            if not name:
+                continue
+            name_key = keyword_key(name)
+            if not name_key:
+                continue
+            if name_key in existing_keys:
+                skipped_track_names.append(name)
+                continue
+            table.setdefault(HARVESTED_TAG, []).append(name)
+            existing_keys.add(name_key)
+            added_track_names.append(name)
+
+        labels_out = dict(labels)
+        added_theme_keywords: list[str] = []
+        added_theme_keys: set[str] = set()
+        for theme in themes or []:
+            if not isinstance(theme, dict):
+                continue
+            tag = str(theme.get("tag") or "").strip()
+            if not is_valid_tag_slug(tag):
+                continue
+            raw_keywords = theme.get("keywords")
+            if not isinstance(raw_keywords, (list, tuple)):
+                continue
+            added_for_theme: list[str] = []
+            for raw_kw in raw_keywords:
+                if not isinstance(raw_kw, str):
+                    continue
+                kw = raw_kw.strip()
+                kw_key = keyword_key(kw)
+                if not kw or not kw_key:
+                    continue
+                if kw_key in existing_keys:
+                    continue
+                table.setdefault(tag, []).append(kw)
+                existing_keys.add(kw_key)
+                added_for_theme.append(kw)
+                if kw_key not in added_theme_keys:
+                    added_theme_keys.add(kw_key)
+                    added_theme_keywords.append(kw)
+            if added_for_theme and tag not in MOOD_TAG_LABELS and tag not in labels_out:
+                label = (
+                    _sanitize_dynamic_label(theme.get("label"))
+                    or _sanitize_dynamic_label(theme.get("theme"))
+                    or tag
+                )
+                if label and label != tag:
+                    labels_out[tag] = label
+
+        changed = bool(added_track_names or added_theme_keywords or labels_out != labels)
+        error = None
+        if changed:
+            payload: dict[str, Any] = dict(raw_doc)
+            version = payload.get("version")
+            payload["version"] = version if isinstance(version, int) and not isinstance(version, bool) else 1
+            payload["updated_at"] = datetime.datetime.now(
+                datetime.timezone.utc
+            ).isoformat()
+            if labels_out:
+                payload["labels"] = labels_out
+            elif "labels" in payload:
+                payload["labels"] = {}
+            payload["keywords"] = table
+            try:
+                _atomic_write_json(target, payload)
+            except Exception as exc:  # noqa: BLE001 - 写盘失败保留旧文件
+                logger.warning("[bgm_selector] 写入维护关键词表失败: %r", exc)
+                error = "write_failed"
+                return {
+                    "added_track_names": [],
+                    "skipped_track_names": skipped_track_names,
+                    "added_theme_keywords": [],
+                    "added": [],
+                    "skipped": skipped_track_names,
+                    "table": load_keyword_table(target),
+                    "labels": labels,
+                    "warning": warning,
+                    "error": error,
+                }
+        return {
+            "added_track_names": added_track_names,
+            "skipped_track_names": skipped_track_names,
+            "added_theme_keywords": added_theme_keywords,
+            "added": added_track_names,
+            "skipped": skipped_track_names,
+            "table": table,
+            "labels": labels_out,
+            "warning": warning,
+            "error": None,
+        }
+    finally:
+        try:
+            lock.release()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def append_harvested_keywords(
     names: Iterable[str], path: str | Path | None = None
 ) -> dict[str, Any]:
-    """把本次收割新增的 BGM 名称逐个追加进维护关键词表。
+    """兼容入口:仅把本次收割新增 BGM 名称追加进维护关键词表。
 
-    规则(第18期 §4.4):
-    - 读取本次新增曲名,逐个追加;保留原有数据(首次落盘以当前内置表为底);
-    - 任一分类中已存在同名关键词则跳过,避免重复;
-    - 写盘失败 fail-soft 不抛异常(返回 ``error`` 供日志留痕)。
+    内部复用统一事务式合并器,保留旧返回结构 ``added/skipped/table/error``。
     """
-    target = Path(path) if path is not None else default_keyword_table_path()
-    table = load_keyword_table(target)
-    existing_keys = {
-        kw.casefold()
-        for kws in table.values()
-        for kw in kws
+    merged = merge_harvest_keywords(names, [], path=path)
+    return {
+        "added": merged["added_track_names"],
+        "skipped": merged["skipped_track_names"],
+        "table": merged["table"],
+        "error": merged["error"],
     }
-    added: list[str] = []
-    skipped: list[str] = []
-    for raw in names or []:
-        name = str(raw or "").strip()
-        if not name:
-            continue
-        key = name.casefold()
-        if key in existing_keys:
-            skipped.append(name)
-            continue
-        table.setdefault(HARVESTED_TAG, []).append(name)
-        existing_keys.add(key)
-        added.append(name)
-    error = None
-    if added:
-        payload = {
-            "version": 1,
-            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "keywords": table,
-        }
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            tmp = target.with_name(f".tmp_{target.name}_{os.getpid()}")
-            tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, target)
-        except OSError as exc:
-            error = repr(exc)
-            logger.warning("[bgm_selector] 写入维护关键词表失败: %r", exc)
-    return {"added": added, "skipped": skipped, "table": table, "error": error}
 
 
-def keyword_table_for_ui(table: dict[str, list[str]] | None = None) -> dict[str, Any]:
-    """维护关键词表 → 前端展示 DTO(带中文分类名,顺序稳定)。"""
+def keyword_table_for_ui(
+    table: dict[str, list[str]] | None = None,
+    labels: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """维护关键词表 → 前端展示 DTO(带中文分类名,顺序稳定)。
+
+    标签显示名优先级:静态 ``MOOD_TAG_LABELS`` > 运行期持久化 ``labels`` > tag。
+    """
     src = table if isinstance(table, dict) else load_keyword_table()
+    persisted_labels = labels if isinstance(labels, dict) else load_keyword_labels()
     tags: list[dict[str, Any]] = []
     for tag, kws in src.items():
+        label = MOOD_TAG_LABELS.get(tag) or persisted_labels.get(tag) or tag
         tags.append({
             "tag": tag,
-            "label": MOOD_TAG_LABELS.get(tag, tag),
+            "label": label,
             "keywords": list(kws),
         })
     return {"tags": tags, "total_keywords": sum(len(t["keywords"]) for t in tags)}
@@ -229,7 +561,12 @@ def derive_mood_tags(text: str) -> list[str]:
 
 
 def _match_mood_tags(text: str) -> set[str]:
-    """从 user_request / script narration 文本里抽出 mood tag(含维护表追加项)。"""
+    """从 user_request / script narration 文本里抽出 mood tag(含维护表追加项)。
+
+    第18期 D7/R9:动态展示分类(如 ``christmas``)命中后按 ``TAG_MATCH_TAGS``
+    归一到选曲器支持的 mood(如 ``festival``);未映射的动态 tag 保持原样,
+    仅作为展示分类,不会与曲目 mood 相交得分。
+    """
     if not text:
         return set()
     out: set[str] = set()
@@ -239,7 +576,7 @@ def _match_mood_tags(text: str) -> set[str]:
             continue
         for kw in kws:
             if kw and kw.lower() in lowered:
-                out.add(tag)
+                out.add(TAG_MATCH_TAGS.get(tag, tag))
                 break
     return out
 
@@ -553,13 +890,20 @@ __all__ = [
     "HARVESTED_TAG",
     "KEYWORD_TABLE_ENV",
     "MOOD_TAG_LABELS",
+    "SUPPORTED_MOOD_TAGS",
+    "TAG_MATCH_TAGS",
+    "TAG_SLUG_RE",
     "append_harvested_keywords",
     "compute_beats_ms",
     "default_keyword_table_path",
     "derive_mood_tags",
+    "is_valid_tag_slug",
+    "keyword_key",
     "keyword_table_for_ui",
     "load_bgm_library",
+    "load_keyword_labels",
     "load_keyword_table",
+    "merge_harvest_keywords",
     "rank_candidates",
     "rank_candidates_with_llm",
 ]

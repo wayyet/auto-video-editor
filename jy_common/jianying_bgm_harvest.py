@@ -331,7 +331,11 @@ class InterProcessLock:
             raise HarvestLockError("lock_open_failed") from e
         try:
             if os.fstat(fd).st_size == 0:
-                os.write(fd, b"\n")
+                try:
+                    os.write(fd, b"\n")
+                except OSError:
+                    # 并发首次创建时另一持有者可能已锁住字节 0;交给后续加锁循环重试
+                    pass
             deadline = time.monotonic() + max(0.0, self.timeout)
             while True:
                 try:

@@ -1,0 +1,1157 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>剪映资源更新</title>
+  <style>
+    /* 第18期:Workflow Monitor「剪映资源更新」独立静态页面。
+       承接原监控页三个操作按钮、两个状态文案与四个状态面板;
+       本页不启动 SSE、不读取/修改历史任务、不触发工作流。 */
+    :root{
+      --bg:#0f0f0f; --panel:#171717; --text:#eaeaea; --muted:#b5b5b5;
+      --border:#2c2c2c; --st-run:#3b82f6; --st-done:#22c55e; --st-wait:#d97706;
+      --st-retry:#f97316; --st-fail:#ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: ui-sans-serif, system-ui, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      /* 硬编码深色收敛(主题切换用,命名对齐 monitor.html / node_map.html) */
+      --topbar-bg: linear-gradient(to bottom, #121212, #0f0f0f);
+      --input-bg:#0f0f0f;
+      --chip-bg:#141414;
+      --hover-border:#3a3a3a;
+      --hover-bg:#141414;
+      --table-row-border:#242424;
+      --link-text:#93c5fd;
+      --err-text:#fca5a5;
+      --chip-run-text:#93c5fd;
+      --chip-wait-text:#fcd34d;
+      --chip-done-text:#86efac;
+      --chip-fail-text:#fca5a5;
+    }
+    /* 浅色主题:html[data-theme="light"] 时整体覆盖(默认深色) */
+    html[data-theme="light"]{
+      --bg:#ffffff; --panel:#ffffff; --text:#1a1a1a; --muted:#525252;
+      --border:#d4d4d4;
+      --topbar-bg: linear-gradient(to bottom, #ffffff, #fafafa);
+      --input-bg:#ffffff;
+      --chip-bg:#f5f5f5;
+      --hover-border:#a3a3a3;
+      --hover-bg:#f0f0f0;
+      --table-row-border:#e5e5e5;
+      --link-text:#1d4ed8;
+      --err-text:#b91c1c;
+      --chip-run-text:#1d4ed8;
+      --chip-wait-text:#92400e;
+      --chip-done-text:#15803d;
+      --chip-fail-text:#b91c1c;
+    }
+    *{ box-sizing:border-box; }
+    body{ margin:0; background:var(--bg); color:var(--text); font-family:var(--sans); font-size:13px; }
+    #topbar{
+      height:52px; display:flex; align-items:center; gap:10px; padding:0 14px;
+      border-bottom:1px solid var(--border); background:var(--topbar-bg);
+    }
+    #topbar h1{ font-size:14px; margin:0 10px 0 0; font-weight:650; white-space:nowrap; }
+    #topbar a{ color:var(--link-text); font-size:12px; text-decoration:none; border:1px solid var(--border); border-radius:8px; padding:5px 8px; }
+    .nav-actions{ display:flex; align-items:center; gap:10px; margin-left:auto; }
+    .btn{
+      appearance:none; background:transparent; color:var(--text); border:1px solid var(--border);
+      border-radius:8px; padding:6px 10px; font-size:12px; cursor:pointer;
+    }
+    .btn:hover:not(:disabled){ border-color:var(--hover-border); background:var(--hover-bg); }
+    .btn:disabled{ opacity:.45; cursor:not-allowed; }
+    /* 操作工具栏:三个按钮及状态文案从 52px 导航顶栏拆出,窄屏允许换行/堆叠 */
+    #resourceToolbar{
+      display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+      padding:8px 14px; border-bottom:1px solid var(--border);
+    }
+    #taskContextBar{
+      padding:6px 14px; border-bottom:1px solid var(--border);
+      color:var(--muted); font-family:var(--mono); font-size:11px; word-break:break-all;
+    }
+    #resourceMain{ display:flex; flex-direction:column; }
+    .st{ display:inline-block; padding:1px 7px; border-radius:999px; border:1px solid var(--border); font-size:10px; }
+    .hint{ color:var(--muted); font-size:11px; margin:8px 10px; }
+    #jianyingSyncStatus{
+      min-width:0; max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      font-family:var(--mono); font-size:11px; color:var(--muted);
+    }
+    #jianyingSyncStatus.jy-syncing{ color:var(--chip-run-text); }
+    #jianyingSyncStatus.jy-success{ color:var(--chip-done-text); }
+    #jianyingSyncStatus.jy-partial{ color:var(--chip-wait-text); }
+    #jianyingSyncStatus.jy-error{ color:var(--err-text); }
+    /* 左下方文字/花字/动画计算状态面板(复用双主题变量) */
+    #jyComputePanel{
+      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
+      max-height:220px; overflow:auto;
+    }
+    .jy-panel-head{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .jy-panel-head h2{ margin:0; font-size:11px; text-transform:uppercase; letter-spacing:.4px; color:var(--muted); }
+    #jyComputeBadge.jy-run{ color:var(--chip-run-text); border-color:var(--st-run); }
+    #jyComputeBadge.jy-ok{ color:var(--chip-done-text); border-color:var(--st-done); }
+    #jyComputeBadge.jy-warn{ color:var(--chip-wait-text); border-color:var(--st-wait); }
+    #jyComputeBadge.jy-err{ color:var(--chip-fail-text); border-color:var(--st-fail); }
+    .jy-progress{ width:100%; height:6px; border-radius:999px; background:var(--border); margin:6px 0; overflow:hidden; }
+    .jy-bar{ width:0; height:100%; background:var(--st-run); transition:width .2s ease; }
+    .jy-bar.jy-ok{ background:var(--st-done); }
+    .jy-bar.jy-warn{ background:var(--st-wait); }
+    .jy-bar.jy-err{ background:var(--st-fail); }
+    .jy-line{ font-family:var(--mono); font-size:11px; color:var(--muted); margin:2px 0; word-break:break-all; }
+    .jy-cats{ display:flex; flex-wrap:wrap; gap:4px 10px; margin:4px 0; font-family:var(--mono); font-size:11px; }
+    .jy-cat{ display:inline-flex; align-items:center; gap:4px; border:1px solid var(--border); border-radius:8px; padding:1px 6px; background:var(--chip-bg); }
+    .jy-cat.jy-cat-ok{ border-color:var(--st-done); color:var(--chip-done-text); }
+    .jy-cat.jy-cat-partial{ border-color:var(--st-wait); color:var(--chip-wait-text); }
+    .jy-cat.jy-cat-failed{ border-color:var(--st-fail); color:var(--chip-fail-text); }
+    .jy-cat.jy-cat-running{ border-color:var(--st-run); color:var(--chip-run-text); }
+    .jy-issues{ margin:4px 0 0; padding-left:16px; max-height:72px; overflow:auto; font-family:var(--mono); font-size:11px; }
+    .jy-issues li{ margin:1px 0; word-break:break-all; }
+    .jy-issues li.jy-issue-error{ color:var(--err-text); }
+    .jy-issues li.jy-issue-warning{ color:var(--chip-wait-text); }
+    .jy-issues li.jy-issue-empty{ color:var(--muted); list-style:none; margin-left:-14px; }
+    .jy-result{ font-family:var(--mono); font-size:11px; color:var(--text); margin-top:4px; word-break:break-all; }
+    /* 第18期:当前草稿资源归档(按钮/状态与独立面板,复用双主题变量) */
+    #btnArchiveJianyingResources{ white-space:nowrap; }
+    #jianyingArchiveStatus{
+      min-width:0; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
+      font-family:var(--mono); font-size:11px; color:var(--muted);
+    }
+    #jianyingArchiveStatus.jy-syncing{ color:var(--chip-run-text); }
+    #jianyingArchiveStatus.jy-success{ color:var(--chip-done-text); }
+    #jianyingArchiveStatus.jy-partial{ color:var(--chip-wait-text); }
+    #jianyingArchiveStatus.jy-error{ color:var(--err-text); }
+    #jyArchivePanel{
+      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
+      max-height:220px; overflow:auto;
+    }
+    #jyArchiveBadge.jy-run{ color:var(--chip-run-text); border-color:var(--st-run); }
+    #jyArchiveBadge.jy-ok{ color:var(--chip-done-text); border-color:var(--st-done); }
+    #jyArchiveBadge.jy-warn{ color:var(--chip-wait-text); border-color:var(--st-wait); }
+    #jyArchiveBadge.jy-err{ color:var(--chip-fail-text); border-color:var(--st-fail); }
+    /* 第17期:背景音乐收割按钮/状态面板(复用双主题变量) */
+    #btnHarvestBgm{ white-space:nowrap; }
+    #bgmHarvestPanel{
+      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
+      max-height:200px; overflow:auto; background:var(--panel);
+    }
+    #bgmHarvestPanel[data-active="false"]{ max-height:40px; overflow:hidden; }
+    #bgmHarvestPanel[data-active="false"] #bgmHarvestHint{ display:none; }
+    .bgm-head, .bgm-panel-head{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+    .bgm-head h2, .bgm-panel-head h2{ margin:0; font-size:11px; text-transform:uppercase; letter-spacing:.4px; color:var(--muted); }
+    #bgmHarvestBadge.bgm-run{ color:var(--chip-run-text); border-color:var(--st-run); }
+    #bgmHarvestBadge.bgm-ok{ color:var(--chip-done-text); border-color:var(--st-done); }
+    #bgmHarvestBadge.bgm-warn{ color:var(--chip-wait-text); border-color:var(--st-wait); }
+    #bgmHarvestBadge.bgm-err{ color:var(--chip-fail-text); border-color:var(--st-fail); }
+    .bgm-progress{ width:100%; height:6px; border-radius:999px; background:var(--border); margin:6px 0; overflow:hidden; }
+    .bgm-bar{ width:0; height:100%; background:var(--st-run); transition:width .2s ease; }
+    .bgm-bar.bgm-ok{ background:var(--st-done); }
+    .bgm-bar.bgm-warn{ background:var(--st-wait); }
+    .bgm-bar.bgm-err{ background:var(--st-fail); }
+    .bgm-line{ font-family:var(--mono); font-size:11px; color:var(--muted); margin:2px 0; word-break:break-all; }
+    .bgm-issues{ margin:4px 0 0; padding-left:16px; max-height:72px; overflow:auto; font-family:var(--mono); font-size:11px; }
+    .bgm-issues li{ margin:1px 0; word-break:break-all; }
+    .bgm-issues li.bgm-issue-error{ color:var(--err-text); }
+    .bgm-issues li.bgm-issue-warning{ color:var(--chip-wait-text); }
+    .bgm-issues li.bgm-issue-info{ color:var(--muted); }
+    .bgm-result{ font-family:var(--mono); font-size:11px; color:var(--text); margin-top:4px; word-break:break-all; }
+    /* 第18期:收割后自动更新的维护关键词表(位于背景音乐收割面板上方) */
+    #bgmKeywordPanel{
+      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
+      max-height:150px; overflow:auto; background:var(--panel);
+    }
+    .bgm-kw-list{ margin-top:4px; display:flex; flex-direction:column; gap:2px; }
+    .bgm-kw-row{ font-family:var(--mono); font-size:11px; color:var(--muted); line-height:1.5; word-break:break-all; }
+    .bgm-kw-tag{ color:var(--text); }
+    .bgm-kw-chip{
+      display:inline-block; margin:0 3px 2px 0; padding:0 5px; border-radius:3px;
+      border:1px solid var(--border); color:var(--muted);
+    }
+    .bgm-kw-chip.is-new{ border-color:var(--st-done); color:var(--chip-done-text); font-weight:600; }
+    /* 窄屏:导航顶栏保持 52px;操作栏换行/堆叠,状态文案不裁切遮挡按钮 */
+    @media (max-width: 1200px){ #resourceToolbar{ gap:8px; } }
+    @media (max-width: 1020px){
+      #topbar{ gap:6px; padding:0 8px; }
+      #resourceToolbar{ gap:6px; padding:8px 10px; }
+      #jianyingSyncStatus, #jianyingArchiveStatus{ max-width:100%; }
+      .nav-actions{ gap:6px; }
+    }
+    @media (max-width: 860px){
+      #topbar h1{ font-size:13px; margin-right:2px; }
+      #topbar a{ padding:4px 6px; }
+      #btnSyncJianyingContent{ padding:6px 8px; } #btnHarvestBgm{ padding:6px 8px; }
+    }
+    @media (max-width: 760px){
+      #resourceToolbar{ flex-direction:column; align-items:flex-start; }
+      #jianyingSyncStatus, #jianyingArchiveStatus{ max-width:100%; white-space:normal; }
+    }
+  </style>
+  <script>
+    /* 主题预置:首帧前应用上次选择的背景主题,避免闪烁 */
+    try{
+      if(localStorage.getItem("wf_monitor_theme") === "light"){
+        document.documentElement.dataset.theme = "light";
+      }
+    }catch(e){}
+  </script>
+</head>
+<body>
+  <div id="topbar">
+    <h1>剪映资源更新</h1>
+    <a id="backToMonitor" href="/">← 返回 Workflow Monitor</a>
+    <div class="nav-actions">
+      <button class="btn" id="btnTheme" title="切换背景颜色(白/黑)">背景:白色</button>
+    </div>
+  </div>
+  <div id="resourceToolbar">
+    <button class="btn" id="btnSyncJianyingContent" type="button" title="只读计算当前任务的文字、花字与动画状态；不改草稿、不触发工作流">更新文字/花字/动画</button>
+    <span id="jianyingSyncStatus" role="status" aria-live="polite" aria-busy="false"></span>
+    <button class="btn" id="btnArchiveJianyingResources" type="button" title="归档当前草稿引用的花字/动画资源到项目 resource/；只读草稿、不改草稿、不自动授予 verified">归档当前草稿资源</button>
+    <span id="jianyingArchiveStatus" role="status" aria-live="polite" aria-busy="false"></span>
+    <button class="btn" id="btnHarvestBgm" type="button" title="扫描剪映草稿中的 BGM 并备份到项目曲库；只读剪映草稿和缓存">背景音乐收割</button>
+  </div>
+  <div id="taskContextBar" role="status" aria-live="polite"></div>
+  <main id="resourceMain">
+    <section id="bgmKeywordPanel" aria-label="BGM 维护关键词表">
+      <div class="bgm-head">
+        <h2>维护关键词表</h2>
+        <span id="bgmKeywordMeta" class="hint"></span>
+      </div>
+      <div id="bgmKeywordStatus" class="bgm-line" hidden></div>
+      <div id="bgmKeywordAdded" class="bgm-line" hidden></div>
+      <div id="bgmKeywordList" class="bgm-kw-list"></div>
+    </section>
+    <section id="bgmHarvestPanel" data-active="false" aria-label="背景音乐收割状态">
+      <div class="bgm-head bgm-panel-head">
+        <h2>背景音乐收割</h2>
+        <span id="bgmHarvestBadge" class="st" role="status" aria-live="polite">尚未运行</span>
+        <span id="bgmHarvestStage" class="hint"></span>
+      </div>
+      <div id="bgmHarvestProgress" class="bgm-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="尚未运行" hidden>
+        <div id="bgmHarvestBar" class="bgm-bar"></div>
+      </div>
+      <div id="bgmHarvestCurrent" class="bgm-line" hidden></div>
+      <div id="bgmHarvestCounts" class="bgm-line" hidden></div>
+      <ul id="bgmHarvestIssues" class="bgm-issues" hidden></ul>
+      <div id="bgmHarvestResult" class="bgm-result" hidden></div>
+      <div id="bgmHarvestHint" class="hint">点击顶部「背景音乐收割」扫描剪映草稿中的 BGM 并备份到项目曲库；只读剪映草稿和缓存。</div>
+    </section>
+    <section id="jyComputePanel" aria-label="文字/花字/动画计算状态">
+      <div class="jy-panel-head">
+        <h2>文字/花字/动画计算</h2>
+        <span id="jyComputeBadge" class="st" role="status" aria-live="polite">尚未计算</span>
+        <span id="jyComputeStage" class="hint"></span>
+      </div>
+      <div id="jyComputeProgress" class="jy-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="尚未计算" hidden>
+        <div id="jyComputeBar" class="jy-bar"></div>
+      </div>
+      <div id="jyComputeCurrent" class="jy-line" hidden></div>
+      <div id="jyComputeCategories" class="jy-cats" hidden></div>
+      <div id="jyComputeCounts" class="jy-line" hidden></div>
+      <ul id="jyComputeIssues" class="jy-issues" hidden></ul>
+      <div id="jyComputeResult" class="jy-result" hidden></div>
+      <div id="jyComputeHint" class="hint">点击顶部「更新文字/花字/动画」只读计算当前任务的文字、花字与动画状态。</div>
+    </section>
+    <section id="jyArchivePanel" aria-label="草稿资源归档状态">
+      <div class="jy-panel-head">
+        <h2>草稿资源归档</h2>
+        <span id="jyArchiveBadge" class="st" role="status" aria-live="polite">尚未归档</span>
+        <span id="jyArchiveStage" class="hint"></span>
+      </div>
+      <div id="jyArchiveProgress" class="jy-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="尚未归档" hidden>
+        <div id="jyArchiveBar" class="jy-bar"></div>
+      </div>
+      <div id="jyArchiveCurrent" class="jy-line" hidden></div>
+      <div id="jyArchiveCounts" class="jy-line" hidden></div>
+      <ul id="jyArchiveIssues" class="jy-issues" hidden></ul>
+      <div id="jyArchiveResult" class="jy-result" hidden></div>
+      <div id="jyArchiveHint" class="hint">点击顶部「归档当前草稿资源」把当前草稿引用的花字/动画资源包归档到项目 resource/ 目录。归档只写项目 resource/，不修改剪映草稿，也不会自动授予资源 verified；归档成功不等于剪映能够渲染该资源。</div>
+    </section>
+  </main>
+
+  <script type="module">
+    import { CONSOLE_API_PATHS, friendlyError } from "/static/workflow_console.mjs";
+    import {
+      JIANYING_JOB_POLL_MS, applyJobSnapshot, applyRefreshStarted, applySyncFailure,
+      beginSync, buildSyncPayload, createJianyingSyncState, getComputePanelView,
+      getSyncButtonView, isJobTerminal, normalizeThreadId, resolveRequestedThreadId,
+      restoreJobState,
+    } from "/static/jianying_content_sync.mjs";
+    import {
+      JIANYING_ARCHIVE_POLL_MS, applyArchiveFailure, applyArchiveJobSnapshot,
+      applyArchiveStarted, beginArchive, buildArchivePayload, createArchiveState,
+      getArchiveButtonView, getArchivePanelView, getArchiveStatusView,
+      isArchiveJobTerminal, restoreArchiveJob,
+    } from "/static/jianying_resource_archive.mjs";
+    import {
+      applyHarvestFailure, applyHarvestStarted, applyJobSnapshot as applyBgmJobSnapshot,
+      applyPollError, beginHarvest, createBgmHarvestState, getBgmHarvestButtonView,
+      getBgmHarvestPanelView, getPollDelayMs, isHarvestBusy, markPollStarted,
+      restoreFromLatest, shouldSchedulePoll,
+    } from "/static/bgm_harvest.mjs";
+
+    const $ = (id) => document.getElementById(id);
+    function escapeHtml(s) {
+      return String(s).replace(/[&<>"']/g, (c) => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;",
+      }[c]));
+    }
+
+    const backToMonitor = $("backToMonitor");
+    const btnTheme = $("btnTheme");
+    const taskContextBar = $("taskContextBar");
+    const btnSyncJianyingContent = $("btnSyncJianyingContent");
+    const jianyingSyncStatus = $("jianyingSyncStatus");
+    const jyComputeBadge = $("jyComputeBadge");
+    const jyComputeStage = $("jyComputeStage");
+    const jyComputeProgress = $("jyComputeProgress");
+    const jyComputeBar = $("jyComputeBar");
+    const jyComputeCurrent = $("jyComputeCurrent");
+    const jyComputeCategories = $("jyComputeCategories");
+    const jyComputeCounts = $("jyComputeCounts");
+    const jyComputeIssues = $("jyComputeIssues");
+    const jyComputeResult = $("jyComputeResult");
+    const jyComputeHint = $("jyComputeHint");
+    const btnArchiveJianyingResources = $("btnArchiveJianyingResources");
+    const jianyingArchiveStatus = $("jianyingArchiveStatus");
+    const jyArchiveBadge = $("jyArchiveBadge");
+    const jyArchiveStage = $("jyArchiveStage");
+    const jyArchiveProgress = $("jyArchiveProgress");
+    const jyArchiveBar = $("jyArchiveBar");
+    const jyArchiveCurrent = $("jyArchiveCurrent");
+    const jyArchiveCounts = $("jyArchiveCounts");
+    const jyArchiveIssues = $("jyArchiveIssues");
+    const jyArchiveResult = $("jyArchiveResult");
+    const jyArchiveHint = $("jyArchiveHint");
+    const btnHarvestBgm = $("btnHarvestBgm");
+    const bgmHarvestPanel = $("bgmHarvestPanel");
+    const bgmHarvestBadge = $("bgmHarvestBadge");
+    const bgmHarvestStage = $("bgmHarvestStage");
+    const bgmHarvestProgress = $("bgmHarvestProgress");
+    const bgmHarvestBar = $("bgmHarvestBar");
+    const bgmHarvestCurrent = $("bgmHarvestCurrent");
+    const bgmHarvestCounts = $("bgmHarvestCounts");
+    const bgmHarvestIssues = $("bgmHarvestIssues");
+    const bgmHarvestResult = $("bgmHarvestResult");
+    const bgmHarvestHint = $("bgmHarvestHint");
+    const bgmKeywordMeta = $("bgmKeywordMeta");
+    const bgmKeywordStatus = $("bgmKeywordStatus");
+    const bgmKeywordAdded = $("bgmKeywordAdded");
+    const bgmKeywordList = $("bgmKeywordList");
+
+    let csrfToken = null;
+    let jianyingSyncState = createJianyingSyncState();  // 第17期:剪映内容只读同步状态
+    let jianyingPollSeq = 0;     // 计算作业轮询代次(重新点击使旧轮询失效)
+    let jianyingPollTimer = null;
+    let archiveState = createArchiveState();  // 第18期:草稿资源归档状态(独立作业/独立轮询)
+    let archivePollSeq = 0;
+    let archivePollTimer = null;
+    let bgmHarvestState = createBgmHarvestState();  // 第17期:背景音乐收割作业状态
+    let bgmPollSeq = 0;       // BGM 轮询代次;404/卸载/重新点击使旧轮询失效
+    let bgmPollTimer = null;
+    let bgmPollController = null;
+    const BGM_JOB_STORAGE_KEY = "wf_monitor_bgm_job_id";
+    const JIANYING_SNAPSHOT_CHANNEL = "wf-monitor-jianying-snapshot";
+
+    // ------------------------------------------------------------------
+    // 任务上下文:URL thread_id 优先;缺失时回退 localStorage.wf_monitor_thread
+    // (只用于用户直接打开本页;从监控页进入时 URL 已携带实时任务上下文)
+    // ------------------------------------------------------------------
+    function resolveResourcePageThreadId() {
+      const urlThreadId = new URLSearchParams(location.search).get("thread_id");
+      const fromUrl = resolveRequestedThreadId({
+        inputValue: "",
+        liveThreadId: null,
+        urlThreadId,
+      });
+      if (fromUrl) return fromUrl;
+      try {
+        return resolveRequestedThreadId({
+          inputValue: localStorage.getItem("wf_monitor_thread") || "",
+          liveThreadId: null,
+          urlThreadId: null,
+        });
+      } catch (e) {
+        return null;
+      }
+    }
+    const pageThreadId = normalizeThreadId(resolveResourcePageThreadId());
+
+    function threadIdsMatch(a, b) {
+      return normalizeThreadId(a) === normalizeThreadId(b);
+    }
+    function staleLatestNotice(kindLabel, jobThreadId) {
+      const jobKey = normalizeThreadId(jobThreadId);
+      const label = jobKey ? `任务 ${jobKey}` : "全局资源池";
+      return `最近一次作业属于其他任务（${kindLabel}：${label}），未恢复到当前页面`;
+    }
+
+    if (pageThreadId) {
+      taskContextBar.textContent = `当前任务：${pageThreadId}`;
+      backToMonitor.href = `/?thread_id=${encodeURIComponent(pageThreadId)}`;
+    } else {
+      taskContextBar.textContent =
+        "当前未选择任务，将只更新全局资源池；归档当前草稿资源需先从 Workflow Monitor 选择或订阅任务。";
+      backToMonitor.href = "/";
+    }
+
+    // 背景主题切换:黑色(默认) <-> 白色,与监控页共用 wf_monitor_theme
+    function applyThemeButton(){
+      btnTheme.textContent = document.documentElement.dataset.theme === "light" ? "背景:黑色" : "背景:白色";
+    }
+    applyThemeButton();
+    btnTheme.addEventListener("click", () => {
+      const toLight = document.documentElement.dataset.theme !== "light";
+      if(toLight){ document.documentElement.dataset.theme = "light"; }
+      else{ delete document.documentElement.dataset.theme; }
+      try{ localStorage.setItem("wf_monitor_theme", toLight ? "light" : "dark"); }catch(e){}
+      applyThemeButton();
+    });
+
+    // ------------------------------------------------------------------
+    // CSRF + 写请求(计算/归档/BGM 启动共用;token 同源获取)
+    // ------------------------------------------------------------------
+    async function ensureCsrf() {
+      if (csrfToken) return csrfToken;
+      const r = await fetch(CONSOLE_API_PATHS.csrf, { headers: { Accept: "application/json" } });
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        throw { status: r.status, detail: String(data.detail || "无法获取 CSRF token") };
+      }
+      const data = await r.json();
+      csrfToken = data.token;
+      return csrfToken;
+    }
+    async function postJson(url, body) {
+      const token = await ensureCsrf();
+      const r = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", "X-CSRF-Token": token, Accept: "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) throw friendlyError(r.status, String(data.detail || r.statusText || ""));
+      return data;
+    }
+
+    // ------------------------------------------------------------------
+    // 跨标签页快照通知:计算完成且 job.snapshot 存在时发布给监控页
+    // ------------------------------------------------------------------
+    let jianyingSnapshotChannel = null;
+    try {
+      if (typeof BroadcastChannel !== "undefined") {
+        jianyingSnapshotChannel = new BroadcastChannel(JIANYING_SNAPSHOT_CHANNEL);
+      }
+    } catch (e) { jianyingSnapshotChannel = null; }
+
+    function publishJianyingSnapshot(job, snapshot) {
+      if (!jianyingSnapshotChannel) return;
+      if (!snapshot || typeof snapshot !== "object") return;
+      const jobThread = normalizeThreadId(job && job.thread_id);
+      try {
+        jianyingSnapshotChannel.postMessage({
+          type: "jianying_snapshot_updated",
+          thread_id: jobThread,
+          snapshot,
+        });
+      } catch (e) { /* 通知失败不影响本页计算状态 */ }
+    }
+
+    // ------------------------------------------------------------------
+    // 第17期:更新文字/花字/动画(只读;不改草稿、不触发工作流)
+    // ------------------------------------------------------------------
+    function renderJyComputePanel() {
+      const view = getComputePanelView(jianyingSyncState);
+      jyComputeBadge.textContent = view.badgeLabel;
+      jyComputeBadge.className = "st" + (view.badgeClass ? ` ${view.badgeClass}` : "");
+      jyComputeStage.textContent = view.stageLabel || "";
+      if (view.active) {
+        jyComputeProgress.hidden = false;
+        jyComputeProgress.setAttribute("aria-valuenow", String(view.percent));
+        jyComputeProgress.setAttribute("aria-valuetext", view.progressText || view.badgeLabel);
+        jyComputeBar.style.width = `${view.percent}%`;
+        jyComputeBar.className = "jy-bar" + (view.badgeClass ? ` ${view.badgeClass}` : "");
+        jyComputeCurrent.hidden = !view.currentText;
+        jyComputeCurrent.textContent = view.currentText ? `当前状态：${view.currentText}` : "";
+        jyComputeCategories.hidden = !view.categories.length;
+        jyComputeCategories.innerHTML = view.categories.map((cat) => {
+          const cls = cat.cls ? ` ${cat.cls}` : "";
+          const title = [cat.summary, cat.issueCount ? `异常提示 ${cat.issueCount} 条` : "", cat.recoveryHint]
+            .filter(Boolean).join(" · ");
+          return `<span class="jy-cat${cls}" title="${escapeHtml(title)}">`
+            + `${escapeHtml(cat.label)} ${escapeHtml(cat.statusLabel)}`
+            + ` · ${escapeHtml(cat.displayText || "—")}</span>`;
+        }).join("");
+        jyComputeCounts.hidden = false;
+        const countsLine = view.metricsText
+          || (`成功 ${view.successCount} · 失败 ${view.failureCount} · 异常提示 ${view.issueCount} 条`);
+        jyComputeCounts.textContent =
+          countsLine + (view.taskLabel ? ` · ${view.taskLabel}` : "");
+        jyComputeIssues.hidden = false;
+        jyComputeIssues.innerHTML = view.issues.length
+          ? view.issues.map((it) =>
+            `<li class="jy-issue-${it.level}">[${escapeHtml(it.levelLabel)}] ${escapeHtml(it.message)}</li>`
+          ).join("")
+          : `<li class="jy-issue-empty">异常提示：无</li>`;
+        jyComputeResult.hidden = !view.resultSummary;
+        jyComputeResult.textContent = view.resultSummary ? `最终结果：${view.resultSummary}` : "";
+      } else {
+        jyComputeProgress.hidden = true;
+        jyComputeCurrent.hidden = true;
+        jyComputeCategories.hidden = true;
+        jyComputeCategories.innerHTML = "";
+        jyComputeCounts.hidden = true;
+        jyComputeIssues.hidden = true;
+        jyComputeIssues.innerHTML = "";
+        jyComputeResult.hidden = true;
+        jyComputeResult.textContent = "";
+      }
+      jyComputeHint.hidden = view.active && !view.staleNotice;
+      jyComputeHint.textContent = view.staleNotice
+        || (pageThreadId
+          ? "点击顶部「更新文字/花字/动画」只读计算当前任务的文字、花字与动画状态。"
+          : "当前未选择任务，将只更新全局资源池。点击「更新文字/花字/动画」执行只读计算。");
+    }
+
+    function renderJianyingSync() {
+      const view = getSyncButtonView(jianyingSyncState);
+      btnSyncJianyingContent.disabled = view.disabled;
+      btnSyncJianyingContent.textContent = view.label;
+      jianyingSyncStatus.textContent = jianyingSyncState.statusText || "";
+      jianyingSyncStatus.setAttribute("aria-busy", view.busy ? "true" : "false");
+      const phaseCls = {
+        syncing: "jy-syncing",
+        success: "jy-success",
+        partial: "jy-partial",
+        error: "jy-error",
+      }[jianyingSyncState.phase] || "";
+      jianyingSyncStatus.className = phaseCls;
+      renderJyComputePanel();
+    }
+
+    function stopJianyingPoll() {
+      if (jianyingPollTimer) {
+        clearTimeout(jianyingPollTimer);
+        jianyingPollTimer = null;
+      }
+    }
+
+    function scheduleJianyingPoll(jobId, seq, attempt) {
+      stopJianyingPoll();
+      if (!jobId || seq !== jianyingPollSeq) return;
+      jianyingPollTimer = setTimeout(
+        () => pollJianyingJob(jobId, seq, attempt),
+        attempt > 0 ? 1500 : JIANYING_JOB_POLL_MS,
+      );
+    }
+
+    async function pollJianyingJob(jobId, seq, attempt) {
+      jianyingPollTimer = null;
+      if (seq !== jianyingPollSeq) return;
+      let data = null;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.refreshJianyingContentStatus(jobId), {
+          headers: { Accept: "application/json" },
+        });
+        data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          if (r.status === 404) {
+            if (seq !== jianyingPollSeq) return;
+            jianyingSyncState = applySyncFailure(jianyingSyncState, {
+              status: 404,
+              detail: "计算状态已丢失（服务可能已重启），请重新点击",
+            });
+            renderJianyingSync();
+            return;
+          }
+          throw { status: r.status, detail: String((data && data.detail) || r.statusText || "") };
+        }
+      } catch (err) {
+        if (seq !== jianyingPollSeq) return;
+        if (attempt + 1 >= 3) {
+          jianyingSyncState = applySyncFailure(jianyingSyncState, err);
+          renderJianyingSync();
+          return;
+        }
+        jianyingSyncState = {
+          ...jianyingSyncState,
+          pollNotice: "进度查询失败，正在重试…",
+          statusText: "进度查询失败，正在重试…",
+        };
+        renderJianyingSync();
+        scheduleJianyingPoll(jobId, seq, attempt + 1);
+        return;
+      }
+      if (seq !== jianyingPollSeq) return;
+      const job = data && data.job_id ? data : null;
+      if (!job) {
+        jianyingSyncState = applySyncFailure(jianyingSyncState, { status: 0, detail: "响应格式异常" });
+        renderJianyingSync();
+        return;
+      }
+      jianyingSyncState = applyJobSnapshot(jianyingSyncState, {
+        job,
+        currentThreadId: pageThreadId,
+      });
+      renderJianyingSync();
+      if (isJobTerminal(job)) {
+        if (job.snapshot) publishJianyingSnapshot(job, job.snapshot);
+        return;
+      }
+      if (!jianyingSyncState.inFlight) return;
+      scheduleJianyingPoll(jobId, seq, 0);
+    }
+
+    btnSyncJianyingContent.addEventListener("click", async () => {
+      const threadId = pageThreadId;
+      const started = beginSync(jianyingSyncState, threadId);
+      if (!started.shouldFetch) return;
+      jianyingSyncState = started.state;
+      const seq = ++jianyingPollSeq;
+      stopJianyingPoll();
+      renderJianyingSync();
+      try {
+        const job = await postJson(CONSOLE_API_PATHS.refreshJianyingContent, buildSyncPayload(threadId));
+        if (seq !== jianyingPollSeq) return;
+        if (!job || !job.job_id) {
+          jianyingSyncState = applySyncFailure(jianyingSyncState, { status: 0, detail: "响应格式异常" });
+          renderJianyingSync();
+          return;
+        }
+        jianyingSyncState = applyRefreshStarted(jianyingSyncState, { job });
+        renderJianyingSync();
+        if (isJobTerminal(job)) {
+          jianyingSyncState = applyJobSnapshot(jianyingSyncState, {
+            job,
+            currentThreadId: pageThreadId,
+          });
+          renderJianyingSync();
+          if (job.snapshot) publishJianyingSnapshot(job, job.snapshot);
+          return;
+        }
+        scheduleJianyingPoll(job.job_id, seq, 0);
+      } catch (err) {
+        if (seq !== jianyingPollSeq) return;
+        jianyingSyncState = applySyncFailure(jianyingSyncState, err);
+        renderJianyingSync();
+      }
+    });
+    renderJianyingSync();
+
+    // 页面初始化恢复最近一次计算作业:先做严格任务归属匹配,不匹配不接管/不轮询
+    (async () => {
+      const initSeq = jianyingPollSeq;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.refreshJianyingContentLatest, {
+          headers: { Accept: "application/json" },
+        });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (jianyingPollSeq !== initSeq) return;
+        const job = data && data.job;
+        if (!job || !job.job_id) return;
+        if (!threadIdsMatch(job.thread_id, pageThreadId)) {
+          jianyingSyncState = {
+            ...jianyingSyncState,
+            staleNotice: staleLatestNotice("计算", job.thread_id),
+          };
+          renderJianyingSync();
+          return;
+        }
+        const seq = ++jianyingPollSeq;
+        jianyingSyncState = restoreJobState(jianyingSyncState, {
+          job,
+          currentThreadId: pageThreadId,
+        });
+        renderJianyingSync();
+        if (isJobTerminal(job) && job.snapshot) publishJianyingSnapshot(job, job.snapshot);
+        if (!isJobTerminal(job) && jianyingSyncState.inFlight) {
+          scheduleJianyingPoll(job.job_id, seq, 0);
+        }
+      } catch (e) { /* 恢复失败保持空闲态,不阻塞页面 */ }
+    })();
+
+    // ------------------------------------------------------------------
+    // 第17期:背景音乐收割(操作栏按钮 + 状态面板;独立轮询)
+    // ------------------------------------------------------------------
+    function saveBgmJobId(jobId) {
+      try { if (jobId) localStorage.setItem(BGM_JOB_STORAGE_KEY, jobId); } catch (e) {}
+    }
+    function clearSavedBgmJob() {
+      try { localStorage.removeItem(BGM_JOB_STORAGE_KEY); } catch (e) {}
+    }
+    function renderBgmKeywordTable(table, addedKeywords, addedThemeKeywords) {
+      bgmKeywordList.innerHTML = "";
+      const tags = table && Array.isArray(table.tags) ? table.tags : [];
+      const addedNames = Array.isArray(addedKeywords) ? addedKeywords : [];
+      const addedThemes = Array.isArray(addedThemeKeywords) ? addedThemeKeywords : [];
+      const addedSet = new Set(
+        [...addedNames, ...addedThemes].map((x) => String(x).toLowerCase())
+      );
+      if (!tags.length) {
+        const empty = document.createElement("div");
+        empty.className = "hint";
+        empty.textContent = "暂无关键词数据";
+        bgmKeywordList.appendChild(empty);
+      }
+      for (const tag of tags) {
+        const row = document.createElement("div");
+        row.className = "bgm-kw-row";
+        const label = document.createElement("span");
+        label.className = "bgm-kw-tag";
+        label.textContent = `${tag.label || tag.tag || ""}：`;
+        row.appendChild(label);
+        const kws = Array.isArray(tag.keywords) ? tag.keywords : [];
+        for (const kw of kws) {
+          const chip = document.createElement("span");
+          const text = String(kw);
+          chip.className = "bgm-kw-chip" + (addedSet.has(text.toLowerCase()) ? " is-new" : "");
+          chip.textContent = text;
+          row.appendChild(chip);
+        }
+        bgmKeywordList.appendChild(row);
+      }
+      bgmKeywordMeta.textContent = table && table.total_keywords != null
+        ? `共 ${Number(table.total_keywords) || 0} 个关键词`
+        : "";
+      if (addedNames.length || addedThemes.length) {
+        const parts = [];
+        if (addedNames.length) parts.push(`本次新增曲名：${addedNames.join("、")}`);
+        if (addedThemes.length) parts.push(`本次新增主题关键词：${addedThemes.join("、")}`);
+        bgmKeywordAdded.hidden = false;
+        bgmKeywordAdded.textContent = parts.join("；");
+      } else {
+        bgmKeywordAdded.hidden = true;
+        bgmKeywordAdded.textContent = "";
+      }
+    }
+
+    function renderBgmHarvest() {
+      const view = getBgmHarvestPanelView(bgmHarvestState);
+      const jobResult = bgmHarvestState.job && bgmHarvestState.job.result
+        ? bgmHarvestState.job.result
+        : null;
+      if (jobResult && jobResult.keyword_table) {
+        renderBgmKeywordTable(
+          jobResult.keyword_table,
+          jobResult.added_keywords || [],
+          jobResult.added_theme_keywords || [],
+        );
+      }
+      if (view.keywordStatusText) {
+        bgmKeywordStatus.hidden = false;
+        bgmKeywordStatus.textContent = view.keywordStatusText;
+      } else {
+        bgmKeywordStatus.hidden = true;
+        bgmKeywordStatus.textContent = "";
+      }
+      const button = getBgmHarvestButtonView(bgmHarvestState);
+      btnHarvestBgm.disabled = button.disabled;
+      btnHarvestBgm.textContent = button.label;
+      btnHarvestBgm.setAttribute("aria-busy", button.busy ? "true" : "false");
+      bgmHarvestPanel.dataset.active = view.active ? "true" : "false";
+      bgmHarvestBadge.textContent = view.badgeLabel;
+      bgmHarvestBadge.className = "st" + (view.badgeClass ? ` ${view.badgeClass}` : "");
+      bgmHarvestStage.textContent = view.stageLabel || "";
+      if (view.active) {
+        bgmHarvestProgress.hidden = false;
+        bgmHarvestProgress.setAttribute("aria-valuenow", String(view.percent));
+        bgmHarvestProgress.setAttribute("aria-valuetext", view.progressText || view.badgeLabel);
+        bgmHarvestProgress.setAttribute("aria-busy", view.busy ? "true" : "false");
+        bgmHarvestBar.style.width = `${view.percent}%`;
+        bgmHarvestBar.className = "bgm-bar" + (view.badgeClass ? ` ${view.badgeClass}` : "");
+        bgmHarvestCurrent.hidden = !view.currentText;
+        bgmHarvestCurrent.textContent = view.currentText ? `当前状态：${view.currentText}` : "";
+        bgmHarvestCounts.hidden = !view.countsText;
+        bgmHarvestCounts.textContent = view.countsText || "";
+        bgmHarvestIssues.hidden = !view.issues.length;
+        bgmHarvestIssues.innerHTML = "";
+        for (const item of view.issues) {
+          const li = document.createElement("li");
+          li.className = `bgm-issue-${item.level}`;
+          li.textContent = `[${item.levelLabel}] ${item.message}`;
+          bgmHarvestIssues.appendChild(li);
+        }
+        if (view.issuesTruncated) {
+          const li = document.createElement("li");
+          li.className = "bgm-issue-info";
+          li.textContent = `异常提示过多，仅展示前 ${view.issues.length} 条（共 ${view.issuesTotal} 条）`;
+          bgmHarvestIssues.appendChild(li);
+        }
+        bgmHarvestResult.hidden = !view.resultSummary;
+        bgmHarvestResult.textContent = view.resultSummary ? `最终结果：${view.resultSummary}` : "";
+      } else {
+        bgmHarvestProgress.hidden = true;
+        bgmHarvestCurrent.hidden = true;
+        bgmHarvestCurrent.textContent = "";
+        bgmHarvestCounts.hidden = true;
+        bgmHarvestCounts.textContent = "";
+        bgmHarvestIssues.hidden = true;
+        bgmHarvestIssues.innerHTML = "";
+        bgmHarvestResult.hidden = true;
+        bgmHarvestResult.textContent = "";
+      }
+      bgmHarvestHint.hidden = !view.hintText;
+      bgmHarvestHint.textContent = view.hintText || "";
+    }
+
+    function stopBgmPoll() {
+      if (bgmPollTimer) {
+        clearTimeout(bgmPollTimer);
+        bgmPollTimer = null;
+      }
+      if (bgmPollController) {
+        const controller = bgmPollController;
+        bgmPollController = null;
+        try { controller.abort(); } catch (e) {}
+      }
+    }
+
+    function scheduleBgmPoll(seq) {
+      if (bgmPollTimer) {
+        clearTimeout(bgmPollTimer);
+        bgmPollTimer = null;
+      }
+      if (seq !== bgmPollSeq) return;
+      if (!shouldSchedulePoll(bgmHarvestState)) return;
+      const hidden = document.visibilityState === "hidden";
+      const delay = getPollDelayMs(bgmHarvestState, { hidden });
+      bgmPollTimer = setTimeout(() => { pollBgmJob(seq); }, delay);
+    }
+
+    async function pollBgmJob(seq) {
+      bgmPollTimer = null;
+      if (seq !== bgmPollSeq) return;
+      if (!shouldSchedulePoll(bgmHarvestState)) return;
+      const jobId = bgmHarvestState.jobId;
+      if (!jobId) return;
+      bgmHarvestState = markPollStarted(bgmHarvestState);
+      renderBgmHarvest();
+      const controller = new AbortController();
+      bgmPollController = controller;
+      let data = null;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.harvestBgmStatus(jobId), {
+          headers: { Accept: "application/json" }, cache: "no-store", signal: controller.signal,
+        });
+        data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          if (seq !== bgmPollSeq) return;
+          bgmHarvestState = applyPollError(bgmHarvestState, {
+            status: r.status, detail: String((data && data.detail) || r.statusText || ""),
+          });
+          if (!bgmHarvestState.jobId) {
+            stopBgmPoll();
+            clearSavedBgmJob();
+            renderBgmHarvest();
+            return;
+          }
+          renderBgmHarvest();
+          scheduleBgmPoll(seq);
+          return;
+        }
+      } catch (err) {
+        if (controller.signal.aborted) return;
+        if (seq !== bgmPollSeq) return;
+        bgmHarvestState = applyPollError(bgmHarvestState, {
+          status: 0, detail: String((err && err.message) || ""),
+        });
+        renderBgmHarvest();
+        scheduleBgmPoll(seq);
+        return;
+      } finally {
+        if (bgmPollController === controller) bgmPollController = null;
+      }
+      if (seq !== bgmPollSeq) return;
+      if (!data || !data.job || !data.job.job_id) {
+        bgmHarvestState = applyHarvestFailure(bgmHarvestState, { status: 0, detail: "响应格式异常" });
+        clearSavedBgmJob();
+        renderBgmHarvest();
+        return;
+      }
+      bgmHarvestState = applyBgmJobSnapshot(bgmHarvestState, { job: data.job });
+      if (isHarvestBusy(bgmHarvestState)) saveBgmJobId(bgmHarvestState.jobId);
+      else clearSavedBgmJob();
+      renderBgmHarvest();
+      if (shouldSchedulePoll(bgmHarvestState)) scheduleBgmPoll(seq);
+    }
+
+    btnHarvestBgm.addEventListener("click", async () => {
+      const started = beginHarvest(bgmHarvestState);
+      if (!started.shouldFetch) return;
+      bgmHarvestState = started.state;
+      const seq = ++bgmPollSeq;
+      stopBgmPoll();
+      renderBgmHarvest();
+      try {
+        const resp = await postJson(CONSOLE_API_PATHS.harvestBgm, {});
+        if (seq !== bgmPollSeq) return;
+        if (!resp || !resp.job_id) {
+          bgmHarvestState = applyHarvestFailure(bgmHarvestState, { status: 0, detail: "响应格式异常" });
+          renderBgmHarvest();
+          return;
+        }
+        bgmHarvestState = applyHarvestStarted(bgmHarvestState, resp);
+        saveBgmJobId(bgmHarvestState.jobId);
+        renderBgmHarvest();
+        if (shouldSchedulePoll(bgmHarvestState)) scheduleBgmPoll(seq);
+      } catch (err) {
+        if (seq !== bgmPollSeq) return;
+        bgmHarvestState = applyHarvestFailure(bgmHarvestState, err);
+        renderBgmHarvest();
+      }
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        if (bgmPollTimer) {
+          clearTimeout(bgmPollTimer);
+          bgmPollTimer = null;
+        }
+        scheduleBgmPoll(bgmPollSeq);
+        return;
+      }
+      if (bgmPollTimer) {
+        clearTimeout(bgmPollTimer);
+        bgmPollTimer = null;
+      }
+      if (shouldSchedulePoll(bgmHarvestState)) pollBgmJob(bgmPollSeq);
+    });
+
+    function cleanupBgmPolling() {
+      bgmPollSeq += 1;
+      stopBgmPoll();
+    }
+    window.addEventListener("pagehide", cleanupBgmPolling);
+    window.addEventListener("beforeunload", cleanupBgmPolling);
+
+    renderBgmHarvest();
+
+    // 页面初始化恢复最近一次 BGM 收割作业(全局作业,不按任务过滤)
+    (async () => {
+      const initSeq = bgmPollSeq;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.harvestBgmLatest, {
+          headers: { Accept: "application/json" }, cache: "no-store",
+        });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (bgmPollSeq !== initSeq) return;
+        const job = data && data.job ? data.job : null;
+        bgmHarvestState = restoreFromLatest(bgmHarvestState, { job });
+        if (isHarvestBusy(bgmHarvestState)) saveBgmJobId(bgmHarvestState.jobId);
+        else clearSavedBgmJob();
+        renderBgmHarvest();
+        if (shouldSchedulePoll(bgmHarvestState)) scheduleBgmPoll(++bgmPollSeq);
+      } catch (e) { /* 恢复失败保持空闲态,不阻塞页面 */ }
+    })();
+
+    // 第18期:初始化维护关键词表(收割完成后由 job.result.keyword_table 立即刷新)
+    (async () => {
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.harvestBgmKeywords, {
+          headers: { Accept: "application/json" }, cache: "no-store",
+        });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (data && data.keyword_table) renderBgmKeywordTable(data.keyword_table, []);
+      } catch (e) { /* 读取失败保持空表,不阻塞页面 */ }
+    })();
+
+    // ------------------------------------------------------------------
+    // 第18期:当前草稿资源归档(显式写项目 resource/;独立作业/轮询)
+    // ------------------------------------------------------------------
+    const ARCHIVE_NO_THREAD_HINT =
+      "当前未选择任务：归档当前草稿资源需要先从 Workflow Monitor 选择或订阅任务。";
+
+    function renderArchivePanel() {
+      const view = getArchivePanelView(archiveState);
+      const btnView = getArchiveButtonView(archiveState);
+      const statusView = getArchiveStatusView(archiveState);
+      btnArchiveJianyingResources.disabled = btnView.disabled || !pageThreadId;
+      btnArchiveJianyingResources.textContent = btnView.label;
+      jianyingArchiveStatus.textContent = statusView.text;
+      jianyingArchiveStatus.setAttribute("aria-busy", statusView.busy ? "true" : "false");
+      jianyingArchiveStatus.className = statusView.className || "";
+      jyArchiveBadge.textContent = view.badgeLabel;
+      jyArchiveBadge.className = "st" + (view.badgeClass ? ` ${view.badgeClass}` : "");
+      jyArchiveStage.textContent = view.stageLabel || "";
+      if (view.active) {
+        jyArchiveProgress.hidden = false;
+        jyArchiveProgress.setAttribute("aria-valuenow", String(view.percent));
+        jyArchiveProgress.setAttribute("aria-valuetext", view.progressText || view.badgeLabel);
+        jyArchiveBar.style.width = `${view.percent}%`;
+        jyArchiveBar.className = "jy-bar" + (view.badgeClass ? ` ${view.badgeClass}` : "");
+        jyArchiveCurrent.hidden = !view.currentText;
+        jyArchiveCurrent.textContent = view.currentText ? `当前状态：${view.currentText}` : "";
+        jyArchiveCounts.hidden = !view.countsText;
+        jyArchiveCounts.textContent = view.countsText;
+        jyArchiveIssues.hidden = !view.showIssues;
+        jyArchiveIssues.innerHTML = view.issues.length
+          ? view.issues.map((it) =>
+            `<li class="jy-issue-${it.level}">[${escapeHtml(it.levelLabel)}] ${escapeHtml(it.message)}</li>`
+          ).join("")
+          : "";
+        jyArchiveResult.hidden = !view.showResult;
+        jyArchiveResult.textContent = view.showResult ? `最终结果：${view.resultSummary}` : "";
+      } else {
+        jyArchiveProgress.hidden = true;
+        jyArchiveCurrent.hidden = true;
+        jyArchiveCurrent.textContent = "";
+        jyArchiveCounts.hidden = true;
+        jyArchiveCounts.textContent = "";
+        jyArchiveIssues.hidden = true;
+        jyArchiveIssues.innerHTML = "";
+        jyArchiveResult.hidden = true;
+        jyArchiveResult.textContent = "";
+      }
+      jyArchiveHint.hidden = view.active && !view.staleNotice;
+      jyArchiveHint.textContent = view.staleNotice
+        || (!pageThreadId ? ARCHIVE_NO_THREAD_HINT : view.hintText);
+    }
+
+    function stopArchivePoll() {
+      if (archivePollTimer) {
+        clearTimeout(archivePollTimer);
+        archivePollTimer = null;
+      }
+    }
+
+    function scheduleArchivePoll(jobId, seq, attempt) {
+      stopArchivePoll();
+      if (!jobId || seq !== archivePollSeq) return;
+      archivePollTimer = setTimeout(
+        () => pollArchiveJob(jobId, seq, attempt),
+        attempt > 0 ? 1500 : JIANYING_ARCHIVE_POLL_MS,
+      );
+    }
+
+    async function pollArchiveJob(jobId, seq, attempt) {
+      archivePollTimer = null;
+      if (seq !== archivePollSeq) return;
+      let data = null;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.archiveJianyingResourcesStatus(jobId), {
+          headers: { Accept: "application/json" }, cache: "no-store",
+        });
+        data = await r.json().catch(() => ({}));
+        if (!r.ok) {
+          if (r.status === 404) {
+            if (seq !== archivePollSeq) return;
+            archiveState = applyArchiveFailure(archiveState, {
+              status: 404,
+              detail: "归档状态已丢失（服务可能已重启），请重新点击",
+            });
+            renderArchivePanel();
+            return;
+          }
+          throw { status: r.status, detail: String((data && data.detail) || r.statusText || "") };
+        }
+      } catch (err) {
+        if (seq !== archivePollSeq) return;
+        if (attempt + 1 >= 3) {
+          archiveState = applyArchiveFailure(archiveState, err);
+          renderArchivePanel();
+          return;
+        }
+        archiveState = {
+          ...archiveState,
+          pollNotice: "进度查询失败，正在重试…",
+          statusText: "进度查询失败，正在重试…",
+        };
+        renderArchivePanel();
+        scheduleArchivePoll(jobId, seq, attempt + 1);
+        return;
+      }
+      if (seq !== archivePollSeq) return;
+      const job = data && data.job_id ? data : null;
+      if (!job) {
+        archiveState = applyArchiveFailure(archiveState, { status: 0, detail: "响应格式异常" });
+        renderArchivePanel();
+        return;
+      }
+      archiveState = applyArchiveJobSnapshot(archiveState, { job });
+      renderArchivePanel();
+      if (isArchiveJobTerminal(job)) return;
+      if (!archiveState.inFlight) return;
+      scheduleArchivePoll(jobId, seq, 0);
+    }
+
+    btnArchiveJianyingResources.addEventListener("click", async () => {
+      if (!pageThreadId) {
+        archiveState = { ...archiveState, staleNotice: ARCHIVE_NO_THREAD_HINT };
+        renderArchivePanel();
+        return;
+      }
+      const started = beginArchive(archiveState, pageThreadId);
+      if (!started.shouldFetch) {
+        archiveState = started.state;
+        renderArchivePanel();
+        return;
+      }
+      archiveState = started.state;
+      const seq = ++archivePollSeq;
+      stopArchivePoll();
+      renderArchivePanel();
+      try {
+        const job = await postJson(
+          CONSOLE_API_PATHS.archiveJianyingResources,
+          buildArchivePayload(pageThreadId),
+        );
+        if (seq !== archivePollSeq) return;
+        archiveState = applyArchiveStarted(archiveState, { job });
+        renderArchivePanel();
+        if (isArchiveJobTerminal(job)) {
+          archiveState = applyArchiveJobSnapshot(archiveState, { job });
+          renderArchivePanel();
+          return;
+        }
+        scheduleArchivePoll(job.job_id, seq, 0);
+      } catch (err) {
+        if (seq !== archivePollSeq) return;
+        archiveState = applyArchiveFailure(archiveState, err);
+        renderArchivePanel();
+      }
+    });
+
+    function cleanupArchivePolling() {
+      archivePollSeq += 1;
+      stopArchivePoll();
+    }
+    window.addEventListener("pagehide", cleanupArchivePolling);
+    window.addEventListener("beforeunload", cleanupArchivePolling);
+
+    renderArchivePanel();
+
+    // 页面初始化恢复最近一次归档作业:必须页面任务非空且与作业严格匹配才接管
+    (async () => {
+      const initSeq = archivePollSeq;
+      try {
+        const r = await fetch(CONSOLE_API_PATHS.archiveJianyingResourcesLatest, {
+          headers: { Accept: "application/json" }, cache: "no-store",
+        });
+        if (!r.ok) return;
+        const data = await r.json();
+        if (archivePollSeq !== initSeq) return;
+        const job = data && data.job ? data.job : null;
+        if (!job || !job.job_id) return;
+        const jobThread = normalizeThreadId(job.thread_id);
+        if (!pageThreadId || !jobThread || jobThread !== pageThreadId) {
+          archiveState = {
+            ...archiveState,
+            staleNotice: staleLatestNotice("归档", job.thread_id),
+          };
+          renderArchivePanel();
+          return;
+        }
+        archiveState = restoreArchiveJob(archiveState, {
+          job,
+          currentThreadId: pageThreadId,
+        });
+        renderArchivePanel();
+        if (!isArchiveJobTerminal(job) && archiveState.inFlight) {
+          scheduleArchivePoll(job.job_id, ++archivePollSeq, 0);
+        }
+      } catch (e) { /* 恢复失败保持空闲态,不阻塞页面 */ }
+    })();
+  </script>
+</body>
+</html>

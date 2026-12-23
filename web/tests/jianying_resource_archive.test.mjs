@@ -27,6 +27,7 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = resolve(__dirname, "..");
 const MODULE_CODE = readFileSync(resolve(WEB_DIR, "static/jianying_resource_archive.mjs"), "utf8");
 const MONITOR_HTML = readFileSync(resolve(WEB_DIR, "monitor.html"), "utf8");
+const RESOURCE_PAGE_HTML = readFileSync(resolve(WEB_DIR, "static/jianying_resource_update.html"), "utf8");
 const TID = "console-3a7d66ab5c63";
 
 function runningJob(overrides = {}) {
@@ -154,6 +155,79 @@ test("点击归档:立即禁用、请求体仅含 thread_id、运行/完成/部�
   assert.equal(getArchiveButtonView(failed).disabled, false);
 });
 
+test("新 completion 字段:complete+普通提示显示已完成（有提示）,不再误判部分成功", () => {
+  const hintIssue = {
+    code: "duplicate_ref_in_segment",
+    kind: "flower",
+    effect_id: "7407340226189757733",
+    md5: "",
+    message: "同段存在重复引用",
+    severity: "info",
+    blocks_completion: false,
+    source_scope: "draft",
+  };
+  const hintJob = completedJob({
+    status: "completed_with_warnings",
+    completion: "complete",
+    has_warnings: true,
+    blocking_issue_count: 0,
+    issues: [hintIssue],
+    result: {
+      ...completedJob().result,
+      status: "completed_with_warnings",
+      completion: "complete",
+      has_warnings: true,
+      blocking_issue_count: 0,
+      issues: [hintIssue],
+    },
+  });
+  const started = applyArchiveStarted(beginArchive(createArchiveState(), TID).state, {
+    job: runningJob(),
+  });
+  const state = applyArchiveJobSnapshot(started, { job: hintJob });
+  assert.equal(state.phase, ARCHIVE_PHASE.SUCCESS);
+  const view = getArchivePanelView(state);
+  assert.equal(view.completion, "complete");
+  assert.equal(view.hasWarnings, true);
+  assert.equal(view.blockingIssueCount, 0);
+  assert.equal(view.badgeLabel, "已完成（有提示）");
+  assert.equal(view.badgeClass, "jy-ok");
+  assert.equal(view.issues.length, 1);
+  assert.equal(view.issues[0].severity, "info");
+  assert.equal(view.issues[0].levelLabel, "提示");
+  assert.match(view.resultSummary, /资源包已归档（有提示）/);
+
+  // completion=partial(source_missing) 仍展示部分成功,且 severity 映射为警告/错误
+  const partialJob = completedJob({
+    status: "completed_with_warnings",
+    completion: "partial",
+    has_warnings: true,
+    blocking_issue_count: 1,
+    issues: [{
+      code: "source_missing", message: "资源缓存目录不存在，已跳过",
+      severity: "warning", blocks_completion: true, source_scope: "resource",
+    }],
+    result: {
+      ...completedJob().result,
+      skipped: 1,
+      completion: "partial",
+      has_warnings: true,
+      blocking_issue_count: 1,
+      issues: [{
+        code: "source_missing", message: "资源缓存目录不存在，已跳过",
+        severity: "warning", blocks_completion: true, source_scope: "resource",
+      }],
+    },
+  });
+  const partialState = applyArchiveJobSnapshot(started, { job: partialJob });
+  assert.equal(partialState.phase, ARCHIVE_PHASE.PARTIAL);
+  const partialView = getArchivePanelView(partialState);
+  assert.equal(partialView.badgeLabel, "部分成功");
+  assert.equal(partialView.completion, "partial");
+  assert.equal(partialView.issues[0].level, "warning");
+  assert.equal(partialView.issues[0].levelLabel, "警告");
+});
+
 test("错误归一化与轮询终止判断", () => {
   assert.equal(normalizeArchiveError({ status: 404 }).detail, "任务不存在");
   assert.equal(normalizeArchiveError({ status: 409 }).detail, "已有归档写入任务正在进行，请稍后重试");
@@ -181,26 +255,67 @@ test("restoreArchiveJob:运行中恢复轮询;任务不匹配时给出提示且�
   assert.equal(staleView.hintText, ARCHIVE_HINT_TEXT);
 });
 
-test("API 路径与 Monitor 静态契约:按钮/面板在 #left 内且独立轮询", () => {
+test("API 路径与资源更新页静态契约:归档按钮/状态/面板已迁移且独立轮询", () => {
   assert.equal(CONSOLE_API_PATHS.archiveJianyingResources, "/api/console/jianying-content/archive");
   assert.equal(CONSOLE_API_PATHS.archiveJianyingResourcesLatest, "/api/console/jianying-content/archive/latest");
   assert.equal(CONSOLE_API_PATHS.archiveJianyingResourcesStatus("job-1"), "/api/console/jianying-content/archive/job-1");
   assert.equal(JIANYING_ARCHIVE_POLL_MS > 0, true);
 
-  assert.match(MONITOR_HTML, /id="btnArchiveJianyingResources"[^>]*>归档当前草稿资源<\/button>/);
-  assert.match(MONITOR_HTML, /id="btnArchiveJianyingResources"[^>]*title="[^"]*resource\/[^"]*"/);
-  const left = MONITOR_HTML.indexOf('<div id="left">');
-  const compute = MONITOR_HTML.indexOf('<section id="jyComputePanel"');
-  const archive = MONITOR_HTML.indexOf('<section id="jyArchivePanel"');
-  const nodes = MONITOR_HTML.indexOf('id="nodes"');
-  assert.ok(left > 0 && compute > left && archive > compute && nodes > archive);
-  for (const id of ["jyArchiveBadge", "jyArchiveProgress", "jyArchiveBar", "jyArchiveCurrent", "jyArchiveCounts", "jyArchiveIssues", "jyArchiveResult", "jyArchiveHint"]) {
-    assert.match(MONITOR_HTML, new RegExp(`id="${id}"`));
+  const page = RESOURCE_PAGE_HTML;
+  assert.match(page, /id="btnArchiveJianyingResources"(?=[^>]*title="[^"]*resource\/[^"]*")[^>]*>归档当前草稿资源<\/button>/);
+  assert.match(page, /<span id="jianyingArchiveStatus" role="status" aria-live="polite" aria-busy="false">/);
+  const compute = page.indexOf('<section id="jyComputePanel"');
+  const archive = page.indexOf('<section id="jyArchivePanel"');
+  assert.ok(compute > 0 && archive > compute);
+  for (const id of [
+    "jyArchiveBadge", "jyArchiveStage", "jyArchiveProgress", "jyArchiveBar",
+    "jyArchiveCurrent", "jyArchiveCounts", "jyArchiveIssues", "jyArchiveResult", "jyArchiveHint",
+  ]) {
+    assert.match(page, new RegExp(`id="${id}"`));
   }
-  assert.match(MONITOR_HTML, /CONSOLE_API_PATHS\.archiveJianyingResourcesStatus/);
-  assert.match(MONITOR_HTML, /CONSOLE_API_PATHS\.archiveJianyingResourcesLatest/);
+  assert.match(page, /#jyArchivePanel\{[^}]*flex:0 0 auto;[^}]*max-height:220px;[^}]*overflow:auto;/);
+  assert.match(page, /#jianyingArchiveStatus\.jy-syncing\{ color:var\(--chip-run-text\); \}/);
+  assert.match(page, /#jianyingArchiveStatus\.jy-success\{ color:var\(--chip-done-text\); \}/);
+  assert.match(page, /#jianyingArchiveStatus\.jy-partial\{ color:var\(--chip-wait-text\); \}/);
+  assert.match(page, /#jianyingArchiveStatus\.jy-error\{ color:var\(--err-text\); \}/);
+  assert.match(page, /CONSOLE_API_PATHS\.archiveJianyingResourcesStatus/);
+  assert.match(page, /CONSOLE_API_PATHS\.archiveJianyingResourcesLatest/);
+
+  // 原页不再包含归档按钮/状态/面板
+  for (const id of ["btnArchiveJianyingResources", "jianyingArchiveStatus", "jyArchivePanel", "jyArchiveBadge"]) {
+    assert.ok(!MONITOR_HTML.includes(`id="${id}"`), `monitor.html 不应再包含归档 ID: ${id}`);
+  }
   assert.doesNotMatch(MODULE_CODE, /\bEventSource\b/);
   assert.doesNotMatch(MODULE_CODE, /\blocation\.reload\b/);
   assert.doesNotMatch(MODULE_CODE, /\bfetch\s*\(/);
   assert.doesNotMatch(MODULE_CODE, /\bdocument\b/);
+});
+
+test("资源更新页:归档无 thread_id 禁用/不提交,latest 不匹配不接管", () => {
+  const page = RESOURCE_PAGE_HTML;
+  assert.match(page, /btnArchiveJianyingResources\.disabled = btnView\.disabled \|\| !pageThreadId;/);
+  assert.match(page, /ARCHIVE_NO_THREAD_HINT/);
+  assert.match(page, /当前未选择任务：归档当前草稿资源需要先从 Workflow Monitor 选择或订阅任务。/);
+
+  // 点击处理先拦截空 thread,再调用 beginArchive/postJson
+  const clickStart = page.indexOf('btnArchiveJianyingResources.addEventListener("click"');
+  const clickEnd = page.indexOf("function cleanupArchivePolling", clickStart);
+  assert.ok(clickStart > 0 && clickEnd > clickStart);
+  const clickBlock = page.slice(clickStart, clickEnd);
+  const guardIdx = clickBlock.indexOf("if (!pageThreadId)");
+  const beginIdx = clickBlock.indexOf("beginArchive(archiveState, pageThreadId)");
+  const postIdx = clickBlock.indexOf("postJson(");
+  assert.ok(guardIdx > 0 && beginIdx > guardIdx && postIdx > beginIdx);
+  assert.match(clickBlock, /buildArchivePayload\(pageThreadId\)/);
+
+  // 初始化 latest:页面 thread 或 job thread 为空/不相等时不恢复
+  const initStart = page.indexOf("页面初始化恢复最近一次归档作业");
+  const initEnd = page.indexOf("</script>", initStart);
+  assert.ok(initStart > 0 && initEnd > initStart);
+  const initBlock = page.slice(initStart, initEnd);
+  const guard = initBlock.indexOf("if (!pageThreadId || !jobThread || jobThread !== pageThreadId)");
+  const restore = initBlock.indexOf("restoreArchiveJob(");
+  assert.ok(guard > 0 && restore > guard);
+  assert.match(initBlock, /staleLatestNotice\("归档", job\.thread_id\)/);
+  assert.match(page, /最近一次作业属于其他任务/);
 });

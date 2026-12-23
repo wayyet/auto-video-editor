@@ -22,6 +22,7 @@ import {
   getBgmHarvestPanelView,
   getPollDelayMs,
   isHarvestBusy,
+  isKeywordUpdatePending,
   markPollStarted,
   nextPollDelayMs,
   restoreFromLatest,
@@ -401,4 +402,123 @@ test("纯逻辑模块:无浏览器全局对象/网络请求/事件源/外部 imp
   assert.equal(formatBytes(49454609), "47.2 MB");
   assert.equal(formatBytes(0), "0 B");
   assert.equal(formatBytes(-5), "0 B");
+});
+
+// ---------------------------------------------------------------------------
+// 第18期:关键词维护子状态独立、终态后继续轮询、安全渲染契约
+// ---------------------------------------------------------------------------
+test("关键词子状态 pending/running:job 终态后仍继续轮询,完成后停止", () => {
+  const pendingJob = terminalSnapshot("completed", {
+    result: {
+      new_files: [],
+      new_files_truncated: false,
+      new_files_total: 0,
+      added_keywords: [],
+      added_theme_keywords: [],
+      keyword_themes: [],
+      keyword_table: { tags: [], total_keywords: 0 },
+      keyword_update_status: "pending",
+      keyword_update_error: null,
+    },
+  });
+  assert.equal(isKeywordUpdatePending(pendingJob), true);
+  let state = applyJobSnapshot(startJob(createBgmHarvestState()), { job: pendingJob });
+  assert.equal(state.phase, BGM_HARVEST_PHASE.TERMINAL);
+  assert.equal(shouldSchedulePoll(state), true);
+  assert.equal(getBgmHarvestButtonView(state).disabled, false);
+  let view = getBgmHarvestPanelView(state);
+  assert.ok(view.resultSummary.includes("本次新增 8 首"), "BGM 终态摘要仍为成功");
+  assert.ok(view.keywordStatusText.includes("关键词维护"));
+  assert.ok(!view.keywordStatusText.includes("失败"));
+
+  const runningJob = terminalSnapshot("completed", {
+    result: { ...pendingJob.result, keyword_update_status: "running" },
+  });
+  state = applyJobSnapshot(state, { job: runningJob });
+  assert.equal(shouldSchedulePoll(state), true);
+  assert.ok(getBgmHarvestPanelView(state).keywordStatusText.includes("处理中"));
+
+  const completedJob = terminalSnapshot("completed", {
+    result: {
+      ...pendingJob.result,
+      added_keywords: ["新曲"],
+      added_theme_keywords: ["圣诞节", "Christmas"],
+      keyword_update_status: "completed",
+      keyword_update_error: null,
+    },
+  });
+  state = applyJobSnapshot(state, { job: completedJob });
+  assert.equal(state.phase, BGM_HARVEST_PHASE.TERMINAL);
+  assert.equal(shouldSchedulePoll(state), false);
+  view = getBgmHarvestPanelView(state);
+  assert.ok(view.keywordStatusText.includes("已完成"));
+  assert.ok(view.keywordStatusText.includes("2 个主题关键词"));
+  assert.equal(view.keywordStatusText.includes("undefined"), false);
+});
+
+test("关键词子状态 failed/skipped 不影响 BGM 成功摘要与轮询停止", () => {
+  for (const [kwStatus, expectText] of [
+    ["failed", "关键词维护失败"],
+    ["skipped", "关键词维护已跳过"],
+  ]) {
+    const job = terminalSnapshot("completed", {
+      result: {
+        new_files: [],
+        new_files_truncated: false,
+        new_files_total: 0,
+        keyword_update_status: kwStatus,
+        keyword_update_error: kwStatus === "failed" ? "write_failed" : null,
+      },
+    });
+    const state = applyJobSnapshot(startJob(createBgmHarvestState()), { job });
+    assert.equal(shouldSchedulePoll(state), false);
+    const view = getBgmHarvestPanelView(state);
+    assert.equal(view.status, "completed");
+    assert.ok(view.resultSummary.includes("本次新增 8 首"));
+    assert.ok(view.keywordStatusText.includes(expectText));
+  }
+});
+
+test("旧版终态快照(无 keyword_update_status)保持原行为:停止轮询且无关键词状态文案", () => {
+  const job = terminalSnapshot("completed");
+  const state = applyJobSnapshot(startJob(createBgmHarvestState()), { job });
+  assert.equal(shouldSchedulePoll(state), false);
+  assert.equal(getBgmHarvestPanelView(state).keywordStatusText, "");
+});
+
+test("restoreFromLatest:终态但关键词 pending 时恢复后继续轮询", () => {
+  const job = terminalSnapshot("completed", {
+    result: {
+      new_files: [],
+      new_files_truncated: false,
+      new_files_total: 0,
+      keyword_update_status: "pending",
+      keyword_update_error: null,
+    },
+  });
+  const state = restoreFromLatest(createBgmHarvestState(), { job });
+  assert.equal(state.phase, BGM_HARVEST_PHASE.TERMINAL);
+  assert.equal(shouldSchedulePoll(state), true);
+});
+
+test("前端静态契约:关键词状态节点存在、联动主题词且安全渲染(无 innerHTML 注入)", () => {
+  const html = readFileSync(
+    join(__dirname, "..", "static", "jianying_resource_update.html"),
+    "utf8",
+  );
+  assert.ok(html.includes('id="bgmKeywordPanel"'));
+  assert.ok(html.includes('id="bgmKeywordStatus"'));
+  assert.ok(html.includes('id="bgmKeywordAdded"'));
+  assert.ok(html.includes("added_theme_keywords"));
+  assert.ok(html.includes("view.keywordStatusText"));
+  assert.ok(html.includes("本次新增主题关键词"));
+  // 关键词 chip 使用 textContent 写入,不拼接 innerHTML
+  const fnStart = html.indexOf("function renderBgmKeywordTable");
+  assert.ok(fnStart > 0);
+  const fnEnd = html.indexOf("function renderBgmHarvest", fnStart);
+  assert.ok(fnEnd > fnStart);
+  const fnSource = html.slice(fnStart, fnEnd);
+  assert.ok(fnSource.includes("textContent"));
+  assert.equal(/innerHTML\s*\+?=/.test(fnSource.replace('bgmKeywordList.innerHTML = "";', "")), false);
+  assert.equal(/insertAdjacentHTML|outerHTML\s*=/.test(fnSource), false);
 });

@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import sys
 import threading
+import time
 import types
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -552,3 +553,425 @@ def test_harvest_updates_keyword_table_with_new_names_and_dedupes(monkeypatch, t
     assert body["ok"] is True
     tags3 = {t["tag"]: t["keywords"] for t in body["keyword_table"]["tags"]}
     assert "新曲" in tags3["harvested"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-23 第18期:主题关键词提炼 / 状态隔离 / 失败隔离 / DTO 透传
+# ---------------------------------------------------------------------------
+_CHRISTMAS_MERGED = [
+    {
+        "music_id": "id_xmas_1",
+        "name": "快乐圣诞节日气氛 Merry Christmas Instrumental",
+        "mood": ["happy", "festival"],
+        "genre": ["pop"],
+        "category_name": "search_audio",
+    },
+    {
+        "music_id": "id_xmas_2",
+        "name": "开心圣诞歌 Jingle Bells Happy Ukulele",
+        "mood": ["happy"],
+        "genre": [],
+        "category_name": "search_audio",
+    },
+    {
+        "music_id": "id_xmas_3",
+        "name": "热血摇滚圣诞 Christmas Rock Short 1",
+        "mood": [],
+        "genre": [],
+        "category_name": "search_audio",
+    },
+    {
+        "music_id": "id_xmas_4",
+        "name": "Christmas 圣诞",
+        "mood": [],
+        "genre": [],
+        "category_name": "search_audio",
+    },
+]
+
+
+class _ServiceFakeLLM:
+    def __init__(self, payload=None, *, block: bool = False):
+        self.payload = payload
+        self.block = block
+        self.calls = 0
+        self.release = threading.Event()
+
+    def chat(self, **kwargs):
+        self.calls += 1
+        if self.block:
+            self.release.wait(10)
+        return json.dumps(self.payload or {}, ensure_ascii=False)
+
+
+def test_completed_harvest_extracts_theme_keywords_from_new_ids_merged(monkeypatch, tmp_path):
+    table_path = tmp_path / "bgm_keyword_table.json"
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(table_path))
+    result = _ok_result(
+        new_files=[],
+        new_names=[],
+        new_ids=[item["music_id"] for item in _CHRISTMAS_MERGED],
+        merged=_CHRISTMAS_MERGED,
+    )
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+
+    resp = _post({}, headers=_auth_headers())
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    job = _wait_job(job_id, lambda j: j["status"] == "completed")
+    res = job["result"]
+    assert res["keyword_update_status"] == "completed"
+    assert res["keyword_update_error"] is None
+    assert "圣诞节" in res["added_theme_keywords"]
+    assert "Christmas" in res["added_theme_keywords"]
+    # 圣诞 已在 festival 分类中存在:不重复出现在主题新增词
+    assert "圣诞" not in res["added_theme_keywords"]
+    assert "快乐圣诞节日气氛 Merry Christmas Instrumental" in res["added_keywords"]
+    themes = {t["tag"]: t for t in res["keyword_themes"]}
+    assert themes["christmas"]["match_tag"] == "festival"
+    assert themes["christmas"]["label"] == "圣诞"
+    assert themes["christmas"]["source"] == "rule"
+    assert themes["christmas"]["evidence_count"] == 4
+    assert "rock" in themes
+    tags = {t["tag"]: t for t in res["keyword_table"]["tags"]}
+    assert tags["christmas"]["label"] == "圣诞"
+    assert set(tags["christmas"]["keywords"]) >= {"圣诞节", "圣诞快乐", "平安夜", "Christmas"}
+    assert "圣诞" in tags["festival"]["keywords"]
+    # 落盘持久的 labels 与关键词可被后续接口/重启读取
+    payload = json.loads(table_path.read_text(encoding="utf-8"))
+    assert payload["labels"]["christmas"] == "圣诞"
+    assert "圣诞节" in payload["keywords"]["christmas"]
+
+    snap = client.get(f"{PATH}/{job_id}")
+    assert snap.status_code == 200
+    pub_res = snap.json()["job"]["result"]
+    for key in (
+        "added_keywords",
+        "added_theme_keywords",
+        "keyword_themes",
+        "keyword_table",
+        "keyword_update_status",
+        "keyword_update_error",
+    ):
+        assert key in pub_res
+    assert "id_xmas_1" not in snap.text
+    assert "search_audio" not in snap.text
+
+
+def test_non_christmas_themes_generalize_new_year_and_summer(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(tmp_path / "kw.json"))
+    merged = [
+        {"music_id": "n1", "name": "新年快乐 贺岁", "mood": ["happy"], "genre": [], "category_name": "search_audio"},
+        {"music_id": "n2", "name": "元旦快乐 跨年", "mood": ["happy"], "genre": [], "category_name": "search_audio"},
+        {"music_id": "n3", "name": "夏日海滩 Summer Beach", "mood": ["fresh"], "genre": [], "category_name": "search_audio"},
+        {"music_id": "n4", "name": "Summer Vlog", "mood": ["fresh"], "genre": [], "category_name": "search_audio"},
+    ]
+    result = _ok_result(
+        new_files=[],
+        new_names=[],
+        new_ids=[item["music_id"] for item in merged],
+        merged=merged,
+    )
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    resp = _post({}, headers=_auth_headers())
+    job = _wait_job(resp.json()["job_id"], lambda j: j["status"] == "completed")
+    res = job["result"]
+    tags = {t["tag"]: t for t in res["keyword_table"]["tags"]}
+    theme_tags = {t["tag"] for t in res["keyword_themes"]}
+    assert "new_year" in tags and "new_year" in theme_tags
+    assert "summer" in tags and "summer" in theme_tags
+    assert tags["new_year"]["label"] == "新年"
+    assert tags["summer"]["label"] == "夏日"
+    assert res["added_theme_keywords"], "非圣诞主题也应能补充关键词"
+    assert any(kw in res["added_theme_keywords"] for kw in ("跨年", "过年", "New Year", "夏天", "summer"))
+    # 主题词不能重复写入已有 festival/fresh 分类
+    assert tags["new_year"]["keywords"].count("新年") == 0
+    assert "新年" in tags["festival"]["keywords"]
+
+
+def test_reharvest_updated_existing_tracks_backfills_theme_keywords(monkeypatch, tmp_path):
+    """旧曲目已收割过、再次点击仅「更新」时,仍应为本次命中的已有曲目补齐主题关键词。"""
+    table_path = tmp_path / "bgm_keyword_table.json"
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(table_path))
+    old_entry = {
+        "music_id": "old_not_in_draft",
+        "name": "毕业季青春 Graduation",
+        "mood": [],
+        "genre": [],
+        "category_name": "search_audio",
+    }
+    result = _ok_result(
+        counts={"new_tracks": 0, "updated_tracks": len(_CHRISTMAS_MERGED), "library_total": 5},
+        new_files=[],
+        new_names=[],
+        new_ids=[],
+        updated_ids=[item["music_id"] for item in _CHRISTMAS_MERGED],
+        merged=_CHRISTMAS_MERGED + [old_entry],
+    )
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    resp = _post({}, headers=_auth_headers())
+    job_id = resp.json()["job_id"]
+    job = _wait_job(
+        job_id,
+        lambda j: j["status"] == "completed"
+        and j["result"]["keyword_update_status"] in ("completed", "failed", "skipped"),
+    )
+    res = job["result"]
+    assert res["keyword_update_status"] == "completed"
+    assert res["added_keywords"] == []
+    assert "圣诞节" in res["added_theme_keywords"]
+    assert "Christmas" in res["added_theme_keywords"]
+    tags = {t["tag"]: t for t in res["keyword_table"]["tags"]}
+    assert tags["christmas"]["label"] == "圣诞"
+    assert {"圣诞节", "圣诞快乐", "平安夜", "Christmas"} <= set(tags["christmas"]["keywords"])
+    assert "rock" in tags
+    # 未出现在本次收割 updated_ids 中的旧曲目不参与提炼(不得扫描全库)
+    themes = {t["tag"] for t in res["keyword_themes"]}
+    assert "christmas" in themes
+    assert "graduation" not in themes
+    assert res["added_keywords"] == []
+
+    # 再次点击更新同一批:幂等,无新增主题词、无重复词
+    resp2 = _post({}, headers=_auth_headers())
+    job2 = _wait_job(
+        resp2.json()["job_id"],
+        lambda j: j["status"] == "completed"
+        and j["result"]["keyword_update_status"] in ("completed", "failed", "skipped"),
+    )
+    res2 = job2["result"]
+    assert res2["keyword_update_status"] == "completed"
+    assert res2["added_theme_keywords"] == []
+    tags2 = {t["tag"]: t for t in res2["keyword_table"]["tags"]}
+    assert tags2["christmas"]["keywords"].count("圣诞节") == 1
+
+
+def test_missing_names_but_valid_new_ids_still_extracts_theme(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(tmp_path / "kw.json"))
+    merged = [
+        {"music_id": "m1", "name": "圣诞节快乐", "mood": [], "genre": [], "category_name": "search_audio"},
+        {"music_id": "m2", "name": "Jingle Bells Happy", "mood": [], "genre": [], "category_name": "search_audio"},
+    ]
+    result = _ok_result(
+        new_files=[],
+        new_ids=["m1", "m2"],
+        merged=merged,
+    )
+    result.pop("new_names", None)
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    resp = _post({}, headers=_auth_headers())
+    job = _wait_job(resp.json()["job_id"], lambda j: j["status"] == "completed")
+    res = job["result"]
+    assert res["keyword_update_status"] == "completed"
+    assert res["added_keywords"] == ["圣诞节快乐", "Jingle Bells Happy"]
+    assert "christmas" in {t["tag"] for t in res["keyword_themes"]}
+    assert "圣诞节" in res["added_theme_keywords"]
+
+
+def test_partial_harvest_only_processes_confirmed_new_tracks(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(tmp_path / "kw.json"))
+    merged = _CHRISTMAS_MERGED + [
+        {"music_id": "old_1", "name": "旧曲圣诞快乐", "mood": [], "genre": [], "category_name": "search_audio"},
+    ]
+    result = _ok_result(
+        status="partial",
+        counts={
+            "drafts_total": 6, "drafts_ok": 5, "drafts_failed": 1,
+            "unique_tracks": 5, "new_tracks": 4, "failed_items": 1,
+        },
+        new_files=[],
+        new_names=[],
+        new_ids=[item["music_id"] for item in _CHRISTMAS_MERGED],
+        merged=merged,
+    )
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    resp = _post({}, headers=_auth_headers())
+    job = _wait_job(resp.json()["job_id"], lambda j: j["status"] == "partial")
+    res = job["result"]
+    assert job["status"] == "partial"
+    assert res["keyword_update_status"] == "completed"
+    assert "旧曲圣诞快乐" not in res["added_keywords"]
+    assert set(res["added_keywords"]) == {item["name"] for item in _CHRISTMAS_MERGED}
+    assert "christmas" in {t["tag"] for t in res["keyword_themes"]}
+
+
+def test_failed_harvest_never_updates_keywords_or_calls_llm(monkeypatch, tmp_path):
+    table_path = tmp_path / "kw.json"
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(table_path))
+    bgm_service.bgm_selector.merge_harvest_keywords(["已有曲"], [])
+    before = table_path.read_text(encoding="utf-8")
+    fake = _ServiceFakeLLM({"themes": []})
+    monkeypatch.setattr(bgm_service, "_keyword_llm_client", fake)
+    result = {
+        "status": "failed",
+        "counts": _base_counts(),
+        "issues": [],
+        "new_files": [],
+        "new_ids": ["id_xmas_1"],
+        "merged": _CHRISTMAS_MERGED[:1],
+        "stage_failed": "scanning_drafts",
+        "fatal_code": "fatal_draft_root_missing",
+    }
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    resp = _post({}, headers=_auth_headers())
+    job = _wait_job(resp.json()["job_id"], lambda j: j["status"] == "failed")
+    res = job["result"]
+    assert res["keyword_update_status"] == "skipped"
+    assert res["added_keywords"] == []
+    assert res["added_theme_keywords"] == []
+    assert table_path.read_text(encoding="utf-8") == before
+    assert fake.calls == 0
+
+
+def test_no_new_tracks_skips_keyword_update_and_writes_nothing(monkeypatch, tmp_path):
+    table_path = tmp_path / "kw.json"
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(table_path))
+    fake = _ServiceFakeLLM({"themes": []})
+    monkeypatch.setattr(bgm_service, "_keyword_llm_client", fake)
+    result = _ok_result(new_files=[], new_names=[], new_ids=[], merged=[])
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    resp = _post({}, headers=_auth_headers())
+    job = _wait_job(
+        resp.json()["job_id"],
+        lambda j: j["status"] == "completed"
+        and j["result"]["keyword_update_status"] in ("skipped", "completed", "failed"),
+    )
+    res = job["result"]
+    assert res["keyword_update_status"] == "skipped"
+    assert res["added_keywords"] == []
+    assert res["added_theme_keywords"] == []
+    assert fake.calls == 0
+    assert not table_path.exists()
+
+
+def test_keyword_write_failure_keeps_harvest_completed(monkeypatch, tmp_path):
+    table_path = tmp_path / "kw.json"
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(table_path))
+    bgm_service.bgm_selector.merge_harvest_keywords(["旧曲"], [])
+    before = table_path.read_text(encoding="utf-8")
+
+    def boom(target, payload):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(bgm_service.bgm_selector, "_atomic_write_json", boom)
+    result = _ok_result(
+        new_files=[],
+        new_names=[],
+        new_ids=[item["music_id"] for item in _CHRISTMAS_MERGED],
+        merged=_CHRISTMAS_MERGED,
+    )
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    resp = _post({}, headers=_auth_headers())
+    job = _wait_job(resp.json()["job_id"], lambda j: j["status"] == "completed")
+    res = job["result"]
+    assert job["status"] == "completed"
+    assert job["error"] is None
+    assert res["keyword_update_status"] == "failed"
+    assert res["keyword_update_error"] == "write_failed"
+    assert res["added_keywords"] == []
+    assert res["added_theme_keywords"] == []
+    assert table_path.read_text(encoding="utf-8") == before
+
+
+def test_keyword_llm_success_runs_in_background_and_updates_result(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(tmp_path / "kw.json"))
+    fake = _ServiceFakeLLM({
+        "themes": [{
+            "theme": "圣诞",
+            "tag": "christmas",
+            "label": "圣诞",
+            "match_tag": "festival",
+            "keywords": ["圣诞节", "平安夜", "节日气氛", "C:\\Users\\alice\\x.mp3"],
+        }]
+    })
+    monkeypatch.setattr(bgm_service, "_keyword_llm_client", fake)
+    result = _ok_result(
+        new_files=[],
+        new_names=[],
+        new_ids=[item["music_id"] for item in _CHRISTMAS_MERGED],
+        merged=_CHRISTMAS_MERGED,
+    )
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    resp = _post({}, headers=_auth_headers())
+    assert resp.status_code == 202
+    job_id = resp.json()["job_id"]
+    job = _wait_job(
+        job_id,
+        lambda j: j["status"] == "completed"
+        and j["result"]["keyword_update_status"] in ("completed", "failed"),
+    )
+    assert fake.calls == 1
+    res = job["result"]
+    assert res["keyword_update_status"] == "completed"
+    # 规则已覆盖 圣诞节/平安夜;LLM 额外合法词「节日气氛」(输入中有证据)合并进来,路径词被过滤
+    assert "节日气氛" in res["added_theme_keywords"]
+    assert all("alice" not in kw for kw in res["added_theme_keywords"])
+    themes = {t["tag"]: t for t in res["keyword_themes"]}
+    assert themes["christmas"]["source"] == "merged"
+    snap = client.get(f"{PATH}/{job_id}")
+    assert "alice" not in snap.text
+
+
+def test_llm_hang_does_not_block_bgm_harvest_terminal(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(tmp_path / "kw.json"))
+    blocking = _ServiceFakeLLM({"themes": []}, block=True)
+    monkeypatch.setattr(bgm_service, "_keyword_llm_client", blocking)
+    monkeypatch.setattr(bgm_service, "_keyword_llm_timeout_s", 3.0)
+    result = _ok_result(
+        new_files=[],
+        new_names=[],
+        new_ids=[item["music_id"] for item in _CHRISTMAS_MERGED],
+        merged=_CHRISTMAS_MERGED,
+    )
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    started = time.monotonic()
+    try:
+        resp = _post({}, headers=_auth_headers())
+        assert resp.status_code == 202
+        job_id = resp.json()["job_id"]
+        job = _wait_job(job_id, lambda j: j["status"] == "completed", timeout=2.0)
+        elapsed = time.monotonic() - started
+        assert elapsed < 1.5, "BGM 收割终态不得等待挂起的 LLM"
+        assert job["result"]["keyword_update_status"] in ("pending", "running")
+        # 运行中快照:独立子状态可见,且无敏感信息泄露
+        snap = client.get(f"{PATH}/{job_id}")
+        assert snap.status_code == 200
+        assert snap.json()["job"]["result"]["keyword_update_status"] in ("pending", "running")
+    finally:
+        blocking.release.set()
+    done = _wait_job(
+        job_id,
+        lambda j: j["result"]["keyword_update_status"] in ("completed", "failed", "skipped"),
+        timeout=3.0,
+    )
+    assert done["status"] == "completed"
+    assert done["result"]["keyword_update_status"] == "completed"
+    # 规则兜底仍产出主题词
+    assert "christmas" in {t["tag"] for t in done["result"]["keyword_themes"]}
+    assert "圣诞节" in done["result"]["added_theme_keywords"]
+
+
+def test_dto_truncates_keyword_lists_and_redacts_track_name_paths(monkeypatch, tmp_path):
+    monkeypatch.setenv("AVE_BGM_KEYWORD_TABLE_PATH", str(tmp_path / "kw.json"))
+    monkeypatch.setattr(bgm_service, "MAX_KEYWORDS_IN_DTO", 2)
+    result = _ok_result(
+        new_files=[],
+        new_names=[],
+        new_ids=["p1", "p2", "p3"],
+        merged=[
+            {"music_id": "p1", "name": "C:\\Users\\alice\\圣诞节快乐", "mood": [], "genre": [], "category_name": "search_audio"},
+            {"music_id": "p2", "name": "第二首", "mood": [], "genre": [], "category_name": "search_audio"},
+            {"music_id": "p3", "name": "第三首", "mood": [], "genre": [], "category_name": "search_audio"},
+        ],
+    )
+    monkeypatch.setattr(bgm_service, "_runner", _InstantRunner(result))
+    resp = _post({}, headers=_auth_headers())
+    job_id = resp.json()["job_id"]
+    _wait_job(job_id, lambda j: j["status"] == "completed")
+    snap = client.get(f"{PATH}/{job_id}")
+    assert snap.status_code == 200
+    assert "alice" not in snap.text
+    pub_res = snap.json()["job"]["result"]
+    assert len(pub_res["added_keywords"]) == 2
+    assert pub_res["added_keywords"][0] == "圣诞节快乐"
+    assert len(pub_res["added_theme_keywords"]) <= 2
+    assert pub_res["keyword_update_status"] == "completed"

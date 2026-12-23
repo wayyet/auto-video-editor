@@ -1329,3 +1329,266 @@ class TestComputeProgressAndDedupe:
             for i in view["issues"]
         )
         assert view["result_summary"].startswith("仅更新全局资源池")
+
+
+class TestPhase18MetricsOutroAndCacheAudit:
+    """第18期执行阶段1/2/4/5:计算视图 metrics、outro 审计与草稿关联统计。"""
+
+    def test_flower_metrics_and_compute_view_badges(self, env, monkeypatch):
+        leaf = env["flower_cache"] / FLOWER_EFFECT / FLOWER_MD5
+        leaf.mkdir(parents=True, exist_ok=True)
+        (leaf / "config.json").write_text(json.dumps({"version": "1.0"}), encoding="utf-8")
+        (leaf / "effect.json").write_text("{}", encoding="utf-8")
+        ready_sha = build_cache_manifest(env["flower_cache"], FLOWER_EFFECT, FLOWER_MD5)["manifest_sha256"]
+        _write_json(
+            env["templates"] / "text_flower_resource_library.json",
+            {
+                "flowers": [
+                    _flower_row("互动立体", FLOWER_EFFECT, FLOWER_MD5, manifest_sha=ready_sha),
+                    _flower_row(
+                        "缺失花字",
+                        "7500000000000000001",
+                        "a" * 32,
+                        manifest_sha="b" * 64,
+                    ),
+                ]
+            },
+        )
+        _make_task(env["outputs"], TID)
+        zh_dir = env["drafts"] / "zh"
+        _write_branch(
+            zh_dir,
+            _draft([{"text": "你好", "start_us": 0, "end_us": 1_000_000}]),
+            _spec(),
+        )
+        from web import console_service as cs
+
+        monkeypatch.setattr(
+            cs, "_fetch_checkpoint_values", lambda tid: {"draft_path": str(zh_dir)}
+        )
+        snap = svc.build_snapshot(TID)
+        view = svc.build_compute_view(snap)
+
+        metrics = view["metrics"]
+        assert metrics["text"]["total"] == 1
+        assert metrics["text"]["readable"] == 1
+        assert metrics["text"]["unreadable"] == 0
+        assert metrics["text"]["ambiguous"] == 0
+        assert metrics["text"]["structural_issue_count"] == 0
+
+        flowers = metrics["flowers"]
+        assert flowers["collection_status"] == "ok"
+        assert flowers["pool_total"] == 2
+        assert flowers["enabled"] == 2
+        assert flowers["verified"] == 2
+        assert flowers["cache_ready"] == 1
+        assert flowers["cache_missing"] == 1
+        assert flowers["verification_stale"] == 0
+        assert flowers["cache_unverified"] == 0
+        assert flowers["unsafe"] == 0
+        assert flowers["availability_status"] == "partial"
+        assert flowers["cache_source_legacy"] == 1
+        assert flowers["cache_source_none"] == 1
+
+        anims = metrics["animations"]
+        assert anims["intro"]["pool_total"] == 2
+        assert anims["intro"]["verified"] == 1
+        assert anims["intro"]["cache_ready"] == 1
+        assert anims["loop"]["pool_total"] == 1
+        assert anims["loop"]["verified"] == 1
+        assert anims["loop"]["cache_ready"] is None
+        # outro 已实时计算(当前环境 outro 池为空),不再缺失字段
+        assert anims["outro"]["pool_total"] == 0
+        assert anims["outro"]["cache_ready"] == 0
+
+        cats = {c["key"]: c for c in view["categories"]}
+        assert cats["text"]["badge_label"].startswith("可解析")
+        assert cats["flowers"]["badge_label"] == "资源库已读取 / 缓存部分可用"
+        assert cats["animations"]["badge_label"] == "资源库已读取 / 缓存部分可用"
+        assert "文本可解析 1/1" in view["result_summary"]
+        assert "花字缓存就绪 1/2" in view["result_summary"]
+        assert "入场动画 缓存可用 1/2" in view["result_summary"]
+        # 旧兼容字段仍在(已弃用),供旧客户端读取
+        assert isinstance(view["success_count"], int)
+        assert isinstance(view["failure_count"], int)
+        # 缓存恢复提示:不自动下载,提示打开剪映 GUI
+        assert "剪映" in cats["flowers"]["recovery_hint"]
+        assert "不会自动下载" in cats["flowers"]["recovery_hint"]
+
+    def test_outro_snapshot_items_and_separate_selection_preview(self, env, monkeypatch):
+        outro_eid = "9300001"
+        outro_rid = "9300002"
+        outro_md5 = "6" * 32
+        _write_json(
+            env["templates"] / "text_resource_library.json",
+            {
+                "intro": [
+                    _anim_row("兔子弹跳", ANIM_EFFECT, ANIM_RESOURCE, ANIM_MD5, verified=True),
+                ],
+                "loop": [_anim_row("循环A", "9200001", "9200002", "7" * 32, verified=True)],
+                "outro": [
+                    _anim_row("出场渐隐", outro_eid, outro_rid, outro_md5, verified=True),
+                    _anim_row("出场未验证", "9310001", "9310002", "5" * 32, verified=False),
+                ],
+            },
+        )
+        _write_json(
+            env["templates"] / "sdk_resource_compatibility.json",
+            {
+                "categories": {
+                    "flower": {
+                        "items": [{"effect_id": FLOWER_EFFECT, "status": "supported"}]
+                    },
+                    "text_intro": {
+                        "items": [{"effect_id": ANIM_EFFECT, "status": "supported"}]
+                    },
+                    "text_outro": {
+                        "items": [{"effect_id": outro_eid, "status": "supported"}]
+                    },
+                }
+            },
+        )
+        (env["anim_cache"] / outro_eid / outro_md5).mkdir(parents=True, exist_ok=True)
+        monkeypatch.setattr(config, "TEXT_FX_OUTRO_POOL_MODE", "auto")
+        monkeypatch.setattr(config, "TEXT_FX_OUTRO_ANIMATION", "")
+        monkeypatch.setattr(node10, "TEXT_FX_OUTRO_POOL_MODE", "auto")
+        monkeypatch.setattr(node10, "TEXT_FX_OUTRO_ANIMATION", "")
+        _make_task(env["outputs"], TID)
+        zh_dir = env["drafts"] / "zh"
+        _write_branch(
+            zh_dir,
+            _draft([{"text": "你好", "start_us": 0, "end_us": 1_000_000}]),
+            _spec(),
+        )
+        from web import console_service as cs
+
+        monkeypatch.setattr(
+            cs, "_fetch_checkpoint_values", lambda tid: {"draft_path": str(zh_dir)}
+        )
+        snap = svc.build_snapshot(TID)
+        anims = snap["text_animations"]
+        assert anims["intro_pool_size"] == 1
+        assert anims["outro_pool_size"] == 2
+        assert anims["outro_verified_count"] == 1
+        assert anims["outro_cache_available_count"] == 1
+        assert anims["outro_sdk_compatible_count"] == 1
+        assert anims["loop_pool_size"] == 1
+        assert len(anims["items"]) == 1
+        assert len(anims["outro_items"]) == 2
+        by_name = {it["name"]: it for it in anims["outro_items"]}
+        ready = by_name["出场渐隐"]
+        assert ready["verified"] is True
+        assert ready["cache_available"] is True
+        assert ready["cache_status"] == "ready"
+        assert ready["cache_source"] == "cache"
+        assert ready["manifest_status"] == "unknown"
+        assert ready["sdk_compatibility"] == "supported"
+        assert by_name["出场未验证"]["verified"] is False
+        assert by_name["出场未验证"]["cache_available"] is False
+        # 选择预览分别评估 intro/outro,不能用 intro preview 代替 outro
+        assert anims["selection_preview"]["selected"]["name"] == "兔子弹跳"
+        assert anims["outro_selection_preview"]["selected"]["name"] == "出场渐隐"
+        assert anims["outro_selection_preview"]["status"] == "selected"
+        assert "cache_root" not in json.dumps(
+            anims["outro_selection_preview"], ensure_ascii=False
+        )
+        # 组指标分组正确,loop 不计入 intro/outro
+        assert anims["metrics"]["intro"]["cache_ready"] == 1
+        assert anims["metrics"]["outro"]["cache_ready"] == 1
+        assert anims["metrics"]["outro"]["cache_missing"] == 1
+        assert anims["metrics"]["loop"]["cache_ready"] is None
+        view = svc.build_compute_view(snap)
+        assert view["metrics"]["animations"]["outro"]["pool_total"] == 2
+        assert view["metrics"]["animations"]["loop"]["pool_total"] == 1
+        # 无绝对本机路径泄漏
+        serialized = json.dumps(snap, ensure_ascii=False)
+        assert str(env["tmp"]) not in serialized
+
+    def test_draft_associations_metrics_duplicate_and_refs(self, env, monkeypatch):
+        _make_task(env["outputs"], TID)
+        zh_dir = env["drafts"] / "zh"
+        style = {"id": FLOWER_EFFECT, "path": "cache/artistEffect/placeholder"}
+        draft = _draft(
+            [
+                {
+                    "text": "你好",
+                    "start_us": 0,
+                    "end_us": 1_000_000,
+                    "material_id": "text-1",
+                    "refs": ["fx-1", "fx-1"],
+                    "effect_style": style,
+                }
+            ],
+            effects=[_flower_material("fx-1"), _flower_material("fx-1")],
+        )
+        _write_branch(zh_dir, draft, _spec())
+        draft_path = zh_dir / svc.DRAFT_CONTENT_NAME
+        before = _sha(draft_path)
+        from web import console_service as cs
+
+        monkeypatch.setattr(
+            cs, "_fetch_checkpoint_values", lambda tid: {"draft_path": str(zh_dir)}
+        )
+        snap = svc.build_snapshot(TID)
+        assoc = snap["text_content"]["resource_associations"]
+        assert assoc["material_row_count"] == 2
+        assert assoc["material_unique_id_count"] == 1
+        assert assoc["material_duplicate_id_count"] == 1
+        assert assoc["material_same_identity_duplicate_count"] == 1
+        assert assoc["material_identity_conflict_count"] == 0
+        assert assoc["raw_ref_count"] == 2
+        assert assoc["duplicate_ref_count"] == 1
+        assert assoc["dangling_ref_count"] == 0
+        assert assoc["ambiguous_association_count"] == 0
+        assert assoc["association_resolved_count"] == 0
+        assert assoc["unique_resource_identities"] == 1
+        view = svc.build_compute_view(snap)
+        da = view["metrics"]["draft_associations"]
+        assert da["materials_present"] == 2
+        assert da["unique_material_ids"] == 1
+        assert da["duplicate_material_ids"] == 1
+        assert da["same_identity_duplicate_materials"] == 1
+        assert da["identity_conflicts"] == 0
+        assert da["segment_references"] == 2
+        assert da["duplicate_refs"] == 1
+        assert da["ambiguous_associations"] == 0
+        assert da["gui_verified"] == "unknown"
+        # 引用无法唯一解析时不会误匹配当前模板库(草稿关联只统计,不改草稿)
+        assert da["template_library_matched"] == 0
+        assert _sha(draft_path) == before
+
+    def test_flower_cache_unsafe_distinguished_from_missing(self, env, tmp_path):
+        # 用符号链接/不安全路径构造不安全缓存,确认不会被归并为普通 cache_missing
+        import os
+
+        spell = env["flower_cache"] / "7600000000000000001" / ("c" * 32)
+        spell.mkdir(parents=True, exist_ok=True)
+        link = spell / "linked.bin"
+        target = tmp_path / "outside.bin"
+        target.write_text("x", encoding="utf-8")
+        try:
+            os.symlink(target, link)
+        except (OSError, NotImplementedError):
+            pytest.skip("当前环境不允许创建符号链接")
+        _write_json(
+            env["templates"] / "text_flower_resource_library.json",
+            {
+                "flowers": [
+                    _flower_row(
+                        "不安全花字", "7600000000000000001", "c" * 32, manifest_sha="d" * 64
+                    )
+                ]
+            },
+        )
+        snap = svc.build_snapshot(None)
+        item = snap["flowers"]["items"][0]
+        assert item["cache_status"] == "unsafe"
+        assert item["manifest_status"] == "unsafe"
+        assert item["cache_ready"] is False
+        view = svc.build_compute_view(snap)
+        assert view["metrics"]["flowers"]["unsafe"] == 1
+        assert view["metrics"]["flowers"]["cache_missing"] == 0
+        assert any(
+            i["code"] == "flowers_cache_unsafe" and i["level"] == "error"
+            for i in view["issues"]
+        )

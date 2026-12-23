@@ -59,6 +59,13 @@ export function isJobTerminal(job) {
   return BGM_JOB_TERMINAL_STATUSES.includes(String(job.status || ""));
 }
 
+/** 第18期:关键词维护子任务是否仍在进行(pending/running)。 */
+export function isKeywordUpdatePending(job) {
+  if (!job || typeof job !== "object" || !job.result || typeof job.result !== "object") return false;
+  const status = String(job.result.keyword_update_status || "");
+  return status === "pending" || status === "running";
+}
+
 export function createBgmHarvestState() {
   return {
     phase: BGM_HARVEST_PHASE.IDLE,
@@ -279,13 +286,20 @@ export function restoreFromLatest(state, { job } = {}) {
   };
 }
 
-/** 是否应继续安排下一次轮询(终态/无 jobId/未接管均为 false)。 */
+/** 是否应继续安排下一次轮询。
+
+    第18期:job.status 终态后,若关键词维护子任务仍为 pending/running,继续短间隔
+    轮询直到关键词子任务终态;收割失败的 job 关键词状态为 skipped,不会继续轮询。
+*/
 export function shouldSchedulePoll(state) {
   if (!state || typeof state !== "object") return false;
-  if (state.phase !== BGM_HARVEST_PHASE.RUNNING) return false;
+  if (state.phase !== BGM_HARVEST_PHASE.RUNNING && state.phase !== BGM_HARVEST_PHASE.TERMINAL) {
+    return false;
+  }
   if (!state.jobId) return false;
   if (state.inFlight) return false;
-  return !isJobTerminal(state.job);
+  if (!isJobTerminal(state.job)) return true;
+  return isKeywordUpdatePending(state.job);
 }
 
 export function nextPollDelayMs({ attempt = 0, hidden = false } = {}) {
@@ -407,6 +421,28 @@ function buildResultSummary(status, counts, job, emptyResult) {
   }
   const noNewSuffix = counts.new_tracks === 0 && counts.library_total > 0 ? "；本次未新增" : "";
   return `${base}${noNewSuffix}；${libPart}`;
+}
+
+/** 第18期:关键词维护子状态文案(与 BGM 收割终态分开呈现)。 */
+function buildKeywordStatusText(job, status) {
+  const result = job?.result && typeof job.result === "object" ? job.result : null;
+  const kw = result ? String(result.keyword_update_status || "") : "";
+  if (!kw) return "";
+  if (status === "failed") return "关键词维护未执行（背景音乐收割失败）";
+  if (kw === "pending" || kw === "running") {
+    return kw === "pending"
+      ? "背景音乐更新已完成，关键词维护待处理…"
+      : "背景音乐更新已完成，关键词维护处理中…";
+  }
+  if (kw === "completed") {
+    const count = Array.isArray(result.added_theme_keywords) ? result.added_theme_keywords.length : 0;
+    return count > 0
+      ? `关键词维护已完成，新增 ${count} 个主题关键词`
+      : "关键词维护已完成，未新增主题关键词";
+  }
+  if (kw === "skipped") return "关键词维护已跳过（本次无新增曲目）";
+  if (kw === "failed") return "关键词维护失败（背景音乐收割不受影响）";
+  return "";
 }
 
 /**
@@ -543,6 +579,7 @@ export function getBgmHarvestPanelView(state) {
       issuesTruncated,
       resultSummary,
       emptyResult,
+      keywordStatusText: buildKeywordStatusText(job, status),
       hintText: TERMINAL_HINT_TEXT,
     };
   }

@@ -34,8 +34,129 @@ from config import (
     TEXT_FLOWER_POOL_MODE,
 )
 from jy_common.native_fx import flower_effect_cache_available
-from jy_common.resource_cache import resolve_effect_cache_dir
+from jy_common.resource_cache import cache_recovery_hint, inspect_effect_cache
 from jy_common.template_library import TemplateLibrary
+
+
+def flower_entry_inspection(
+    flower_meta: dict[str, Any], cache_root: str | Path | None
+) -> dict[str, Any]:
+    """只读审计单个花字条目的缓存/验证状态(第18期阶段5)。
+
+    返回状态拆分字段:``status``(兼容旧 flower_entry_status)、``cache_source``
+    (archive/cache/none)、``manifest_status``(matched/mismatch/missing/unsafe/
+    unknown)、``verification_status``、``cache_state`` 与 ``recovery_hint``;
+    不包含本机缓存绝对路径。
+    """
+    if not flower_meta.get("enabled", True):
+        return {
+            "status": "disabled",
+            "cache_source": "none",
+            "manifest_status": "unknown",
+            "verification_status": "unverified",
+            "cache_state": "disabled",
+            "recovery_hint": None,
+        }
+    effect_id = str(flower_meta.get("effect_id") or "")
+    md5 = str(flower_meta.get("md5") or "")
+    verified = bool(flower_meta.get("verified"))
+    expected_sha = str(
+        (flower_meta.get("verification") or {}).get("cache_manifest_sha256") or ""
+    )
+    if not effect_id or not md5:
+        return {
+            "status": "unverified" if not verified else "cache_missing",
+            "cache_source": "none",
+            "manifest_status": "missing",
+            "verification_status": "unverified" if not verified else "verified",
+            "cache_state": "cache_missing",
+            "recovery_hint": cache_recovery_hint("cache_missing"),
+        }
+    audit = inspect_effect_cache(
+        "flower",
+        effect_id,
+        md5,
+        expected_sha or None,
+        legacy_root=cache_root,
+    )
+    source = str(audit.get("source") or "none")
+    cache_state = str(audit.get("status") or "cache_missing")
+    manifest_status = str(audit.get("manifest_status") or "missing")
+    hint = audit.get("recovery_hint")
+    if not verified:
+        return {
+            "status": "unverified",
+            "cache_source": source,
+            "manifest_status": manifest_status,
+            "verification_status": "unverified",
+            "cache_state": cache_state,
+            "recovery_hint": "该花字尚未取得剪映 GUI 验证(verified=false)，不参与可用候选。",
+        }
+    if not expected_sha:
+        # 有 GUI 实证但验证记录未固化 manifest 摘要 → 不得静默当作完整可用;
+        # 但要区分「缓存完全不存在」(cache_missing)、「路径不安全」(unsafe)与
+        # 「存在但未固化摘要」(cache_unverified)。
+        if cache_state == "ready":
+            return {
+                "status": "cache_unverified",
+                "cache_source": source,
+                "manifest_status": "unknown",
+                "verification_status": "verified",
+                "cache_state": "ready",
+                "recovery_hint": cache_recovery_hint("cache_unverified"),
+            }
+        if cache_state == "unsafe":
+            return {
+                "status": "unsafe",
+                "cache_source": source,
+                "manifest_status": "unsafe",
+                "verification_status": "verified",
+                "cache_state": "unsafe",
+                "recovery_hint": hint,
+            }
+        return {
+            "status": "cache_missing",
+            "cache_source": source,
+            "manifest_status": "missing",
+            "verification_status": "verified",
+            "cache_state": cache_state,
+            "recovery_hint": hint or cache_recovery_hint("cache_missing"),
+        }
+    if cache_state == "ready":
+        return {
+            "status": "ready",
+            "cache_source": source,
+            "manifest_status": "matched",
+            "verification_status": "verified",
+            "cache_state": "ready",
+            "recovery_hint": None,
+        }
+    if cache_state == "verification_stale":
+        return {
+            "status": "verification_stale",
+            "cache_source": source,
+            "manifest_status": "mismatch",
+            "verification_status": "stale",
+            "cache_state": "verification_stale",
+            "recovery_hint": hint,
+        }
+    if cache_state == "unsafe":
+        return {
+            "status": "unsafe",
+            "cache_source": source,
+            "manifest_status": "unsafe",
+            "verification_status": "verified",
+            "cache_state": "unsafe",
+            "recovery_hint": hint,
+        }
+    return {
+        "status": "cache_missing",
+        "cache_source": source,
+        "manifest_status": "missing",
+        "verification_status": "verified",
+        "cache_state": cache_state,
+        "recovery_hint": hint or cache_recovery_hint("cache_missing"),
+    }
 
 
 def flower_entry_status(flower_meta: dict[str, Any], cache_root: str | Path | None) -> str:
@@ -48,31 +169,9 @@ def flower_entry_status(flower_meta: dict[str, Any], cache_root: str | Path | No
 
     Returns:
         ``disabled`` / ``unverified`` / ``cache_missing`` / ``cache_unverified`` /
-        ``verification_stale`` / ``ready`` —— 只有 ``ready`` 进入可用候选。
+        ``verification_stale`` / ``unsafe`` / ``ready`` —— 只有 ``ready`` 进入可用候选。
     """
-    if not flower_meta.get("enabled", True):
-        return "disabled"
-    if not flower_meta.get("verified"):
-        return "unverified"
-    effect_id = str(flower_meta.get("effect_id") or "")
-    md5 = str(flower_meta.get("md5") or "")
-    if not effect_id or not md5:
-        return "cache_missing"
-    expected_sha = str((flower_meta.get("verification") or {}).get("cache_manifest_sha256") or "")
-    if not expected_sha:
-        # 有 GUI 实证但验证记录未固化 manifest 摘要 → 不得静默当作完整可用;
-        # 但要区分「缓存完全不存在」(cache_missing)与「存在但未固化摘要」。
-        if not flower_effect_cache_available(flower_meta, cache_root):
-            return "cache_missing"
-        return "cache_unverified"
-    resolution = resolve_effect_cache_dir(
-        "flower", effect_id, md5, expected_sha, legacy_root=cache_root
-    )
-    if resolution.status == "ready":
-        return "ready"
-    if resolution.status == "verification_stale":
-        return "verification_stale"
-    return "cache_missing"
+    return str(flower_entry_inspection(flower_meta, cache_root)["status"])
 
 
 def _pick_flower(

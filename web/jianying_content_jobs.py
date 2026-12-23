@@ -84,6 +84,7 @@ def _new_job(job_id: str, thread_id: str | None) -> dict[str, Any]:
         "failure_count": 0,
         "issues": [],
         "issue_count": 0,
+        "metrics": None,
         "result_summary": "",
         "snapshot": None,
         "error": None,
@@ -246,6 +247,7 @@ def _run_job(job_id: str, thread_id: str | None) -> None:
                 job["failure_count"] = int(compute["failure_count"])
                 job["issues"] = copy.deepcopy(compute["issues"])
                 job["issue_count"] = int(compute["issue_count"])
+                job["metrics"] = copy.deepcopy(compute.get("metrics") or {})
                 job["result_summary"] = str(compute["result_summary"])
                 job["status"] = "completed" if snapshot.get("status") == "ok" else "partial"
                 job["stage"] = "done"

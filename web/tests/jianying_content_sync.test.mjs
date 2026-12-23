@@ -36,6 +36,7 @@ import { CONSOLE_API_PATHS } from "../static/workflow_console.mjs";
 const HERE = dirname(fileURLToPath(import.meta.url));
 const WEB_DIR = dirname(HERE);
 const MONITOR_HTML = readFileSync(join(WEB_DIR, "monitor.html"), "utf-8");
+const RESOURCE_PAGE_HTML = readFileSync(join(WEB_DIR, "static", "jianying_resource_update.html"), "utf-8");
 const SYNC_MODULE_SRC = readFileSync(join(WEB_DIR, "static", "jianying_content_sync.mjs"), "utf-8");
 const SYNC_MODULE_CODE = SYNC_MODULE_SRC.split("\n")
   .filter((line) => !line.trim().startsWith("//"))
@@ -438,6 +439,76 @@ test("计算作业完成:success 写入快照,面板展示成功/失败数量、
   assert.match(view.categories[1].summary, /就绪 1/);
 });
 
+test("指标 DTO:有领域 metrics 时主体按分类分母展示,分类 badge 使用真实状态", () => {
+  const metrics = {
+    text: { total: 3, readable: 3, unreadable: 0, ambiguous: 0, unmatched: 0, structural_issue_count: 0 },
+    flowers: {
+      collection_status: "ok", availability_status: "partial",
+      pool_total: 2, enabled: 2, verified: 2, cache_ready: 1, cache_missing: 1,
+    },
+    animations: {
+      intro: { pool_total: 78, verified: 2, cache_ready: 2, cache_missing: 76 },
+      outro: { pool_total: 46, verified: 2, cache_ready: 1, cache_missing: 45 },
+      loop: { pool_total: 52, verified: 0, cache_ready: null, cache_missing: null },
+    },
+    draft_associations: {
+      materials_present: 34, segment_references: 17, ambiguous_associations: 0, gui_verified: "unknown",
+    },
+  };
+  const baseJob = completedJob();
+  const job = {
+    ...baseJob,
+    metrics,
+    categories: {
+      text: {
+        ...baseJob.categories.text,
+        badge_label: "可解析",
+        collection_status: "ok",
+        availability_status: "ready",
+        metrics: metrics.text,
+      },
+      flowers: {
+        ...baseJob.categories.flowers,
+        badge_label: "资源库已读取 / 缓存部分可用",
+        collection_status: "ok",
+        availability_status: "partial",
+        metrics: metrics.flowers,
+      },
+      animations: {
+        ...baseJob.categories.animations,
+        badge_label: "资源库已读取 / 缓存部分可用",
+        collection_status: "ok",
+        availability_status: "partial",
+        metrics: metrics.animations,
+      },
+    },
+  };
+  const started = applyRefreshStarted(beginSync(createJianyingSyncState(), TID_A).state, {
+    job: runningJob(),
+  });
+  const state = applyJobSnapshot(started, { job, currentThreadId: TID_A });
+  const view = getComputePanelView(state);
+  assert.equal(view.categories[0].statusLabel, "可解析");
+  assert.equal(view.categories[0].displayText, "文本可解析 3/3");
+  assert.equal(view.categories[1].statusLabel, "资源库已读取 / 缓存部分可用");
+  assert.equal(view.categories[1].displayText, "花字缓存就绪 1/2");
+  assert.equal(view.categories[2].statusLabel, "资源库已读取 / 缓存部分可用");
+  assert.equal(
+    view.categories[2].displayText,
+    "入场动画缓存可用 2/78 · 出场动画缓存可用 1/46",
+  );
+  assert.ok(view.metrics);
+  assert.equal(view.metrics.draft_associations.gui_verified, "unknown");
+  assert.match(view.metricsText, /文本可解析 3\/3/);
+  assert.match(view.metricsText, /花字缓存就绪 1\/2/);
+  assert.match(view.metricsText, /入场动画缓存可用 2\/78/);
+  assert.match(view.metricsText, /出场动画缓存可用 1\/46/);
+  assert.doesNotMatch(view.metricsText, /成功 6/);
+  // 兼容字段仍保留(供旧客户端)
+  assert.equal(view.successCount, 6);
+  assert.equal(view.failureCount, 77);
+});
+
 test("计算作业部分成功 → partial;失败作业 → error 且保留旧快照、面板显示失败异常", () => {
   let state = applyRefreshStarted(beginSync(createJianyingSyncState(), TID_A).state, { job: runningJob() });
   const partialJob = completedJob(partialSnapshot(), {
@@ -563,78 +634,152 @@ test("纯逻辑模块无 DOM/fetch/EventSource 依赖,可在 Node 直接 import"
   assert.doesNotMatch(SYNC_MODULE_CODE, /\blocation\.reload\b/);
 });
 
-test("monitor.html 静态契约:按钮改名/左下方计算面板/详情容器/窄屏规则/无重载副作用", () => {
-  // 按钮在 h1 后、threadInput 前,显示文案为「更新文字/花字/动画」
-  const h1 = MONITOR_HTML.indexOf("<h1>Workflow Monitor</h1>");
-  const btn = MONITOR_HTML.indexOf('id="btnSyncJianyingContent"');
-  const status = MONITOR_HTML.indexOf('id="jianyingSyncStatus"');
-  const input = MONITOR_HTML.indexOf('id="threadInput"');
-  assert.ok(h1 > 0 && btn > h1 && status > btn && input > status);
-  assert.match(MONITOR_HTML, /id="btnSyncJianyingContent"[^>]*>更新文字\/花字\/动画<\/button>/);
-  assert.doesNotMatch(MONITOR_HTML, />更新剪映内容<\/button>/);
+test("剪映资源更新页静态契约:按钮/状态/计算面板与双主题样式已迁移", () => {
+  const page = RESOURCE_PAGE_HTML;
+  assert.match(page, /<title>剪映资源更新<\/title>/);
+  assert.match(page, /<h1>剪映资源更新<\/h1>/);
+  assert.match(page, /<a id="backToMonitor" href="\/">← 返回 Workflow Monitor<\/a>/);
+  assert.match(page, /id="btnTheme"/);
+  assert.match(page, /id="resourceToolbar"/);
+  assert.match(page, /id="taskContextBar"/);
+
+  // 工具栏顺序:更新文字/花字/动画 → 状态 → 归档 → 状态 → BGM
+  const toolbar = page.slice(page.indexOf('<div id="resourceToolbar">'), page.indexOf('<div id="taskContextBar"'));
+  const syncBtn = toolbar.indexOf('id="btnSyncJianyingContent"');
+  const syncStatus = toolbar.indexOf('id="jianyingSyncStatus"');
+  const archiveBtn = toolbar.indexOf('id="btnArchiveJianyingResources"');
+  const archiveStatus = toolbar.indexOf('id="jianyingArchiveStatus"');
+  const bgmBtn = toolbar.indexOf('id="btnHarvestBgm"');
+  assert.ok(syncBtn > 0 && syncStatus > syncBtn && archiveBtn > syncStatus
+    && archiveStatus > archiveBtn && bgmBtn > archiveStatus);
+  assert.match(page, /id="btnSyncJianyingContent"[^>]*>更新文字\/花字\/动画<\/button>/);
+  assert.doesNotMatch(page, />更新剪映内容<\/button>/);
 
   // 按钮 title 简短说明,不塞完整快照内容
-  const btnTag = MONITOR_HTML.slice(btn - 80, btn + 260);
+  const syncAt = page.indexOf('id="btnSyncJianyingContent"');
+  const btnTag = page.slice(syncAt - 80, syncAt + 260);
   assert.match(btnTag, /只读/);
   assert.ok(btnTag.length < 500);
 
-  // 左下方计算状态面板:位于 #left 内、#history 之后、#nodes 之前
-  const left = MONITOR_HTML.indexOf('<div id="left">');
-  const history = MONITOR_HTML.indexOf('id="history"');
-  const panel = MONITOR_HTML.indexOf('<section id="jyComputePanel"');
-  const nodes = MONITOR_HTML.indexOf('id="nodes"');
-  assert.ok(left > 0 && history > left && panel > history && nodes > panel);
-  assert.match(MONITOR_HTML, /<section id="jyComputePanel" aria-label="文字\/花字\/动画计算状态">/);
-  assert.match(MONITOR_HTML, /<span id="jyComputeBadge" class="st" role="status" aria-live="polite">尚未计算<\/span>/);
-  assert.match(MONITOR_HTML, /id="jyComputeProgress" class="jy-progress" role="progressbar"/);
-  assert.match(MONITOR_HTML, /id="jyComputeBar" class="jy-bar"/);
-  assert.match(MONITOR_HTML, /id="jyComputeCurrent"/);
-  assert.match(MONITOR_HTML, /id="jyComputeCategories"/);
-  assert.match(MONITOR_HTML, /id="jyComputeCounts"/);
-  assert.match(MONITOR_HTML, /id="jyComputeIssues"/);
-  assert.match(MONITOR_HTML, /id="jyComputeResult"/);
-  assert.match(MONITOR_HTML, /id="jyComputeHint"/);
+  // 四个面板顺序:关键词表 → BGM → 计算 → 归档(位于主内容区)
+  const mainStart = page.indexOf('<main id="resourceMain">');
+  const keyword = page.indexOf('<section id="bgmKeywordPanel"');
+  const harvest = page.indexOf('<section id="bgmHarvestPanel"');
+  const compute = page.indexOf('<section id="jyComputePanel"');
+  const archive = page.indexOf('<section id="jyArchivePanel"');
+  assert.ok(mainStart > 0 && keyword > mainStart && harvest > keyword && compute > harvest && archive > compute);
 
-  // 面板样式复用双主题变量,限高滚动,不写死颜色
-  assert.match(MONITOR_HTML, /#jyComputePanel\{[^}]*flex:0 0 auto;[^}]*max-height:220px;[^}]*overflow:auto;/);
-  assert.match(MONITOR_HTML, /\.jy-progress\{[^}]*background:var\(--border\);/);
-  assert.match(MONITOR_HTML, /\.jy-bar\{[^}]*background:var\(--st-run\);/);
-  assert.match(MONITOR_HTML, /\.jy-issues\{[^}]*max-height:72px;[^}]*overflow:auto;/);
-  assert.match(MONITOR_HTML, /#jyComputeBadge\.jy-ok\{ color:var\(--chip-done-text\); border-color:var\(--st-done\); \}/);
-  assert.match(MONITOR_HTML, /#jyComputeBadge\.jy-warn\{ color:var\(--chip-wait-text\); border-color:var\(--st-wait\); \}/);
-  assert.match(MONITOR_HTML, /#jyComputeBadge\.jy-err\{ color:var\(--chip-fail-text\); border-color:var\(--st-fail\); \}/);
+  assert.match(page, /<section id="jyComputePanel" aria-label="文字\/花字\/动画计算状态">/);
+  assert.match(page, /<span id="jyComputeBadge" class="st" role="status" aria-live="polite">尚未计算<\/span>/);
+  for (const id of [
+    "jyComputeBadge", "jyComputeStage", "jyComputeProgress", "jyComputeBar",
+    "jyComputeCurrent", "jyComputeCategories", "jyComputeCounts", "jyComputeIssues",
+    "jyComputeResult", "jyComputeHint",
+  ]) {
+    assert.match(page, new RegExp(`id="${id}"`));
+  }
+  assert.match(page, /id="jyComputeProgress" class="jy-progress" role="progressbar"/);
+  assert.match(page, /id="jyComputeBar" class="jy-bar"/);
+  assert.match(page, /<span id="jianyingSyncStatus" role="status" aria-live="polite" aria-busy="false">/);
 
-  // 详情容器默认折叠/隐藏,限高可滚动
-  assert.match(MONITOR_HTML, /<details id="jianyingContentDetails" class="jy-details" hidden>/);
-  assert.match(MONITOR_HTML, /\.jy-details-body\{[^}]*max-height:45vh;[^}]*overflow:auto/);
-  assert.match(MONITOR_HTML, /<span id="jianyingSyncStatus" role="status" aria-live="polite" aria-busy="false">/);
+  // 面板样式保持原有约束并复用双主题变量
+  assert.match(page, /#jyComputePanel\{[^}]*flex:0 0 auto;[^}]*max-height:220px;[^}]*overflow:auto;/);
+  assert.match(page, /\.jy-progress\{[^}]*background:var\(--border\);/);
+  assert.match(page, /\.jy-bar\{[^}]*background:var\(--st-run\);/);
+  assert.match(page, /\.jy-issues\{[^}]*max-height:72px;[^}]*overflow:auto;/);
+  assert.match(page, /#jyComputeBadge\.jy-ok\{ color:var\(--chip-done-text\); border-color:var\(--st-done\); \}/);
+  assert.match(page, /#jyComputeBadge\.jy-warn\{ color:var\(--chip-wait-text\); border-color:var\(--st-wait\); \}/);
+  assert.match(page, /#jyComputeBadge\.jy-err\{ color:var\(--chip-fail-text\); border-color:var\(--st-fail\); \}/);
+  assert.match(page, /#jianyingSyncStatus\.jy-success\{ color:var\(--chip-done-text\); \}/);
+  assert.match(page, /#jianyingSyncStatus\.jy-partial\{ color:var\(--chip-wait-text\); \}/);
+  assert.match(page, /#jianyingSyncStatus\.jy-error\{ color:var\(--err-text\); \}/);
+  assert.match(page, /html\[data-theme="light"\]/);
+  assert.match(page, /localStorage\.getItem\("wf_monitor_theme"\)/);
+  assert.match(page, /#topbar\{\s*height:52px;/);
 
-  // 状态色使用 CSS 变量(双主题兼容)
-  assert.match(MONITOR_HTML, /#jianyingSyncStatus\.jy-success\{ color:var\(--chip-done-text\); \}/);
-  assert.match(MONITOR_HTML, /#jianyingSyncStatus\.jy-partial\{ color:var\(--chip-wait-text\); \}/);
-  assert.match(MONITOR_HTML, /#jianyingSyncStatus\.jy-error\{ color:var\(--err-text\); \}/);
+  // 模块接线:refresh 作业、严格任务匹配、BroadcastChannel 通知;不触碰 SSE/历史
+  assert.match(page, /from "\/static\/jianying_content_sync\.mjs"/);
+  assert.match(page, /CONSOLE_API_PATHS\.refreshJianyingContent\b/);
+  assert.match(page, /CONSOLE_API_PATHS\.refreshJianyingContentStatus/);
+  assert.match(page, /CONSOLE_API_PATHS\.refreshJianyingContentLatest/);
+  assert.match(page, /postJson\(/);
+  assert.match(page, /ensureCsrf\(/);
+  assert.match(page, /getComputePanelView\(/);
+  assert.match(page, /scheduleJianyingPoll\(/);
+  assert.match(page, /isJobTerminal\(/);
+  assert.match(page, /restoreJobState\(/);
+  assert.match(page, /new BroadcastChannel\(JIANYING_SNAPSHOT_CHANNEL\)/);
+  assert.match(page, /jianying_snapshot_updated/);
+  assert.match(page, /function resolveResourcePageThreadId\(\)/);
+  assert.match(page, /localStorage\.getItem\("wf_monitor_thread"\)/);
+  assert.doesNotMatch(page, /\bEventSource\b/);
+  assert.doesNotMatch(page, /loadHistory\(/);
+  assert.doesNotMatch(page, /location\.reload/);
+  assert.doesNotMatch(page, /\bsubscribe\(/);
+});
 
-  // 窄屏规则存在且 topbar 高度保持 52px
-  assert.match(MONITOR_HTML, /@media \(max-width: 1200px\)\{ #meta\{ display:none; \} \}/);
-  assert.match(MONITOR_HTML, /@media \(max-width: 1020px\)\{\s*#counts\{ display:none;/);
-  assert.match(MONITOR_HTML, /@media \(max-width: 760px\)\{ #chip\{ display:none; \}/);
-  assert.match(MONITOR_HTML, /#topbar\{\s*height:52px;/);
+test("原页迁移后反向隔离与正向保留:入口/详情/历史/SSE/topbar", () => {
+  const html = MONITOR_HTML;
+  for (const id of [
+    "btnSyncJianyingContent", "jianyingSyncStatus",
+    "btnArchiveJianyingResources", "jianyingArchiveStatus", "btnHarvestBgm",
+    "bgmKeywordPanel", "bgmHarvestPanel", "jyComputePanel", "jyArchivePanel",
+  ]) {
+    assert.ok(!html.includes(`id="${id}"`), `monitor.html 不应再包含迁移 ID: ${id}`);
+  }
+  assert.doesNotMatch(html, /getComputePanelView\(|scheduleJianyingPoll\(|restoreJobState\(/);
+  assert.doesNotMatch(html, /currentMonitorThreadId/);
 
-  // 计算逻辑块不重载页面/不重连 SSE/不调用历史加载;走 refresh 作业与面板渲染
-  const start = MONITOR_HTML.indexOf("第17期:更新文字/花字/动画(只读;不改草稿、不触发工作流、不重连 SSE)");
-  const end = MONITOR_HTML.indexOf("// 页面就绪即展示历史任务", start);
-  assert.ok(start > 0 && end > start);
-  const block = MONITOR_HTML.slice(start, end);
-  assert.doesNotMatch(block, /location\.reload/);
-  assert.doesNotMatch(block, /EventSource/);
-  assert.doesNotMatch(block, /loadHistory\(/);
-  assert.doesNotMatch(block, /subscribe\(/);
-  assert.match(block, /CONSOLE_API_PATHS\.refreshJianyingContent/);
-  assert.match(block, /CONSOLE_API_PATHS\.refreshJianyingContentStatus/);
-  assert.match(block, /CONSOLE_API_PATHS\.refreshJianyingContentLatest/);
-  assert.match(block, /postJson\(/);
-  assert.match(block, /getComputePanelView\(/);
-  assert.match(block, /scheduleJianyingPoll\(/);
-  assert.match(block, /isJobTerminal\(/);
-  assert.match(block, /restoreJobState\(/);
+  // 保留历史任务、节点区、右侧详情与快照 renderer
+  assert.match(html, /<div id="history">/);
+  assert.match(html, /<div id="nodes">/);
+  assert.match(html, /<details id="jianyingContentDetails" class="jy-details" hidden>/);
+  assert.match(html, /<summary id="jianyingDetailsSummary">剪映内容快照详情<\/summary>/);
+  assert.match(html, /\.jy-details-body\{[^}]*max-height:45vh;[^}]*overflow:auto/);
+  assert.match(html, /function currentJianyingThreadId\(\)/);
+  assert.match(html, /new EventSource\(API_PATHS\.runEvents\(tid\)\)/);
+  assert.match(html, /loadHistory\(/);
+
+  // 入口按钮与 URL 传参调用原有 currentJianyingThreadId()
+  assert.match(html, /id="btnJianyingResourceUpdate"[^>]*>剪映资源更新<\/button>/);
+  assert.match(html, /btnJianyingResourceUpdate\.addEventListener\("click"/);
+  assert.match(html, /const threadId = currentJianyingThreadId\(\);/);
+  assert.match(html, /new URL\("\/static\/jianying_resource_update\.html", location\.origin\)/);
+  assert.match(html, /url\.searchParams\.set\("thread_id", threadId\)/);
+  assert.match(html, /window\.open\(url\.href, "_blank", "noopener,noreferrer"\)/);
+
+  // 原页 topbar 动作区/主题/响应式规则保留
+  assert.match(html, /\.topbar-actions\{ display:flex; align-items:center; gap:10px; margin-left:auto; \}/);
+  assert.match(html, /href="\/console"/);
+  assert.match(html, /href="\/node-map"/);
+  assert.match(html, /id="btnTheme"/);
+  assert.match(html, /#topbar\{\s*height:52px;/);
+  assert.match(html, /@media \(max-width: 1200px\)\{ #meta\{ display:none; \} \}/);
+  assert.match(html, /@media \(max-width: 1020px\)\{\s*#counts\{ display:none;/);
+  assert.match(html, /@media \(max-width: 760px\)\{ #chip\{ display:none; \} \}/);
+
+  // 右侧快照详情桥接(按 thread_id 过滤)
+  assert.match(html, /new BroadcastChannel\(JIANYING_SNAPSHOT_CHANNEL\)/);
+  assert.match(html, /jianying_snapshot_updated/);
+  assert.match(html, /CONSOLE_API_PATHS\.refreshJianyingContentLatest/);
+  assert.match(html, /refreshMonitorJianyingDetails/);
+  assert.match(html, /normalizeThreadId\(msg\.thread_id\) !== normalizeThreadId\(currentJianyingThreadId\(\)\)/);
+  assert.match(html, /normalizeThreadId\(job\.thread_id\) !== normalizeThreadId\(currentJianyingThreadId\(\)\)/);
+  assert.match(html, /addEventListener\("pageshow"/);
+  assert.match(html, /addEventListener\("focus"/);
+  assert.match(html, /addEventListener\("pagehide"/);
+});
+
+test("页面层 latest 恢复严格校验 thread_id:不匹配不恢复也不发布快照", () => {
+  const page = RESOURCE_PAGE_HTML;
+  const initStart = page.indexOf("页面初始化恢复最近一次计算作业");
+  const initEnd = page.indexOf("第17期:背景音乐收割", initStart);
+  assert.ok(initStart > 0 && initEnd > initStart);
+  const block = page.slice(initStart, initEnd);
+  const matchIdx = block.indexOf("threadIdsMatch(job.thread_id, pageThreadId)");
+  const restoreIdx = block.indexOf("restoreJobState(");
+  assert.ok(matchIdx > 0 && restoreIdx > matchIdx);
+  assert.match(block, /staleLatestNotice\("计算", job\.thread_id\)/);
+  assert.match(page, /最近一次作业属于其他任务/);
+  assert.ok(block.indexOf("publishJianyingSnapshot(") > restoreIdx);
 });

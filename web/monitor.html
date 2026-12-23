@@ -109,15 +109,7 @@
       font-size:12px; color:var(--chip-wait-text);
     }
     #resumeBox.active{ display:block; }
-    /* 第17期:更新文字/花字/动画按钮状态与只读快照详情(含左下方计算状态面板) */
-    #jianyingSyncStatus{
-      min-width:0; max-width:280px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-      font-family:var(--mono); font-size:11px; color:var(--muted);
-    }
-    #jianyingSyncStatus.jy-syncing{ color:var(--chip-run-text); }
-    #jianyingSyncStatus.jy-success{ color:var(--chip-done-text); }
-    #jianyingSyncStatus.jy-partial{ color:var(--chip-wait-text); }
-    #jianyingSyncStatus.jy-error{ color:var(--err-text); }
+    /* 第17期:右侧只读快照详情(计算操作控件已迁至独立剪映资源更新页) */
     .jy-details{
       border:1px solid var(--border); border-radius:10px; margin:0 0 10px; background:var(--panel);
     }
@@ -141,107 +133,21 @@
     .jy-badge.ok{ color:var(--chip-done-text); border-color:var(--st-done); }
     .jy-badge.partial{ color:var(--chip-wait-text); border-color:var(--st-wait); }
     .jy-badge.error{ color:var(--chip-fail-text); border-color:var(--st-fail); }
-    /* 第17期追加:左下方文字/花字/动画计算状态面板(复用双主题变量) */
-    #jyComputePanel{
-      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
-      max-height:220px; overflow:auto;
-    }
-    .jy-panel-head{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-    .jy-panel-head h2{ margin:0; font-size:11px; text-transform:uppercase; letter-spacing:.4px; color:var(--muted); }
-    #jyComputeBadge.jy-run{ color:var(--chip-run-text); border-color:var(--st-run); }
-    #jyComputeBadge.jy-ok{ color:var(--chip-done-text); border-color:var(--st-done); }
-    #jyComputeBadge.jy-warn{ color:var(--chip-wait-text); border-color:var(--st-wait); }
-    #jyComputeBadge.jy-err{ color:var(--chip-fail-text); border-color:var(--st-fail); }
-    .jy-progress{ width:100%; height:6px; border-radius:999px; background:var(--border); margin:6px 0; overflow:hidden; }
-    .jy-bar{ width:0; height:100%; background:var(--st-run); transition:width .2s ease; }
-    .jy-bar.jy-ok{ background:var(--st-done); }
-    .jy-bar.jy-warn{ background:var(--st-wait); }
-    .jy-bar.jy-err{ background:var(--st-fail); }
-    .jy-line{ font-family:var(--mono); font-size:11px; color:var(--muted); margin:2px 0; word-break:break-all; }
-    .jy-cats{ display:flex; flex-wrap:wrap; gap:4px 10px; margin:4px 0; font-family:var(--mono); font-size:11px; }
-    .jy-cat{ display:inline-flex; align-items:center; gap:4px; border:1px solid var(--border); border-radius:8px; padding:1px 6px; background:var(--chip-bg); }
-    .jy-cat.jy-cat-ok{ border-color:var(--st-done); color:var(--chip-done-text); }
-    .jy-cat.jy-cat-partial{ border-color:var(--st-wait); color:var(--chip-wait-text); }
-    .jy-cat.jy-cat-failed{ border-color:var(--st-fail); color:var(--chip-fail-text); }
-    .jy-cat.jy-cat-running{ border-color:var(--st-run); color:var(--chip-run-text); }
-    .jy-issues{ margin:4px 0 0; padding-left:16px; max-height:72px; overflow:auto; font-family:var(--mono); font-size:11px; }
-    .jy-issues li{ margin:1px 0; word-break:break-all; }
-    .jy-issues li.jy-issue-error{ color:var(--err-text); }
-    .jy-issues li.jy-issue-warning{ color:var(--chip-wait-text); }
-    .jy-issues li.jy-issue-empty{ color:var(--muted); list-style:none; margin-left:-14px; }
-    .jy-result{ font-family:var(--mono); font-size:11px; color:var(--text); margin-top:4px; word-break:break-all; }
-    /* 第18期:当前草稿资源归档(顶栏按钮/状态与左下独立面板,复用双主题变量) */
-    #btnArchiveJianyingResources{ white-space:nowrap; }
-    #jianyingArchiveStatus{
-      min-width:0; max-width:180px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap;
-      font-family:var(--mono); font-size:11px; color:var(--muted);
-    }
-    #jianyingArchiveStatus.jy-syncing{ color:var(--chip-run-text); }
-    #jianyingArchiveStatus.jy-success{ color:var(--chip-done-text); }
-    #jianyingArchiveStatus.jy-partial{ color:var(--chip-wait-text); }
-    #jianyingArchiveStatus.jy-error{ color:var(--err-text); }
-    #jyArchivePanel{
-      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
-      max-height:220px; overflow:auto;
-    }
-    #jyArchiveBadge.jy-run{ color:var(--chip-run-text); border-color:var(--st-run); }
-    #jyArchiveBadge.jy-ok{ color:var(--chip-done-text); border-color:var(--st-done); }
-    #jyArchiveBadge.jy-warn{ color:var(--chip-wait-text); border-color:var(--st-wait); }
-    #jyArchiveBadge.jy-err{ color:var(--chip-fail-text); border-color:var(--st-fail); }
-    /* 第17期:顶栏右侧动作区与背景音乐收割按钮/左下状态面板(复用双主题变量) */
+    /* 第17期:顶栏右侧动作区(第18期:剪映操作控件迁至独立页后仍保留布局规则) */
     .topbar-actions{ display:flex; align-items:center; gap:10px; margin-left:auto; }
-    #btnHarvestBgm{ white-space:nowrap; }
-    #bgmHarvestPanel{
-      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
-      max-height:200px; overflow:auto; background:var(--panel);
-    }
-    #bgmHarvestPanel[data-active="false"]{ max-height:40px; overflow:hidden; }
-    #bgmHarvestPanel[data-active="false"] #bgmHarvestHint{ display:none; }
-    .bgm-head, .bgm-panel-head{ display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
-    .bgm-head h2, .bgm-panel-head h2{ margin:0; font-size:11px; text-transform:uppercase; letter-spacing:.4px; color:var(--muted); }
-    #bgmHarvestBadge.bgm-run{ color:var(--chip-run-text); border-color:var(--st-run); }
-    #bgmHarvestBadge.bgm-ok{ color:var(--chip-done-text); border-color:var(--st-done); }
-    #bgmHarvestBadge.bgm-warn{ color:var(--chip-wait-text); border-color:var(--st-wait); }
-    #bgmHarvestBadge.bgm-err{ color:var(--chip-fail-text); border-color:var(--st-fail); }
-    .bgm-progress{ width:100%; height:6px; border-radius:999px; background:var(--border); margin:6px 0; overflow:hidden; }
-    .bgm-bar{ width:0; height:100%; background:var(--st-run); transition:width .2s ease; }
-    .bgm-bar.bgm-ok{ background:var(--st-done); }
-    .bgm-bar.bgm-warn{ background:var(--st-wait); }
-    .bgm-bar.bgm-err{ background:var(--st-fail); }
-    .bgm-line{ font-family:var(--mono); font-size:11px; color:var(--muted); margin:2px 0; word-break:break-all; }
-    .bgm-issues{ margin:4px 0 0; padding-left:16px; max-height:72px; overflow:auto; font-family:var(--mono); font-size:11px; }
-    .bgm-issues li{ margin:1px 0; word-break:break-all; }
-    .bgm-issues li.bgm-issue-error{ color:var(--err-text); }
-    .bgm-issues li.bgm-issue-warning{ color:var(--chip-wait-text); }
-    .bgm-issues li.bgm-issue-info{ color:var(--muted); }
-    .bgm-result{ font-family:var(--mono); font-size:11px; color:var(--text); margin-top:4px; word-break:break-all; }
-    /* 第18期:收割后自动更新的维护关键词表(位于背景音乐收割面板上方) */
-    #bgmKeywordPanel{
-      flex:0 0 auto; border-top:1px solid var(--border); padding:8px 10px;
-      max-height:150px; overflow:auto; background:var(--panel);
-    }
-    .bgm-kw-list{ margin-top:4px; display:flex; flex-direction:column; gap:2px; }
-    .bgm-kw-row{ font-family:var(--mono); font-size:11px; color:var(--muted); line-height:1.5; word-break:break-all; }
-    .bgm-kw-tag{ color:var(--text); }
-    .bgm-kw-chip{
-      display:inline-block; margin:0 3px 2px 0; padding:0 5px; border-radius:3px;
-      border:1px solid var(--border); color:var(--muted);
-    }
-    .bgm-kw-chip.is-new{ border-color:var(--st-done); color:var(--chip-done-text); font-weight:600; }
+    #btnJianyingResourceUpdate{ white-space:nowrap; }
     /* 窄屏优先隐藏/压缩非核心信息,保持 topbar 52px 且不横向滚动(不移动既有控件顺序) */
     @media (max-width: 1200px){ #meta{ display:none; } }
     @media (max-width: 1020px){
       #counts{ display:none; } #topbar{ gap:6px; padding:0 8px; }
-      #threadInput{ width:180px; } #jianyingSyncStatus{ max-width:140px; }
+      #threadInput{ width:180px; }
       .topbar-actions{ gap:6px; }
     }
     @media (max-width: 860px){
       #topbar h1{ font-size:13px; margin-right:2px; }
-      #threadInput{ width:140px; } #jianyingSyncStatus{ max-width:90px; }
-      #btnSyncJianyingContent{ padding:6px 8px; } #topbar a{ padding:4px 6px; }
-      #btnHarvestBgm{ padding:6px 8px; }
+      #threadInput{ width:140px; } #topbar a{ padding:4px 6px; }
     }
-    @media (max-width: 760px){ #chip{ display:none; } #jianyingSyncStatus{ max-width:60px; } }
+    @media (max-width: 760px){ #chip{ display:none; } }
   </style>
   <script>
     /* 主题预置:首帧前应用上次选择的背景主题,避免闪烁 */
@@ -255,16 +161,12 @@
 <body>
   <div id="topbar">
     <h1>Workflow Monitor</h1>
-    <button class="btn" id="btnSyncJianyingContent" type="button" title="只读计算当前任务的文字、花字与动画状态；不改草稿、不触发工作流">更新文字/花字/动画</button>
-    <span id="jianyingSyncStatus" role="status" aria-live="polite" aria-busy="false"></span>
-    <button class="btn" id="btnArchiveJianyingResources" type="button" title="归档当前草稿引用的花字/动画资源到项目 resource/；只读草稿、不改草稿、不自动授予 verified">归档当前草稿资源</button>
-    <span id="jianyingArchiveStatus" role="status" aria-live="polite" aria-busy="false"></span>
+    <button class="btn" id="btnJianyingResourceUpdate" type="button" title="打开剪映资源更新页面：更新文字/花字/动画、归档当前草稿资源、背景音乐收割">剪映资源更新</button>
     <input id="threadInput" spellcheck="false" placeholder="thread_id,如 video-wiring-001" />
     <span id="chip">未连接</span>
     <span id="counts"></span>
     <span id="meta"></span>
     <div class="topbar-actions">
-      <button class="btn" id="btnHarvestBgm" type="button" title="扫描剪映草稿中的 BGM 并备份到项目曲库；只读剪映草稿和缓存">背景音乐收割</button>
       <a href="/console">创建任务 →</a>
       <a href="/node-map">节点图视图 →</a>
       <button class="btn" id="btnTheme" title="切换背景颜色(白/黑)">背景:白色</button>
@@ -287,60 +189,6 @@
         </div>
         <div class="hint">订阅/断开/刷新均为只读 GET,绝不触发或恢复工作流;取消/恢复/清除缓存/删除为历史任务区内显式确认后的 POST(删除仅限终态/未启动任务,含成片,不可恢复)。</div>
       </div>
-      <section id="bgmKeywordPanel" aria-label="BGM 维护关键词表">
-        <div class="bgm-head">
-          <h2>维护关键词表</h2>
-          <span id="bgmKeywordMeta" class="hint"></span>
-        </div>
-        <div id="bgmKeywordAdded" class="bgm-line" hidden></div>
-        <div id="bgmKeywordList" class="bgm-kw-list"></div>
-      </section>
-      <section id="bgmHarvestPanel" data-active="false" aria-label="背景音乐收割状态">
-        <div class="bgm-head bgm-panel-head">
-          <h2>背景音乐收割</h2>
-          <span id="bgmHarvestBadge" class="st" role="status" aria-live="polite">尚未运行</span>
-          <span id="bgmHarvestStage" class="hint"></span>
-        </div>
-        <div id="bgmHarvestProgress" class="bgm-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="尚未运行" hidden>
-          <div id="bgmHarvestBar" class="bgm-bar"></div>
-        </div>
-        <div id="bgmHarvestCurrent" class="bgm-line" hidden></div>
-        <div id="bgmHarvestCounts" class="bgm-line" hidden></div>
-        <ul id="bgmHarvestIssues" class="bgm-issues" hidden></ul>
-        <div id="bgmHarvestResult" class="bgm-result" hidden></div>
-        <div id="bgmHarvestHint" class="hint">点击顶部「背景音乐收割」扫描剪映草稿中的 BGM 并备份到项目曲库；只读剪映草稿和缓存。</div>
-      </section>
-      <section id="jyComputePanel" aria-label="文字/花字/动画计算状态">
-        <div class="jy-panel-head">
-          <h2>文字/花字/动画计算</h2>
-          <span id="jyComputeBadge" class="st" role="status" aria-live="polite">尚未计算</span>
-          <span id="jyComputeStage" class="hint"></span>
-        </div>
-        <div id="jyComputeProgress" class="jy-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="尚未计算" hidden>
-          <div id="jyComputeBar" class="jy-bar"></div>
-        </div>
-        <div id="jyComputeCurrent" class="jy-line" hidden></div>
-        <div id="jyComputeCategories" class="jy-cats" hidden></div>
-        <div id="jyComputeCounts" class="jy-line" hidden></div>
-        <ul id="jyComputeIssues" class="jy-issues" hidden></ul>
-        <div id="jyComputeResult" class="jy-result" hidden></div>
-        <div id="jyComputeHint" class="hint">点击顶部「更新文字/花字/动画」只读计算当前任务的文字、花字与动画状态。</div>
-      </section>
-      <section id="jyArchivePanel" aria-label="草稿资源归档状态">
-        <div class="jy-panel-head">
-          <h2>草稿资源归档</h2>
-          <span id="jyArchiveBadge" class="st" role="status" aria-live="polite">尚未归档</span>
-          <span id="jyArchiveStage" class="hint"></span>
-        </div>
-        <div id="jyArchiveProgress" class="jy-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="尚未归档" hidden>
-          <div id="jyArchiveBar" class="jy-bar"></div>
-        </div>
-        <div id="jyArchiveCurrent" class="jy-line" hidden></div>
-        <div id="jyArchiveCounts" class="jy-line" hidden></div>
-        <ul id="jyArchiveIssues" class="jy-issues" hidden></ul>
-        <div id="jyArchiveResult" class="jy-result" hidden></div>
-        <div id="jyArchiveHint" class="hint">点击顶部「归档当前草稿资源」把当前草稿引用的花字/动画资源包归档到项目 resource/ 目录。归档只写项目 resource/，不修改剪映草稿，也不会自动授予资源 verified；归档成功不等于剪映能够渲染该资源。</div>
-      </section>
     </div>
     <div id="nodes">
       <details id="jianyingContentDetails" class="jy-details" hidden>
@@ -381,23 +229,7 @@
       CONSOLE_API_PATHS, friendlyError, HISTORY_STATE_LABEL,
       canResume, canCancel, canDelete, filterHistoryRows, parseResumeValue,
     } from "/static/workflow_console.mjs";
-    import {
-      JIANYING_JOB_POLL_MS, applyJobSnapshot, applyRefreshStarted, applySyncFailure,
-      beginSync, buildSyncPayload, createJianyingSyncState, getComputePanelView,
-      getSyncButtonView, isJobTerminal, resolveRequestedThreadId, restoreJobState,
-    } from "/static/jianying_content_sync.mjs";
-    import {
-      JIANYING_ARCHIVE_POLL_MS, applyArchiveFailure, applyArchiveJobSnapshot,
-      applyArchiveStarted, beginArchive, buildArchivePayload, createArchiveState,
-      getArchiveButtonView, getArchivePanelView, getArchiveStatusView,
-      isArchiveJobTerminal, restoreArchiveJob,
-    } from "/static/jianying_resource_archive.mjs";
-    import {
-      applyHarvestFailure, applyHarvestStarted, applyJobSnapshot as applyBgmJobSnapshot,
-      applyPollError, beginHarvest, createBgmHarvestState, getBgmHarvestButtonView,
-      getBgmHarvestPanelView, getPollDelayMs, isHarvestBusy, markPollStarted,
-      restoreFromLatest, shouldSchedulePoll,
-    } from "/static/bgm_harvest.mjs";
+    import { normalizeThreadId, resolveRequestedThreadId } from "/static/jianying_content_sync.mjs";
 
     const EVENT_TYPES = [
       "snapshot", "store_error",
@@ -424,46 +256,10 @@
     const btnResume = $("btnResume"), resumeErr = $("resumeErr");
     const genericResumeForm = $("genericResumeForm"), gateGuideRow = $("gateGuideRow");
     const btnGoConsole = $("btnGoConsole"), btnReloadGates = $("btnReloadGates");
-    const btnSyncJianyingContent = $("btnSyncJianyingContent");
-    const jianyingSyncStatus = $("jianyingSyncStatus");
     const jianyingContentDetails = $("jianyingContentDetails");
     const jianyingDetailsSummary = $("jianyingDetailsSummary");
     const jianyingDetailsBody = $("jianyingDetailsBody");
-    const jyComputeBadge = $("jyComputeBadge");
-    const jyComputeStage = $("jyComputeStage");
-    const jyComputeProgress = $("jyComputeProgress");
-    const jyComputeBar = $("jyComputeBar");
-    const jyComputeCurrent = $("jyComputeCurrent");
-    const jyComputeCategories = $("jyComputeCategories");
-    const jyComputeCounts = $("jyComputeCounts");
-    const jyComputeIssues = $("jyComputeIssues");
-    const jyComputeResult = $("jyComputeResult");
-    const jyComputeHint = $("jyComputeHint");
-    const btnArchiveJianyingResources = $("btnArchiveJianyingResources");
-    const jianyingArchiveStatus = $("jianyingArchiveStatus");
-    const jyArchiveBadge = $("jyArchiveBadge");
-    const jyArchiveStage = $("jyArchiveStage");
-    const jyArchiveProgress = $("jyArchiveProgress");
-    const jyArchiveBar = $("jyArchiveBar");
-    const jyArchiveCurrent = $("jyArchiveCurrent");
-    const jyArchiveCounts = $("jyArchiveCounts");
-    const jyArchiveIssues = $("jyArchiveIssues");
-    const jyArchiveResult = $("jyArchiveResult");
-    const jyArchiveHint = $("jyArchiveHint");
-    const btnHarvestBgm = $("btnHarvestBgm");
-    const bgmHarvestPanel = $("bgmHarvestPanel");
-    const bgmHarvestBadge = $("bgmHarvestBadge");
-    const bgmHarvestStage = $("bgmHarvestStage");
-    const bgmHarvestProgress = $("bgmHarvestProgress");
-    const bgmHarvestBar = $("bgmHarvestBar");
-    const bgmHarvestCurrent = $("bgmHarvestCurrent");
-    const bgmHarvestCounts = $("bgmHarvestCounts");
-    const bgmHarvestIssues = $("bgmHarvestIssues");
-    const bgmHarvestResult = $("bgmHarvestResult");
-    const bgmHarvestHint = $("bgmHarvestHint");
-    const bgmKeywordMeta = $("bgmKeywordMeta");
-    const bgmKeywordAdded = $("bgmKeywordAdded");
-    const bgmKeywordList = $("bgmKeywordList");
+    const btnJianyingResourceUpdate = $("btnJianyingResourceUpdate");
 
     let monitor = createMonitorState();
     let source = null;
@@ -479,17 +275,6 @@
     let historyHasMore = false;
     let NODE_NAMES = {};  // node_id -> 中文显示名(与节点图视图同一事实源;未收录回退英文 id)
     let NODE_ORDER = new Map();  // node_id -> 拓扑号(1-based;依赖深度排序,非执行顺序;由主图 schema 计算,与节点图视图同规则)
-    let jianyingSyncState = createJianyingSyncState();  // 第17期:剪映内容只读同步状态
-    let jianyingPollSeq = 0;     // 计算作业轮询代次(切任务/重新点击使旧轮询失效)
-    let jianyingPollTimer = null;
-    let archiveState = createArchiveState();  // 第18期:草稿资源归档状态(独立作业/独立轮询)
-    let archivePollSeq = 0;
-    let archivePollTimer = null;
-    let bgmHarvestState = createBgmHarvestState();  // 第17期:背景音乐收割作业状态(与 SSE/历史任务完全独立)
-    let bgmPollSeq = 0;       // BGM 轮询代次;404/卸载/重新点击使旧轮询失效
-    let bgmPollTimer = null;
-    let bgmPollController = null;
-    const BGM_JOB_STORAGE_KEY = "wf_monitor_bgm_job_id";
 
     try { threadInput.value = localStorage.getItem("wf_monitor_thread") || ""; } catch (e) {}
 
@@ -1071,6 +856,8 @@
       const rows = items.map((it) => `<tr>`
         + `<td>${escapeHtml(it.name || "—")}</td>`
         + `<td>${escapeHtml(it.cache_status || "—")}</td>`
+        + `<td>${escapeHtml(it.cache_source || "—")}</td>`
+        + `<td>${escapeHtml(it.manifest_status || "—")}</td>`
         + `<td>${escapeHtml(it.sdk_compatibility || "—")}</td>`
         + `<td>${it.cache_ready ? "是" : "否"}</td>`
         + `<td>${it.compiler_eligible ? "是" : "否"}</td></tr>`).join("");
@@ -1078,6 +865,7 @@
         + ` · applied=${escapeHtml(String(f.draft_applied))} · consistency=${escapeHtml(f.consistency || "—")}`
         + ` · ownership=${escapeHtml(f.ownership || "—")}</li>`).join("");
       const orphanText = orphan.map((o) => `${o.name || o.effect_id || o.material_id || "—"}(${o.kind || "flower"})`).join(", ");
+      const cacheHints = [...new Set(items.map((it) => it.recovery_hint).filter(Boolean))];
       return `<div class="jy-section"><h3>花字资源池 ${jyBadge(flowers.status)}</h3>`
         + `<div class="jy-kv"><span>池大小 <b>${items.length}</b></span>`
         + `<span>启用 <b>${flowers.enabled ? "是" : "否"}</b></span>`
@@ -1088,28 +876,36 @@
         + `<div class="jy-kv"><span>气泡预览 <b>${escapeHtml(bubble.status || "—")}</b>`
         + `${bubble.selected ? ` (${escapeHtml(bubble.selected.name || bubble.selected.effect_id || "—")})` : ""}</span></div>`
         + (rows
-          ? `<table class="jy-table"><thead><tr><th>名称</th><th>缓存</th><th>SDK</th><th>缓存可用</th><th>可编译</th></tr></thead><tbody>${rows}</tbody></table>`
+          ? `<table class="jy-table"><thead><tr><th>名称</th><th>缓存状态</th><th>来源</th><th>manifest</th><th>SDK</th><th>缓存可用</th><th>可编译</th></tr></thead><tbody>${rows}</tbody></table>`
           : `<div class="hint">花字资源库为空或不可读</div>`)
         + `<div class="hint">草稿已应用花字(${applied.length}):</div>`
         + (appliedRows ? `<ul class="jy-list">${appliedRows}</ul>` : `<div class="hint">无</div>`)
         + (orphan.length ? `<div class="hint">孤立素材:${escapeHtml(orphanText)}</div>` : "")
+        + (cacheHints.length ? `<div class="hint">缓存恢复提示:${escapeHtml(cacheHints.join(" "))}</div>` : "")
         + `</div>`;
     }
 
     function renderJyAnimations(anims) {
       if (!anims) return "";
       const items = Array.isArray(anims.items) ? anims.items : [];
+      const outroItems = Array.isArray(anims.outro_items) ? anims.outro_items : [];
       const applied = Array.isArray(anims.draft_applied) ? anims.draft_applied : [];
       const orphan = Array.isArray(anims.orphan_materials) ? anims.orphan_materials : [];
       const sel = anims.selection_preview || {};
+      const outroSel = anims.outro_selection_preview || {};
       const hook = anims.opening_title_animation || {};
       const hookCands = Array.isArray(hook.candidates) ? hook.candidates : [];
       const hookApplied = Array.isArray(hook.draft_applied) ? hook.draft_applied : [];
-      const rows = items.slice(0, 120).map((it) => `<tr>`
+      const animRow = (it) => `<tr>`
         + `<td>${escapeHtml(it.name || "—")}</td>`
         + `<td>${it.verified ? "是" : "否"}</td>`
+        + `<td>${escapeHtml(it.cache_status || (it.cache_available ? "ready" : "—"))}</td>`
+        + `<td>${escapeHtml(it.cache_source || "—")}</td>`
+        + `<td>${escapeHtml(it.manifest_status || "—")}</td>`
         + `<td>${it.cache_available ? "是" : "否"}</td>`
-        + `<td>${escapeHtml(it.sdk_compatibility || "—")}</td></tr>`).join("");
+        + `<td>${escapeHtml(it.sdk_compatibility || "—")}</td></tr>`;
+      const rows = items.slice(0, 120).map(animRow).join("");
+      const outroRows = outroItems.slice(0, 120).map(animRow).join("");
       const appliedRows = applied.map((f) => `<li>${escapeHtml(f.language || "")} · ${escapeHtml(f.name || f.effect_id || "—")}`
         + ` · type=${escapeHtml(f.type || "—")} · applied=${escapeHtml(String(f.draft_applied))}`
         + ` · identity=${f.identity_complete ? "完整" : "不完整"} · ownership=${escapeHtml(f.ownership || "—")}</li>`).join("");
@@ -1118,21 +914,28 @@
         + ` · sdk=${escapeHtml(c.sdk_compatibility || "—")}</li>`).join("");
       const hookAppliedRows = hookApplied.map((f) => `<li>${escapeHtml(f.name || f.effect_id || "—")}`
         + ` · applied=${escapeHtml(String(f.draft_applied))} · ownership=${escapeHtml(f.ownership || "—")}</li>`).join("");
+      const cacheHints = [...new Set([...items, ...outroItems].map((it) => it.recovery_hint).filter(Boolean))];
       return `<div class="jy-section"><h3>文字动画资源池 ${jyBadge(anims.status)}</h3>`
         + `<div class="jy-kv"><span>intro 池 <b>${anims.intro_pool_size ?? items.length}</b></span>`
         + `<span>verified <b>${anims.verified_count ?? 0}</b></span>`
         + `<span>缓存可用 <b>${anims.cache_available_count ?? 0}</b></span>`
         + `<span>SDK 兼容 <b>${anims.sdk_compatible_count ?? 0}</b></span>`
         + `<span>loop 池 <b>${anims.loop_pool_size ?? 0}</b></span>`
-        + `<span>outro 池 <b>${anims.outro_pool_size ?? 0}</b></span></div>`
+        + `<span>outro 池 <b>${anims.outro_pool_size ?? 0}</b></span>`
+        + `<span>outro 缓存可用 <b>${anims.outro_cache_available_count === undefined || anims.outro_cache_available_count === null ? "未计算" : anims.outro_cache_available_count}</b></span></div>`
         + `<div class="jy-kv"><span>池模式 <b>${escapeHtml(anims.pool_mode || "—")}</b></span>`
         + `<span>配置名 <b>${escapeHtml(anims.configured_name || "—")}</b></span>`
         + `<span>选择预览 <b>${escapeHtml(sel.status || "—")}</b></span>`
         + `${sel.selected ? `<span>选中 <b>${escapeHtml(sel.selected.name || sel.selected.effect_id || "—")}</b></span>` : ""}`
-        + `${sel.degraded_reason ? `<span>降级原因 <b>${escapeHtml(sel.degraded_reason)}</b></span>` : ""}</div>`
+        + `${sel.degraded_reason ? `<span>降级原因 <b>${escapeHtml(sel.degraded_reason)}</b></span>` : ""}`
+        + `<span>outro 选择预览 <b>${escapeHtml(outroSel.status || "—")}</b></span>`
+        + `${outroSel.selected ? `<span>outro 选中 <b>${escapeHtml(outroSel.selected.name || outroSel.selected.effect_id || "—")}</b></span>` : ""}</div>`
         + (rows
-          ? `<details class="jy-branch"${items.length <= 20 ? " open" : ""}><summary>intro 条目 ${items.length} 条</summary><table class="jy-table"><thead><tr><th>intro 名称</th><th>verified</th><th>缓存可用</th><th>SDK</th></tr></thead><tbody>${rows}</tbody></table></details>`
+          ? `<details class="jy-branch"${items.length <= 20 ? " open" : ""}><summary>intro 条目 ${items.length} 条</summary><table class="jy-table"><thead><tr><th>intro 名称</th><th>verified</th><th>缓存状态</th><th>来源</th><th>manifest</th><th>缓存可用</th><th>SDK</th></tr></thead><tbody>${rows}</tbody></table></details>`
           : `<div class="hint">文字动画资源库为空或不可读</div>`)
+        + (outroRows
+          ? `<details class="jy-branch"><summary>outro 条目 ${outroItems.length} 条</summary><table class="jy-table"><thead><tr><th>outro 名称</th><th>verified</th><th>缓存状态</th><th>来源</th><th>manifest</th><th>缓存可用</th><th>SDK</th></tr></thead><tbody>${outroRows}</tbody></table></details>`
+          : (anims.outro_pool_size ? `<div class="hint">outro 条目 0 条</div>` : ""))
         + `<div class="hint">草稿已应用文字动画(${applied.length}):</div>`
         + (appliedRows ? `<ul class="jy-list">${appliedRows}</ul>` : `<div class="hint">无</div>`)
         + `<div class="hint">开场标题动画候选(${hookCands.length}):</div>`
@@ -1140,6 +943,40 @@
         + `<div class="hint">开场标题草稿已应用动画(${hookApplied.length}):</div>`
         + (hookAppliedRows ? `<ul class="jy-list">${hookAppliedRows}</ul>` : `<div class="hint">无</div>`)
         + (orphan.length ? `<div class="hint">孤立动画素材:${orphan.length} 条</div>` : "")
+        + (cacheHints.length ? `<div class="hint">缓存恢复提示:${escapeHtml(cacheHints.join(" "))}</div>` : "")
+        + `</div>`;
+    }
+
+    function renderJyAssociations(assoc) {
+      if (!assoc || typeof assoc !== "object") return "";
+      const n = (key) => Number(assoc[key]) || 0;
+      const refs = n("raw_ref_count");
+      const duplicateRefs = n("duplicate_ref_count");
+      const dangling = n("dangling_ref_count");
+      const ambiguous = n("ambiguous_association_count");
+      const identityConflicts = n("material_identity_conflict_count");
+      const resolved = n("association_resolved_count");
+      const needNote = refs > 0
+        && (duplicateRefs > 0 || dangling > 0 || ambiguous > 0 || identityConflicts > 0 || resolved === 0);
+      return `<div class="jy-section"><h3>草稿关联（只读统计）</h3>`
+        + `<div class="jy-kv">`
+        + `<span>材料记录 <b>${n("material_row_count")}</b></span>`
+        + `<span>唯一材料ID <b>${n("material_unique_id_count")}</b></span>`
+        + `<span>重复ID <b>${n("material_duplicate_id_count")}</b></span>`
+        + `<span>同身份重复 <b>${n("material_same_identity_duplicate_count")}</b></span>`
+        + `<span>身份冲突 <b>${identityConflicts}</b></span>`
+        + `<span>引用记录 <b>${refs}</b></span>`
+        + `<span>唯一引用 <b>${n("unique_ref_count")}</b></span>`
+        + `<span>重复引用 <b>${duplicateRefs}</b></span>`
+        + `<span>悬空引用 <b>${dangling}</b></span>`
+        + `<span>唯一资源身份 <b>${n("unique_resource_identities")}</b></span>`
+        + `<span>关联可解析 <b>${resolved}</b></span>`
+        + `<span>歧义关联 <b>${ambiguous}</b></span>`
+        + `<span>GUI验证 <b>unknown</b></span>`
+        + `</div>`
+        + (needNote
+          ? `<div class="hint">草稿存在引用，但部分关联无法唯一解析或未匹配当前模板库（仅统计，不修改草稿）。</div>`
+          : "")
         + `</div>`;
     }
 
@@ -1172,6 +1009,7 @@
         + `</div>`
         + renderJyFlowers(snapshot.flowers)
         + renderJyAnimations(snapshot.text_animations)
+        + renderJyAssociations(text.resource_associations)
         + `<div class="jy-section"><h3>警告(${warnings.length})</h3>`
         + (warnings.length
           ? `<ul class="jy-list">${warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("")}</ul>`
@@ -1179,656 +1017,85 @@
         + `</div>`;
     }
 
-    function renderJyComputePanel() {
-      const view = getComputePanelView(jianyingSyncState);
-      jyComputeBadge.textContent = view.badgeLabel;
-      jyComputeBadge.className = "st" + (view.badgeClass ? ` ${view.badgeClass}` : "");
-      jyComputeStage.textContent = view.stageLabel || "";
-      if (view.active) {
-        jyComputeProgress.hidden = false;
-        jyComputeProgress.setAttribute("aria-valuenow", String(view.percent));
-        jyComputeProgress.setAttribute("aria-valuetext", view.progressText || view.badgeLabel);
-        jyComputeBar.style.width = `${view.percent}%`;
-        jyComputeBar.className = "jy-bar" + (view.badgeClass ? ` ${view.badgeClass}` : "");
-        jyComputeCurrent.hidden = !view.currentText;
-        jyComputeCurrent.textContent = view.currentText ? `当前状态：${view.currentText}` : "";
-        jyComputeCategories.hidden = !view.categories.length;
-        jyComputeCategories.innerHTML = view.categories.map((cat) => {
-          const cls = cat.cls ? ` ${cat.cls}` : "";
-          const title = [cat.summary, cat.issueCount ? `异常提示 ${cat.issueCount} 条` : ""]
-            .filter(Boolean).join(" · ");
-          return `<span class="jy-cat${cls}" title="${escapeHtml(title)}">`
-            + `${escapeHtml(cat.label)} ${escapeHtml(cat.statusLabel)}`
-            + ` · 成功 ${cat.successCount} / 失败 ${cat.failureCount}</span>`;
-        }).join("");
-        jyComputeCounts.hidden = false;
-        jyComputeCounts.textContent =
-          `成功 ${view.successCount} · 失败 ${view.failureCount} · 异常提示 ${view.issueCount} 条`
-          + (view.taskLabel ? ` · ${view.taskLabel}` : "");
-        jyComputeIssues.hidden = false;
-        jyComputeIssues.innerHTML = view.issues.length
-          ? view.issues.map((it) =>
-            `<li class="jy-issue-${it.level}">[${escapeHtml(it.levelLabel)}] ${escapeHtml(it.message)}</li>`
-          ).join("")
-          : `<li class="jy-issue-empty">异常提示：无</li>`;
-        jyComputeResult.hidden = !view.resultSummary;
-        jyComputeResult.textContent = view.resultSummary ? `最终结果：${view.resultSummary}` : "";
-      } else {
-        jyComputeProgress.hidden = true;
-        jyComputeCurrent.hidden = true;
-        jyComputeCategories.hidden = true;
-        jyComputeCategories.innerHTML = "";
-        jyComputeCounts.hidden = true;
-        jyComputeIssues.hidden = true;
-        jyComputeIssues.innerHTML = "";
-        jyComputeResult.hidden = true;
-        jyComputeResult.textContent = "";
-      }
-      jyComputeHint.hidden = view.active && !view.staleNotice;
-      jyComputeHint.textContent = view.staleNotice
-        || "点击顶部「更新文字/花字/动画」只读计算当前任务的文字、花字与动画状态。";
-    }
-
-    function renderJianyingSync() {
-      const view = getSyncButtonView(jianyingSyncState);
-      btnSyncJianyingContent.disabled = view.disabled;
-      btnSyncJianyingContent.textContent = view.label;
-      jianyingSyncStatus.textContent = jianyingSyncState.statusText || "";
-      jianyingSyncStatus.setAttribute("aria-busy", view.busy ? "true" : "false");
-      const phaseCls = {
-        syncing: "jy-syncing",
-        success: "jy-success",
-        partial: "jy-partial",
-        error: "jy-error",
-      }[jianyingSyncState.phase] || "";
-      jianyingSyncStatus.className = phaseCls;
-      const snapshot = jianyingSyncState.snapshot;
-      if (snapshot) {
-        jianyingContentDetails.hidden = false;
-        jianyingDetailsSummary.textContent =
-          `剪映内容快照详情 · ${snapshot.thread_id ? `任务 ${snapshot.thread_id}` : "仅全局资源池"}`;
-        renderJianyingDetails(snapshot);
-      }
-      renderJyComputePanel();
-    }
-
-    function stopJianyingPoll() {
-      if (jianyingPollTimer) {
-        clearTimeout(jianyingPollTimer);
-        jianyingPollTimer = null;
-      }
-    }
-
-    function scheduleJianyingPoll(jobId, seq, attempt) {
-      stopJianyingPoll();
-      if (!jobId || seq !== jianyingPollSeq) return;
-      jianyingPollTimer = setTimeout(
-        () => pollJianyingJob(jobId, seq, attempt),
-        attempt > 0 ? 1500 : JIANYING_JOB_POLL_MS,
-      );
-    }
-
-    async function pollJianyingJob(jobId, seq, attempt) {
-      jianyingPollTimer = null;
-      if (seq !== jianyingPollSeq) return;
-      let data = null;
-      try {
-        const r = await fetch(CONSOLE_API_PATHS.refreshJianyingContentStatus(jobId), {
-          headers: { Accept: "application/json" },
-        });
-        data = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          if (r.status === 404) {
-            if (seq !== jianyingPollSeq) return;
-            jianyingSyncState = applySyncFailure(jianyingSyncState, {
-              status: 404,
-              detail: "计算状态已丢失（服务可能已重启），请重新点击",
-            });
-            renderJianyingSync();
-            return;
-          }
-          throw { status: r.status, detail: String((data && data.detail) || r.statusText || "") };
-        }
-      } catch (err) {
-        if (seq !== jianyingPollSeq) return;
-        if (attempt + 1 >= 3) {
-          jianyingSyncState = applySyncFailure(jianyingSyncState, err);
-          renderJianyingSync();
-          return;
-        }
-        jianyingSyncState = {
-          ...jianyingSyncState,
-          pollNotice: "进度查询失败，正在重试…",
-          statusText: "进度查询失败，正在重试…",
-        };
-        renderJianyingSync();
-        scheduleJianyingPoll(jobId, seq, attempt + 1);
-        return;
-      }
-      if (seq !== jianyingPollSeq) return;
-      const job = data && data.job_id ? data : null;
-      if (!job) {
-        jianyingSyncState = applySyncFailure(jianyingSyncState, { status: 0, detail: "响应格式异常" });
-        renderJianyingSync();
-        return;
-      }
-      jianyingSyncState = applyJobSnapshot(jianyingSyncState, {
-        job,
-        currentThreadId: currentJianyingThreadId(),
-      });
-      renderJianyingSync();
-      if (isJobTerminal(job)) return;
-      if (!jianyingSyncState.inFlight) return;
-      scheduleJianyingPoll(jobId, seq, 0);
-    }
-
-    btnSyncJianyingContent.addEventListener("click", async () => {
+    // 第18期:剪映资源更新页入口(把原页当前任务上下文编码到 URL)
+    btnJianyingResourceUpdate.addEventListener("click", () => {
       const threadId = currentJianyingThreadId();
-      const started = beginSync(jianyingSyncState, threadId);
-      if (!started.shouldFetch) return;
-      jianyingSyncState = started.state;
-      const seq = ++jianyingPollSeq;
-      stopJianyingPoll();
-      renderJianyingSync();
-      try {
-        const job = await postJson(CONSOLE_API_PATHS.refreshJianyingContent, buildSyncPayload(threadId));
-        if (seq !== jianyingPollSeq) return;
-        if (!job || !job.job_id) {
-          jianyingSyncState = applySyncFailure(jianyingSyncState, { status: 0, detail: "响应格式异常" });
-          renderJianyingSync();
-          return;
-        }
-        jianyingSyncState = applyRefreshStarted(jianyingSyncState, { job });
-        renderJianyingSync();
-        if (isJobTerminal(job)) {
-          jianyingSyncState = applyJobSnapshot(jianyingSyncState, {
-            job,
-            currentThreadId: currentJianyingThreadId(),
-          });
-          renderJianyingSync();
-          return;
-        }
-        scheduleJianyingPoll(job.job_id, seq, 0);
-      } catch (err) {
-        if (seq !== jianyingPollSeq) return;
-        jianyingSyncState = applySyncFailure(jianyingSyncState, err);
-        renderJianyingSync();
-      }
+      const url = new URL("/static/jianying_resource_update.html", location.origin);
+      if (threadId) url.searchParams.set("thread_id", threadId);
+      window.open(url.href, "_blank", "noopener,noreferrer");
     });
-    renderJianyingSync();
 
-    // 页面初始化恢复最近一次计算作业(不触碰 SSE 与历史任务状态)
-    (async () => {
+    // 第18期:右侧快照详情桥接(新页计算完成 BroadcastChannel 通知 + focus/pageshow latest 只读兜底)
+    const JIANYING_SNAPSHOT_CHANNEL = "wf-monitor-jianying-snapshot";
+    let jianyingSnapshotChannel = null;
+    let jianyingDetailsReqSeq = 0;
+
+    function isUsableJianyingSnapshot(snapshot) {
+      return !!snapshot && typeof snapshot === "object";
+    }
+
+    function showMonitorJianyingSnapshot(snapshot) {
+      if (!isUsableJianyingSnapshot(snapshot)) return;
+      jianyingContentDetails.hidden = false;
+      jianyingDetailsSummary.textContent =
+        `剪映内容快照详情 · ${snapshot.thread_id ? `任务 ${snapshot.thread_id}` : "仅全局资源池"}`;
+      renderJianyingDetails(snapshot);
+    }
+
+    function handleJianyingSnapshotMessage(event) {
+      const msg = event && event.data;
+      if (!msg || typeof msg !== "object" || msg.type !== "jianying_snapshot_updated") return;
+      if (!isUsableJianyingSnapshot(msg.snapshot)) return;
+      if (normalizeThreadId(msg.thread_id) !== normalizeThreadId(currentJianyingThreadId())) return;
+      jianyingDetailsReqSeq += 1;  // 即时消息优先于在途只读响应,避免旧响应覆盖新快照
+      showMonitorJianyingSnapshot(msg.snapshot);
+    }
+
+    function openJianyingSnapshotChannel() {
+      if (jianyingSnapshotChannel || typeof BroadcastChannel === "undefined") return;
+      try {
+        jianyingSnapshotChannel = new BroadcastChannel(JIANYING_SNAPSHOT_CHANNEL);
+        jianyingSnapshotChannel.addEventListener("message", handleJianyingSnapshotMessage);
+      } catch (e) {
+        jianyingSnapshotChannel = null;
+      }
+    }
+
+    function closeJianyingSnapshotChannel() {
+      if (!jianyingSnapshotChannel) return;
+      try {
+        jianyingSnapshotChannel.removeEventListener("message", handleJianyingSnapshotMessage);
+        jianyingSnapshotChannel.close();
+      } catch (e) {}
+      jianyingSnapshotChannel = null;
+    }
+
+    async function refreshMonitorJianyingDetails() {
+      const seq = ++jianyingDetailsReqSeq;
       try {
         const r = await fetch(CONSOLE_API_PATHS.refreshJianyingContentLatest, {
-          headers: { Accept: "application/json" },
+          headers: { Accept: "application/json" }, cache: "no-store",
         });
         if (!r.ok) return;
         const data = await r.json();
+        if (seq !== jianyingDetailsReqSeq) return;
         const job = data && data.job;
-        if (!job || !job.job_id) return;
-        const seq = ++jianyingPollSeq;
-        jianyingSyncState = restoreJobState(jianyingSyncState, {
-          job,
-          currentThreadId: currentJianyingThreadId(),
-        });
-        renderJianyingSync();
-        if (!isJobTerminal(job) && jianyingSyncState.inFlight) {
-          scheduleJianyingPoll(job.job_id, seq, 0);
-        }
-      } catch (e) { /* 恢复失败保持空闲态,不阻塞页面 */ }
-    })();
-
-    // ------------------------------------------------------------------
-    // 第17期:背景音乐收割(顶栏按钮 + 左下状态面板;独立轮询,不触碰 SSE/历史任务)
-    // ------------------------------------------------------------------
-    function saveBgmJobId(jobId) {
-      try { if (jobId) localStorage.setItem(BGM_JOB_STORAGE_KEY, jobId); } catch (e) {}
-    }
-    function clearSavedBgmJob() {
-      try { localStorage.removeItem(BGM_JOB_STORAGE_KEY); } catch (e) {}
-    }
-    function renderBgmKeywordTable(table, addedKeywords) {
-      bgmKeywordList.innerHTML = "";
-      const tags = table && Array.isArray(table.tags) ? table.tags : [];
-      const added = Array.isArray(addedKeywords) ? addedKeywords : [];
-      const addedSet = new Set(added.map((x) => String(x).toLowerCase()));
-      if (!tags.length) {
-        const empty = document.createElement("div");
-        empty.className = "hint";
-        empty.textContent = "暂无关键词数据";
-        bgmKeywordList.appendChild(empty);
-      }
-      for (const tag of tags) {
-        const row = document.createElement("div");
-        row.className = "bgm-kw-row";
-        const label = document.createElement("span");
-        label.className = "bgm-kw-tag";
-        label.textContent = `${tag.label || tag.tag || ""}：`;
-        row.appendChild(label);
-        const kws = Array.isArray(tag.keywords) ? tag.keywords : [];
-        for (const kw of kws) {
-          const chip = document.createElement("span");
-          const text = String(kw);
-          chip.className = "bgm-kw-chip" + (addedSet.has(text.toLowerCase()) ? " is-new" : "");
-          chip.textContent = text;
-          row.appendChild(chip);
-        }
-        bgmKeywordList.appendChild(row);
-      }
-      bgmKeywordMeta.textContent = table && table.total_keywords != null
-        ? `共 ${Number(table.total_keywords) || 0} 个关键词`
-        : "";
-      if (added.length) {
-        bgmKeywordAdded.hidden = false;
-        bgmKeywordAdded.textContent = `本次新增关键词：${added.join("、")}`;
-      } else {
-        bgmKeywordAdded.hidden = true;
-        bgmKeywordAdded.textContent = "";
-      }
+        if (!job || !job.job_id || !isUsableJianyingSnapshot(job.snapshot)) return;
+        if (normalizeThreadId(job.thread_id) !== normalizeThreadId(currentJianyingThreadId())) return;
+        showMonitorJianyingSnapshot(job.snapshot);
+      } catch (e) { /* 只读恢复失败不清除已有详情 */ }
     }
 
-    function renderBgmHarvest() {
-      const view = getBgmHarvestPanelView(bgmHarvestState);
-      const jobResult = bgmHarvestState.job && bgmHarvestState.job.result
-        ? bgmHarvestState.job.result
-        : null;
-      if (jobResult && jobResult.keyword_table) {
-        renderBgmKeywordTable(jobResult.keyword_table, jobResult.added_keywords || []);
-      }
-      const button = getBgmHarvestButtonView(bgmHarvestState);
-      btnHarvestBgm.disabled = button.disabled;
-      btnHarvestBgm.textContent = button.label;
-      btnHarvestBgm.setAttribute("aria-busy", button.busy ? "true" : "false");
-      bgmHarvestPanel.dataset.active = view.active ? "true" : "false";
-      bgmHarvestBadge.textContent = view.badgeLabel;
-      bgmHarvestBadge.className = "st" + (view.badgeClass ? ` ${view.badgeClass}` : "");
-      bgmHarvestStage.textContent = view.stageLabel || "";
-      if (view.active) {
-        bgmHarvestProgress.hidden = false;
-        bgmHarvestProgress.setAttribute("aria-valuenow", String(view.percent));
-        bgmHarvestProgress.setAttribute("aria-valuetext", view.progressText || view.badgeLabel);
-        bgmHarvestProgress.setAttribute("aria-busy", view.busy ? "true" : "false");
-        bgmHarvestBar.style.width = `${view.percent}%`;
-        bgmHarvestBar.className = "bgm-bar" + (view.badgeClass ? ` ${view.badgeClass}` : "");
-        bgmHarvestCurrent.hidden = !view.currentText;
-        bgmHarvestCurrent.textContent = view.currentText ? `当前状态：${view.currentText}` : "";
-        bgmHarvestCounts.hidden = !view.countsText;
-        bgmHarvestCounts.textContent = view.countsText || "";
-        bgmHarvestIssues.hidden = !view.issues.length;
-        bgmHarvestIssues.innerHTML = "";
-        for (const item of view.issues) {
-          const li = document.createElement("li");
-          li.className = `bgm-issue-${item.level}`;
-          li.textContent = `[${item.levelLabel}] ${item.message}`;
-          bgmHarvestIssues.appendChild(li);
-        }
-        if (view.issuesTruncated) {
-          const li = document.createElement("li");
-          li.className = "bgm-issue-info";
-          li.textContent = `异常提示过多，仅展示前 ${view.issues.length} 条（共 ${view.issuesTotal} 条）`;
-          bgmHarvestIssues.appendChild(li);
-        }
-        bgmHarvestResult.hidden = !view.resultSummary;
-        bgmHarvestResult.textContent = view.resultSummary ? `最终结果：${view.resultSummary}` : "";
-      } else {
-        bgmHarvestProgress.hidden = true;
-        bgmHarvestCurrent.hidden = true;
-        bgmHarvestCurrent.textContent = "";
-        bgmHarvestCounts.hidden = true;
-        bgmHarvestCounts.textContent = "";
-        bgmHarvestIssues.hidden = true;
-        bgmHarvestIssues.innerHTML = "";
-        bgmHarvestResult.hidden = true;
-        bgmHarvestResult.textContent = "";
-      }
-      bgmHarvestHint.hidden = !view.hintText;
-      bgmHarvestHint.textContent = view.hintText || "";
-    }
-
-    function stopBgmPoll() {
-      if (bgmPollTimer) {
-        clearTimeout(bgmPollTimer);
-        bgmPollTimer = null;
-      }
-      if (bgmPollController) {
-        const controller = bgmPollController;
-        bgmPollController = null;
-        try { controller.abort(); } catch (e) {}
-      }
-    }
-
-    function scheduleBgmPoll(seq) {
-      if (bgmPollTimer) {
-        clearTimeout(bgmPollTimer);
-        bgmPollTimer = null;
-      }
-      if (seq !== bgmPollSeq) return;
-      if (!shouldSchedulePoll(bgmHarvestState)) return;
-      const hidden = document.visibilityState === "hidden";
-      const delay = getPollDelayMs(bgmHarvestState, { hidden });
-      bgmPollTimer = setTimeout(() => { pollBgmJob(seq); }, delay);
-    }
-
-    async function pollBgmJob(seq) {
-      bgmPollTimer = null;
-      if (seq !== bgmPollSeq) return;
-      if (!shouldSchedulePoll(bgmHarvestState)) return;
-      const jobId = bgmHarvestState.jobId;
-      if (!jobId) return;
-      bgmHarvestState = markPollStarted(bgmHarvestState);
-      renderBgmHarvest();
-      const controller = new AbortController();
-      bgmPollController = controller;
-      let data = null;
-      try {
-        const r = await fetch(CONSOLE_API_PATHS.harvestBgmStatus(jobId), {
-          headers: { Accept: "application/json" }, cache: "no-store", signal: controller.signal,
-        });
-        data = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          if (seq !== bgmPollSeq) return;
-          bgmHarvestState = applyPollError(bgmHarvestState, {
-            status: r.status, detail: String((data && data.detail) || r.statusText || ""),
-          });
-          if (!bgmHarvestState.jobId) {
-            stopBgmPoll();
-            clearSavedBgmJob();
-            renderBgmHarvest();
-            return;
-          }
-          renderBgmHarvest();
-          scheduleBgmPoll(seq);
-          return;
-        }
-      } catch (err) {
-        if (controller.signal.aborted) return;
-        if (seq !== bgmPollSeq) return;
-        bgmHarvestState = applyPollError(bgmHarvestState, {
-          status: 0, detail: String((err && err.message) || ""),
-        });
-        renderBgmHarvest();
-        scheduleBgmPoll(seq);
-        return;
-      } finally {
-        if (bgmPollController === controller) bgmPollController = null;
-      }
-      if (seq !== bgmPollSeq) return;
-      if (!data || !data.job || !data.job.job_id) {
-        bgmHarvestState = applyHarvestFailure(bgmHarvestState, { status: 0, detail: "响应格式异常" });
-        clearSavedBgmJob();
-        renderBgmHarvest();
-        return;
-      }
-      bgmHarvestState = applyBgmJobSnapshot(bgmHarvestState, { job: data.job });
-      if (isHarvestBusy(bgmHarvestState)) saveBgmJobId(bgmHarvestState.jobId);
-      else clearSavedBgmJob();
-      renderBgmHarvest();
-      if (shouldSchedulePoll(bgmHarvestState)) scheduleBgmPoll(seq);
-    }
-
-    btnHarvestBgm.addEventListener("click", async () => {
-      const started = beginHarvest(bgmHarvestState);
-      if (!started.shouldFetch) return;
-      bgmHarvestState = started.state;
-      const seq = ++bgmPollSeq;
-      stopBgmPoll();
-      renderBgmHarvest();
-      try {
-        const resp = await postJson(CONSOLE_API_PATHS.harvestBgm, {});
-        if (seq !== bgmPollSeq) return;
-        if (!resp || !resp.job_id) {
-          bgmHarvestState = applyHarvestFailure(bgmHarvestState, { status: 0, detail: "响应格式异常" });
-          renderBgmHarvest();
-          return;
-        }
-        bgmHarvestState = applyHarvestStarted(bgmHarvestState, resp);
-        saveBgmJobId(bgmHarvestState.jobId);
-        renderBgmHarvest();
-        if (shouldSchedulePoll(bgmHarvestState)) scheduleBgmPoll(seq);
-      } catch (err) {
-        if (seq !== bgmPollSeq) return;
-        bgmHarvestState = applyHarvestFailure(bgmHarvestState, err);
-        renderBgmHarvest();
-      }
+    openJianyingSnapshotChannel();
+    refreshMonitorJianyingDetails();
+    window.addEventListener("pageshow", () => {
+      openJianyingSnapshotChannel();
+      refreshMonitorJianyingDetails();
     });
-
-    document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden") {
-        if (bgmPollTimer) {
-          clearTimeout(bgmPollTimer);
-          bgmPollTimer = null;
-        }
-        scheduleBgmPoll(bgmPollSeq);
-        return;
-      }
-      if (bgmPollTimer) {
-        clearTimeout(bgmPollTimer);
-        bgmPollTimer = null;
-      }
-      if (shouldSchedulePoll(bgmHarvestState)) pollBgmJob(bgmPollSeq);
+    window.addEventListener("focus", () => {
+      refreshMonitorJianyingDetails();
     });
-
-    function cleanupBgmPolling() {
-      bgmPollSeq += 1;
-      stopBgmPoll();
-    }
-    window.addEventListener("pagehide", cleanupBgmPolling);
-    window.addEventListener("beforeunload", cleanupBgmPolling);
-
-    renderBgmHarvest();
-
-    // 页面初始化恢复最近一次 BGM 收割作业(服务端 /latest 为权威;不触碰 SSE 与历史任务)
-    (async () => {
-      const initSeq = bgmPollSeq;
-      try {
-        const r = await fetch(CONSOLE_API_PATHS.harvestBgmLatest, {
-          headers: { Accept: "application/json" }, cache: "no-store",
-        });
-        if (!r.ok) return;
-        const data = await r.json();
-        if (bgmPollSeq !== initSeq) return;
-        const job = data && data.job ? data.job : null;
-        bgmHarvestState = restoreFromLatest(bgmHarvestState, { job });
-        if (isHarvestBusy(bgmHarvestState)) saveBgmJobId(bgmHarvestState.jobId);
-        else clearSavedBgmJob();
-        renderBgmHarvest();
-        if (shouldSchedulePoll(bgmHarvestState)) scheduleBgmPoll(++bgmPollSeq);
-      } catch (e) { /* 恢复失败保持空闲态,不阻塞页面 */ }
-    })();
-
-    // 第18期:初始化维护关键词表(收割完成后由 job.result.keyword_table 立即刷新)
-    (async () => {
-      try {
-        const r = await fetch(CONSOLE_API_PATHS.harvestBgmKeywords, {
-          headers: { Accept: "application/json" }, cache: "no-store",
-        });
-        if (!r.ok) return;
-        const data = await r.json();
-        if (data && data.keyword_table) renderBgmKeywordTable(data.keyword_table, []);
-      } catch (e) { /* 读取失败保持空表,不阻塞页面 */ }
-    })();
-
-    // ------------------------------------------------------------------
-    // 第18期:当前草稿资源归档(显式写项目 resource/;独立作业/轮询,不触碰 SSE/历史任务)
-    // ------------------------------------------------------------------
-    function renderArchivePanel() {
-      const view = getArchivePanelView(archiveState);
-      const btnView = getArchiveButtonView(archiveState);
-      const statusView = getArchiveStatusView(archiveState);
-      btnArchiveJianyingResources.disabled = btnView.disabled;
-      btnArchiveJianyingResources.textContent = btnView.label;
-      jianyingArchiveStatus.textContent = statusView.text;
-      jianyingArchiveStatus.setAttribute("aria-busy", statusView.busy ? "true" : "false");
-      jianyingArchiveStatus.className = statusView.className || "";
-      jyArchiveBadge.textContent = view.badgeLabel;
-      jyArchiveBadge.className = "st" + (view.badgeClass ? ` ${view.badgeClass}` : "");
-      jyArchiveStage.textContent = view.stageLabel || "";
-      if (view.active) {
-        jyArchiveProgress.hidden = false;
-        jyArchiveProgress.setAttribute("aria-valuenow", String(view.percent));
-        jyArchiveProgress.setAttribute("aria-valuetext", view.progressText || view.badgeLabel);
-        jyArchiveBar.style.width = `${view.percent}%`;
-        jyArchiveBar.className = "jy-bar" + (view.badgeClass ? ` ${view.badgeClass}` : "");
-        jyArchiveCurrent.hidden = !view.currentText;
-        jyArchiveCurrent.textContent = view.currentText ? `当前状态：${view.currentText}` : "";
-        jyArchiveCounts.hidden = !view.countsText;
-        jyArchiveCounts.textContent = view.countsText;
-        jyArchiveIssues.hidden = !view.showIssues;
-        jyArchiveIssues.innerHTML = view.issues.length
-          ? view.issues.map((it) =>
-            `<li class="jy-issue-${it.level}">[${escapeHtml(it.levelLabel)}] ${escapeHtml(it.message)}</li>`
-          ).join("")
-          : "";
-        jyArchiveResult.hidden = !view.showResult;
-        jyArchiveResult.textContent = view.showResult ? `最终结果：${view.resultSummary}` : "";
-      } else {
-        jyArchiveProgress.hidden = true;
-        jyArchiveCurrent.hidden = true;
-        jyArchiveCurrent.textContent = "";
-        jyArchiveCounts.hidden = true;
-        jyArchiveCounts.textContent = "";
-        jyArchiveIssues.hidden = true;
-        jyArchiveIssues.innerHTML = "";
-        jyArchiveResult.hidden = true;
-        jyArchiveResult.textContent = "";
-      }
-      jyArchiveHint.hidden = view.active && !view.staleNotice;
-      jyArchiveHint.textContent = view.staleNotice || view.hintText;
-    }
-
-    function stopArchivePoll() {
-      if (archivePollTimer) {
-        clearTimeout(archivePollTimer);
-        archivePollTimer = null;
-      }
-    }
-
-    function scheduleArchivePoll(jobId, seq, attempt) {
-      stopArchivePoll();
-      if (!jobId || seq !== archivePollSeq) return;
-      archivePollTimer = setTimeout(
-        () => pollArchiveJob(jobId, seq, attempt),
-        attempt > 0 ? 1500 : JIANYING_ARCHIVE_POLL_MS,
-      );
-    }
-
-    async function pollArchiveJob(jobId, seq, attempt) {
-      archivePollTimer = null;
-      if (seq !== archivePollSeq) return;
-      let data = null;
-      try {
-        const r = await fetch(CONSOLE_API_PATHS.archiveJianyingResourcesStatus(jobId), {
-          headers: { Accept: "application/json" }, cache: "no-store",
-        });
-        data = await r.json().catch(() => ({}));
-        if (!r.ok) {
-          if (r.status === 404) {
-            if (seq !== archivePollSeq) return;
-            archiveState = applyArchiveFailure(archiveState, {
-              status: 404,
-              detail: "归档状态已丢失（服务可能已重启），请重新点击",
-            });
-            renderArchivePanel();
-            return;
-          }
-          throw { status: r.status, detail: String((data && data.detail) || r.statusText || "") };
-        }
-      } catch (err) {
-        if (seq !== archivePollSeq) return;
-        if (attempt + 1 >= 3) {
-          archiveState = applyArchiveFailure(archiveState, err);
-          renderArchivePanel();
-          return;
-        }
-        archiveState = {
-          ...archiveState,
-          pollNotice: "进度查询失败，正在重试…",
-          statusText: "进度查询失败，正在重试…",
-        };
-        renderArchivePanel();
-        scheduleArchivePoll(jobId, seq, attempt + 1);
-        return;
-      }
-      if (seq !== archivePollSeq) return;
-      const job = data && data.job_id ? data : null;
-      if (!job) {
-        archiveState = applyArchiveFailure(archiveState, { status: 0, detail: "响应格式异常" });
-        renderArchivePanel();
-        return;
-      }
-      archiveState = applyArchiveJobSnapshot(archiveState, { job });
-      renderArchivePanel();
-      if (isArchiveJobTerminal(job)) return;
-      if (!archiveState.inFlight) return;
-      scheduleArchivePoll(jobId, seq, 0);
-    }
-
-    btnArchiveJianyingResources.addEventListener("click", async () => {
-      const threadId = currentJianyingThreadId();
-      const started = beginArchive(archiveState, threadId);
-      if (!started.shouldFetch) {
-        archiveState = started.state;
-        renderArchivePanel();
-        return;
-      }
-      archiveState = started.state;
-      const seq = ++archivePollSeq;
-      stopArchivePoll();
-      renderArchivePanel();
-      try {
-        const job = await postJson(
-          CONSOLE_API_PATHS.archiveJianyingResources,
-          buildArchivePayload(threadId),
-        );
-        if (seq !== archivePollSeq) return;
-        archiveState = applyArchiveStarted(archiveState, { job });
-        renderArchivePanel();
-        if (isArchiveJobTerminal(job)) {
-          archiveState = applyArchiveJobSnapshot(archiveState, { job });
-          renderArchivePanel();
-          return;
-        }
-        scheduleArchivePoll(job.job_id, seq, 0);
-      } catch (err) {
-        if (seq !== archivePollSeq) return;
-        archiveState = applyArchiveFailure(archiveState, err);
-        renderArchivePanel();
-      }
-    });
-
-    function cleanupArchivePolling() {
-      archivePollSeq += 1;
-      stopArchivePoll();
-    }
-    window.addEventListener("pagehide", cleanupArchivePolling);
-    window.addEventListener("beforeunload", cleanupArchivePolling);
-
-    renderArchivePanel();
-
-    // 页面初始化恢复最近一次归档作业(不触碰 SSE 与历史任务状态)
-    (async () => {
-      const initSeq = archivePollSeq;
-      try {
-        const r = await fetch(CONSOLE_API_PATHS.archiveJianyingResourcesLatest, {
-          headers: { Accept: "application/json" }, cache: "no-store",
-        });
-        if (!r.ok) return;
-        const data = await r.json();
-        if (archivePollSeq !== initSeq) return;
-        const job = data && data.job ? data.job : null;
-        if (!job || !job.job_id) return;
-        archiveState = restoreArchiveJob(archiveState, {
-          job,
-          currentThreadId: currentJianyingThreadId(),
-        });
-        renderArchivePanel();
-        if (!isArchiveJobTerminal(job) && archiveState.inFlight) {
-          scheduleArchivePoll(job.job_id, ++archivePollSeq, 0);
-        }
-      } catch (e) { /* 恢复失败保持空闲态,不阻塞页面 */ }
-    })();
-
+    window.addEventListener("pagehide", closeJianyingSnapshotChannel);
     // 页面就绪即展示历史任务
     loadHistory();
   </script>

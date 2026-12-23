@@ -89,6 +89,10 @@ def test_run_archive_adds_flower_and_animation_and_is_readonly(sync_env, monkeyp
     draft_sha = _sha(ctx["draft_path"])
     result = run_archive(TID)
     assert result["status"] == "completed", result
+    assert result["completion"] == "complete"
+    assert result["has_warnings"] is False
+    assert result["blocking_issue_count"] == 0
+    assert result["counts"]["candidate"] == 2
     assert result["candidate_count"] == 2
     assert result["added"] == 2 and result["failed"] == 0 and result["skipped"] == 0
     assert result["projection_status"] == "updated"
@@ -132,7 +136,13 @@ def test_run_archive_source_missing_skips_and_keeps_registry(sync_env, monkeypat
     r = run_archive(TID)
     assert r["skipped"] == 1 and r["failed"] == 0
     assert r["status"] == "completed_with_warnings"
-    assert any(i["code"] == "source_missing" for i in r["issues"])
+    assert r["completion"] == "partial"
+    assert r["has_warnings"] is True
+    assert r["blocking_issue_count"] >= 1
+    missing_issue = next(i for i in r["issues"] if i["code"] == "source_missing")
+    assert missing_issue["severity"] == "warning"
+    assert missing_issue["blocks_completion"] is True
+    assert missing_issue["source_scope"] == "resource"
     doc_after, _ = load_registry(ctx["resource_root"])
     assert len(doc_after["resources"]) == len(doc_before["resources"]) == 2
 
@@ -153,7 +163,12 @@ def test_run_archive_draft_changed_during_scan_not_committed(sync_env, monkeypat
     assert r["candidate_count"] == 0
     assert r["added"] == 0
     assert r["status"] == "completed_with_warnings"
-    assert any(i["code"] == "draft_changed_during_scan" for i in r["issues"])
+    assert r["completion"] == "partial"
+    assert r["blocking_issue_count"] >= 1
+    changed_issue = next(i for i in r["issues"] if i["code"] == "draft_changed_during_scan")
+    assert changed_issue["severity"] == "warning"
+    assert changed_issue["blocks_completion"] is True
+    assert changed_issue["source_scope"] == "draft"
     doc, exists = load_registry(ctx["resource_root"])
     assert doc["resources"] == []
 
@@ -210,3 +225,42 @@ def test_run_archive_en_branch_associations_merged(sync_env, monkeypatch):
     assert flower["associations"]["drafts"] == ["en/draft_content.json", "zh/draft_content.json"]
     assert flower["associations"]["material_ids"] == ["fx-1", "fx-en-1"]
     assert flower["associations"]["subtitle_ids"] == ["text-1", "text-en-1"]
+
+
+def test_run_archive_complete_with_non_blocking_info_warnings(sync_env, monkeypatch):
+    ctx = _prepare_draft(sync_env, monkeypatch)
+    style = {"id": FLOWER_EFFECT, "path": "cache/artistEffect/placeholder"}
+    draft = _draft(
+        [
+            {
+                "text": "重复引用仍可归档",
+                "start_us": 0,
+                "end_us": 1_000_000,
+                "material_id": "text-1",
+                "refs": ["fx-1", "fx-1", "anim-1"],
+                "effect_style": style,
+            }
+        ],
+        effects=[_flower_material("fx-1"), _flower_material("fx-1")],
+        animations=[_animation_material("anim-1")],
+    )
+    _write_branch(
+        ctx["zh_dir"],
+        draft,
+        _spec(subtitles=[_sub("s1", "重复引用仍可归档", 0, 1_000_000)]),
+    )
+    r = run_archive(TID)
+    assert r["failed"] == 0 and r["skipped"] == 0
+    assert r["added"] == 2
+    # 全部候选处理完成,仅有 info 级重复提示:completion=complete 但仍 has_warnings
+    assert r["completion"] == "complete"
+    assert r["has_warnings"] is True
+    assert r["blocking_issue_count"] == 0
+    # 旧客户端仍看到 legacy completed_with_warnings(兼容保留)
+    assert r["status"] == "completed_with_warnings"
+    codes = {i["code"]: i for i in r["issues"]}
+    assert "duplicate_ref_in_segment" in codes
+    dup = codes["duplicate_ref_in_segment"]
+    assert dup["severity"] == "info"
+    assert dup["blocks_completion"] is False
+    assert dup["source_scope"] == "draft"

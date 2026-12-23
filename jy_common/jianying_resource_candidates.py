@@ -14,9 +14,29 @@ import json
 import re
 from typing import Any
 
+from jy_common.jianying_resource_archive import get_issue_metadata
+
 KIND_FLOWER = "flower"
 KIND_ANIMATION = "animation"
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def _empty_association_stats() -> dict[str, int]:
+    return {
+        "material_row_count": 0,
+        "material_unique_id_count": 0,
+        "material_duplicate_id_count": 0,
+        "material_same_identity_duplicate_count": 0,
+        "material_identity_conflict_count": 0,
+        "raw_ref_count": 0,
+        "unique_ref_count": 0,
+        "distinct_ref_count": 0,
+        "duplicate_ref_count": 0,
+        "dangling_ref_count": 0,
+        "unique_resource_identities": 0,
+        "association_resolved_count": 0,
+        "ambiguous_association_count": 0,
+    }
 
 
 def _norm_text(value: Any) -> str:
@@ -84,7 +104,8 @@ def _issue(
     draft: str = "",
     language: str = "",
     message: str = "",
-) -> dict[str, str]:
+) -> dict[str, Any]:
+    meta = get_issue_metadata(code)
     return {
         "code": code,
         "kind": kind,
@@ -94,20 +115,29 @@ def _issue(
         "draft": draft,
         "language": language,
         "message": message,
+        "severity": meta["severity"],
+        "blocks_completion": bool(meta["blocks_completion"]),
+        "source_scope": meta["source_scope"],
     }
 
 
 def _dedupe_issues(issues: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    seen: set[tuple[tuple[str, str], ...]] = set()
+    seen: set[tuple[tuple[str, Any], ...]] = set()
     out: list[dict[str, Any]] = []
     for issue in issues:
         if not isinstance(issue, dict):
             continue
-        key = tuple(sorted((str(k), str(v)) for k, v in issue.items()))
+        item: dict[str, Any] = {}
+        for k, v in issue.items():
+            if k == "blocks_completion":
+                item[str(k)] = bool(v)
+            else:
+                item[str(k)] = str(v)
+        key = tuple(sorted(item.items()))
         if key in seen:
             continue
         seen.add(key)
-        out.append({str(k): str(v) for k, v in issue.items()})
+        out.append(item)
     out.sort(
         key=lambda it: (
             it.get("code", ""),
@@ -255,6 +285,7 @@ def parse_draft_resource_candidates(
                 "confirmed_count": 0,
                 "orphan_count": 0,
                 "issue_count": len(issues),
+                **_empty_association_stats(),
             },
         }
 
@@ -357,6 +388,11 @@ def parse_draft_resource_candidates(
 
     # ---- 文本轨道段 refs 解析 ----
     referenced_ids: set[str] = set()
+    raw_ref_count = 0
+    per_segment_unique_ref_count = 0
+    duplicate_ref_count = 0
+    dangling_ref_count = 0
+    distinct_refs: set[str] = set()
     # candidate key → accumulator
     candidates: dict[str, dict[str, Any]] = {}
 
@@ -456,6 +492,10 @@ def parse_draft_resource_candidates(
             ref_counts: dict[str, int] = {}
             for ref in refs:
                 ref_counts[ref] = ref_counts.get(ref, 0) + 1
+            raw_ref_count += len(refs)
+            per_segment_unique_ref_count += len(ref_counts)
+            duplicate_ref_count += sum(n - 1 for n in ref_counts.values() if n > 1)
+            distinct_refs.update(r for r in refs if r)
             duplicate_refs = {r for r, n in ref_counts.items() if n > 1}
             if duplicate_refs:
                 warning_codes.add("duplicate_ref_in_segment")
@@ -477,6 +517,7 @@ def parse_draft_resource_candidates(
                 referenced_ids.add(ref)
                 hits = units_by_id.get(ref, [])
                 if not hits:
+                    dangling_ref_count += 1
                     warning_codes.add("dangling_ref")
                     issues.append(
                         _issue(
@@ -644,12 +685,37 @@ def parse_draft_resource_candidates(
             if style_mismatch
             else ("absent" if target["_style_absent"] else ("match" if target["_referenced"] and target["kind"] == KIND_FLOWER else "unknown"))
         )
+        reference_unique = bool(
+            target["_referenced"] and not dup_ref and not ref_incomplete
+        )
+        identity_consistent = bool(not invalid and not conflict and not ambiguous)
+        style_consistent = not style_mismatch
+        association_resolved = bool(
+            target["_referenced"]
+            and reference_unique
+            and identity_consistent
+            and style_consistent
+        )
         keys.update(
             {
                 "name": names[0] if names else "",
                 "name_aliases": names[1:],
                 "md5_source": md5_sources[0] if md5_sources else "",
                 "identity_valid": not invalid,
+                "material_present": True,
+                "segment_referenced": bool(target["_referenced"]),
+                "reference_unique": reference_unique,
+                "identity_consistent": identity_consistent,
+                "style_consistent": style_consistent,
+                "association_resolved": association_resolved,
+                "evidence": {
+                    "material_present": True,
+                    "segment_referenced": bool(target["_referenced"]),
+                    "reference_unique": reference_unique,
+                    "identity_consistent": identity_consistent,
+                    "style_consistent": style_consistent,
+                    "association_resolved": association_resolved,
+                },
                 "association_status": status,
                 "archivable": archivable,
                 "style_consistency": style_consistency,
@@ -729,6 +795,48 @@ def parse_draft_resource_candidates(
     )
     deduped_issues = _dedupe_issues(issues)
     warnings = sorted(set(warning_codes) | {w for c in out_candidates for w in c.get("warnings", [])})
+    unit_signatures = {
+        mid: {unit["signature"] for unit in units}
+        for mid, units in units_by_id.items()
+    }
+    unique_identities = {
+        (record["kind"], record["effect_id"], record["md5"])
+        for unit in all_units
+        for record in unit["records"]
+        if record.get("identity_valid")
+        and record.get("kind")
+        and record.get("effect_id")
+        and record.get("md5")
+    }
+    association_stats = {
+        "material_row_count": len(all_units),
+        "material_unique_id_count": len(units_by_id),
+        "material_duplicate_id_count": sum(
+            1 for units in units_by_id.values() if len(units) > 1
+        ),
+        "material_same_identity_duplicate_count": sum(
+            1
+            for units in units_by_id.values()
+            if len(units) > 1 and len({u["signature"] for u in units}) == 1
+        ),
+        "material_identity_conflict_count": sum(
+            1 for sigs in unit_signatures.values() if len(sigs) > 1
+        ),
+        "raw_ref_count": raw_ref_count,
+        "unique_ref_count": per_segment_unique_ref_count,
+        "distinct_ref_count": len(distinct_refs),
+        "duplicate_ref_count": duplicate_ref_count,
+        "dangling_ref_count": dangling_ref_count,
+        "unique_resource_identities": len(unique_identities),
+        "association_resolved_count": sum(
+            1 for c in out_candidates if c.get("association_resolved")
+        ),
+        "ambiguous_association_count": sum(
+            1
+            for c in out_candidates
+            if c.get("association_status") in ("ambiguous_ref", "identity_conflict")
+        ),
+    }
     return {
         "schema_version": 1,
         "language": language,
@@ -747,6 +855,7 @@ def parse_draft_resource_candidates(
             ),
             "orphan_count": len(orphans),
             "issue_count": len(deduped_issues),
+            **association_stats,
         },
     }
 
@@ -799,6 +908,14 @@ def merge_draft_candidate_results(results: list[dict[str, Any]]) -> dict[str, An
                 current["_reference_count"] = int(assoc.get("reference_count") or 0)
                 current["_archivable"] = bool(cand.get("archivable"))
                 current["_statuses"] = {str(cand.get("association_status") or "")}
+                evidence = cand.get("evidence") if isinstance(cand.get("evidence"), dict) else {}
+                current["_material_present"] = bool(cand.get("material_present", True))
+                current["_segment_referenced"] = bool(cand.get("segment_referenced", False))
+                current["_reference_unique"] = bool(evidence.get("reference_unique", False))
+                current["_identity_consistent"] = bool(evidence.get("identity_consistent", False))
+                current["_style_consistent"] = bool(
+                    evidence.get("style_consistent", cand.get("style_consistency") != "mismatch")
+                )
                 merged[key] = current
                 continue
             current["_names"].update(names)
@@ -815,6 +932,22 @@ def merge_draft_candidate_results(results: list[dict[str, Any]]) -> dict[str, An
             current["_reference_count"] += int(assoc.get("reference_count") or 0)
             current["_archivable"] = current["_archivable"] or bool(cand.get("archivable"))
             current["_statuses"].add(str(cand.get("association_status") or ""))
+            evidence = cand.get("evidence") if isinstance(cand.get("evidence"), dict) else {}
+            current["_material_present"] = current["_material_present"] or bool(
+                cand.get("material_present", True)
+            )
+            current["_segment_referenced"] = current["_segment_referenced"] or bool(
+                cand.get("segment_referenced", False)
+            )
+            current["_reference_unique"] = current["_reference_unique"] and bool(
+                evidence.get("reference_unique", False)
+            )
+            current["_identity_consistent"] = current["_identity_consistent"] and bool(
+                evidence.get("identity_consistent", False)
+            )
+            current["_style_consistent"] = current["_style_consistent"] and bool(
+                evidence.get("style_consistent", cand.get("style_consistency") != "mismatch")
+            )
 
     out: list[dict[str, Any]] = []
     for key, cand in merged.items():
@@ -845,6 +978,15 @@ def merge_draft_candidate_results(results: list[dict[str, Any]]) -> dict[str, An
                 "duplicate_material_id_same_identity", "ref_incomplete", "confirmed",
             ]
             status = next((s for s in order if s in statuses), statuses[0] if statuses else "confirmed")
+        reference_unique = bool(cand["_reference_unique"]) and not conflict
+        identity_consistent = bool(cand["_identity_consistent"]) and not conflict
+        style_consistent = bool(cand["_style_consistent"]) and status != "style_mismatch"
+        association_resolved = bool(
+            cand["_segment_referenced"]
+            and reference_unique
+            and identity_consistent
+            and style_consistent
+        )
         out.append(
             {
                 "key": key,
@@ -856,6 +998,20 @@ def merge_draft_candidate_results(results: list[dict[str, Any]]) -> dict[str, An
                 "md5": cand.get("md5", ""),
                 "md5_source": cand.get("md5_source", ""),
                 "identity_valid": bool(cand.get("identity_valid")) and not conflict,
+                "material_present": bool(cand["_material_present"]),
+                "segment_referenced": bool(cand["_segment_referenced"]),
+                "reference_unique": reference_unique,
+                "identity_consistent": identity_consistent,
+                "style_consistent": style_consistent,
+                "association_resolved": association_resolved,
+                "evidence": {
+                    "material_present": bool(cand["_material_present"]),
+                    "segment_referenced": bool(cand["_segment_referenced"]),
+                    "reference_unique": reference_unique,
+                    "identity_consistent": identity_consistent,
+                    "style_consistent": style_consistent,
+                    "association_resolved": association_resolved,
+                },
                 "association_status": status,
                 "archivable": bool(cand["_archivable"]) and not conflict,
                 "style_consistency": cand.get("style_consistency", "unknown"),
@@ -902,6 +1058,38 @@ def merge_draft_candidate_results(results: list[dict[str, Any]]) -> dict[str, An
     )
     deduped_issues = _dedupe_issues(issues)
     warnings_sorted = sorted(set(warnings) | {w for c in out for w in c.get("warnings", [])})
+    merged_stats = _empty_association_stats()
+    stat_keys = [
+        k
+        for k in merged_stats
+        if k
+        not in (
+            "unique_resource_identities",
+            "association_resolved_count",
+            "ambiguous_association_count",
+        )
+    ]
+    for result in results:
+        if not isinstance(result, dict):
+            continue
+        summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+        for k in stat_keys:
+            merged_stats[k] += int(summary.get(k) or 0)
+    merged_stats["unique_resource_identities"] = len(
+        {
+            (str(c.get("kind") or ""), str(c.get("effect_id") or ""), str(c.get("md5") or ""))
+            for c in out
+            if c.get("identity_valid") and c.get("effect_id") and c.get("md5")
+        }
+    )
+    merged_stats["association_resolved_count"] = sum(
+        1 for c in out if c.get("association_resolved")
+    )
+    merged_stats["ambiguous_association_count"] = sum(
+        1
+        for c in out
+        if c.get("association_status") in ("ambiguous_ref", "identity_conflict")
+    )
     return {
         "schema_version": 1,
         "task_id": sorted(tasks)[0] if tasks else "",
@@ -917,6 +1105,7 @@ def merge_draft_candidate_results(results: list[dict[str, Any]]) -> dict[str, An
             "confirmed_count": sum(1 for c in out if c.get("association_status") == "confirmed"),
             "orphan_count": len(deduped_orphans),
             "issue_count": len(deduped_issues),
+            **merged_stats,
         },
     }
 

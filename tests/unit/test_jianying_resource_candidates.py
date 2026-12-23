@@ -68,6 +68,23 @@ def test_valid_flower_confirmed():
     assert cand["md5_source"] == "explicit"
     assert cand["associations"]["material_ids"] == ["mat-1"]
     assert cand["associations"]["subtitle_ids"] == ["text-1"]
+    assert cand["material_present"] is True
+    assert cand["segment_referenced"] is True
+    assert cand["association_resolved"] is True
+    assert cand["evidence"]["reference_unique"] is True
+    assert cand["evidence"]["identity_consistent"] is True
+    assert cand["evidence"]["style_consistent"] is True
+    summary = out["summary"]
+    assert summary["material_row_count"] == 1
+    assert summary["material_unique_id_count"] == 1
+    assert summary["material_duplicate_id_count"] == 0
+    assert summary["material_identity_conflict_count"] == 0
+    assert summary["raw_ref_count"] == 1
+    assert summary["duplicate_ref_count"] == 0
+    assert summary["dangling_ref_count"] == 0
+    assert summary["unique_resource_identities"] == 1
+    assert summary["association_resolved_count"] == 1
+    assert summary["ambiguous_association_count"] == 0
     assert out["orphans"] == []
 
 
@@ -119,6 +136,18 @@ def test_duplicate_material_id_same_identity_dedupes_with_warning():
     assert "duplicate_material_id_same_identity" in cand["warnings"]
     assert cand["associations"]["material_record_count"] == 2
     assert "duplicate_material_id_same_identity" in out["warnings"]
+    assert out["summary"]["material_row_count"] == 2
+    assert out["summary"]["material_unique_id_count"] == 1
+    assert out["summary"]["material_duplicate_id_count"] == 1
+    assert out["summary"]["material_same_identity_duplicate_count"] == 1
+    assert out["summary"]["material_identity_conflict_count"] == 0
+    assert cand["association_resolved"] is True
+    info_issue = next(
+        i for i in out["issues"] if i["code"] == "duplicate_material_id_same_identity"
+    )
+    assert info_issue["severity"] == "info"
+    assert info_issue["blocks_completion"] is False
+    assert info_issue["source_scope"] == "draft"
 
 
 def test_duplicate_material_id_different_identity_blocks_conflict():
@@ -134,7 +163,14 @@ def test_duplicate_material_id_different_identity_blocks_conflict():
     assert out["candidates"]
     assert all(c["association_status"] == "identity_conflict" for c in out["candidates"])
     assert all(c["archivable"] is False for c in out["candidates"])
-    assert any(i["code"] == "identity_conflict" for i in out["issues"])
+    assert all(c["association_resolved"] is False for c in out["candidates"])
+    assert all(c["evidence"]["identity_consistent"] is False for c in out["candidates"])
+    conflict = next(i for i in out["issues"] if i["code"] == "identity_conflict")
+    assert conflict["severity"] == "error"
+    assert conflict["blocks_completion"] is True
+    assert conflict["source_scope"] == "draft"
+    assert out["summary"]["material_identity_conflict_count"] >= 1
+    assert out["summary"]["ambiguous_association_count"] >= 1
 
 
 def test_duplicate_refs_and_dangling_ref_do_not_mark_confirmed():
@@ -149,6 +185,18 @@ def test_duplicate_refs_and_dangling_ref_do_not_mark_confirmed():
     assert "duplicate_ref_in_segment" in out["warnings"]
     assert "dangling_ref" in out["warnings"]
     assert cand["archivable"] is True
+    assert cand["association_resolved"] is False
+    assert cand["evidence"]["reference_unique"] is False
+    assert out["summary"]["raw_ref_count"] == 3
+    assert out["summary"]["unique_ref_count"] == 2
+    assert out["summary"]["duplicate_ref_count"] == 1
+    assert out["summary"]["dangling_ref_count"] == 1
+    assert out["summary"]["association_resolved_count"] == 0
+    dup_issue = next(
+        i for i in out["issues"] if i["code"] == "duplicate_ref_in_segment"
+    )
+    assert dup_issue["severity"] == "info"
+    assert dup_issue["blocks_completion"] is False
 
 
 def test_style_mismatch_not_confirmed_and_not_archivable():

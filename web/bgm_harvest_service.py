@@ -23,6 +23,7 @@ from datetime import datetime
 from typing import Any, Callable, Optional
 
 from jy_common import jianying_bgm_harvest as core
+from storyline_capabilities import bgm_keyword_extractor as keyword_extractor
 from storyline_capabilities import bgm_selector
 
 logger = logging.getLogger(__name__)
@@ -36,10 +37,18 @@ JOB_TTL_SEC = 24 * 3600
 #: API DTO 截断上限
 MAX_ISSUES_IN_DTO = 100
 MAX_NEW_FILES_IN_DTO = 50
+MAX_KEYWORDS_IN_DTO = 100
+MAX_KEYWORD_THEMES_IN_DTO = 10
 
 #: 后端 job status(不含前端 phase 的 starting/error)
 JOB_STATUSES: tuple[str, ...] = ("running", "completed", "partial", "failed")
 TERMINAL_STATUSES: frozenset[str] = frozenset({"completed", "partial", "failed"})
+
+#: 第18期:关键词维护子任务状态(与 BGM job.status 独立)
+KEYWORD_UPDATE_STATUSES: tuple[str, ...] = (
+    "pending", "running", "completed", "skipped", "failed",
+)
+KEYWORD_UPDATE_ACTIVE_STATUSES: frozenset[str] = frozenset({"pending", "running"})
 
 #: 固定中文错误文案(不回显原始异常文本/路径)
 _FATAL_MESSAGES: dict[str, str] = {
@@ -75,6 +84,11 @@ _ACTIVE_JOB_ID: Optional[str] = None
 
 #: 可替换的 runner(单测注入);None 时调用共享核心 run_bgm_harvest
 _runner: Optional[Callable[..., dict[str, Any]]] = None
+
+#: 第18期:可注入的关键词维护 LLM 客户端(单测 Fake);None 时由提取器解析
+_keyword_llm_client: Any = None
+#: 第18期:关键词维护 LLM 超时(秒);单测可缩短
+_keyword_llm_timeout_s: float = keyword_extractor.DEFAULT_LLM_TIMEOUT_SEC
 
 
 def _now_iso() -> str:
@@ -163,43 +177,273 @@ def _apply_event(job: dict[str, Any], event: Any) -> None:
         job["issues"] = cleaned
 
 
-def _extract_new_bgm_names(result_dict: dict[str, Any]) -> list[str]:
-    """从核心结果读取本次新增 BGM 名称(优先 new_names,缺省解析 new_files 文件名)。"""
+def _string_list(raw: Any) -> list[str]:
+    """严格字符串列表提取(非 str 项跳过,不把任意对象 str() 后送模型)。"""
+    if not isinstance(raw, (list, tuple)):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if isinstance(item, str):
+            value = item.strip()
+            if value:
+                out.append(value)
+    return out
+
+
+def _merged_entries_by_id(result_dict: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    """把核心结果 ``merged``(实际为 list[dict],兼容 dict)归一成 music_id -> entry。"""
+    merged = result_dict.get("merged")
+    entries: dict[str, dict[str, Any]] = {}
+    if isinstance(merged, dict):
+        for mid, entry in merged.items():
+            if isinstance(mid, str) and mid.strip() and isinstance(entry, dict):
+                entries[mid.strip()] = entry
+    elif isinstance(merged, list):
+        for entry in merged:
+            if not isinstance(entry, dict):
+                continue
+            mid = entry.get("music_id") or entry.get("bgm_id")
+            if isinstance(mid, str) and mid.strip():
+                entries[mid.strip()] = entry
+    return entries
+
+
+def _names_from_ids_merged(result_dict: dict[str, Any]) -> list[str]:
+    ids = _string_list(result_dict.get("new_ids"))
+    if not ids:
+        return []
+    entries = _merged_entries_by_id(result_dict)
     names: list[str] = []
-    for raw in result_dict.get("new_names") or []:
-        name = str(raw or "").strip()
+    for mid in ids:
+        entry = entries.get(mid)
+        if not isinstance(entry, dict):
+            continue
+        name = keyword_extractor.sanitize_track_name(entry.get("name"))
         if name:
             names.append(name)
-    if not names:
-        for raw in result_dict.get("new_files") or []:
-            base = str(raw or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
-            if not base:
-                continue
-            stem = base.rsplit(".", 1)[0] if "." in base else base
-            # 收割文件名为 "{music_id}_{safe_name}.ext";无下划线则整段作名称
-            name = stem.split("_", 1)[1] if "_" in stem else stem
-            name = name.strip()
-            if name:
-                names.append(name)
+    return names
+
+
+def _names_from_new_files(result_dict: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    for raw in result_dict.get("new_files") or []:
+        if not isinstance(raw, str):
+            continue
+        base = raw.replace("\\", "/").rsplit("/", 1)[-1].strip()
+        if not base:
+            continue
+        stem = base.rsplit(".", 1)[0] if "." in base else base
+        # 收割文件名为 "{music_id}_{safe_name}.ext";无下划线则整段作名称
+        name = (stem.split("_", 1)[1] if "_" in stem else stem).strip()
+        name = keyword_extractor.sanitize_track_name(name)
+        if name:
+            names.append(name)
+    return names
+
+
+def _dedupe_names(names: list[str]) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for name in names:
-        key = name.casefold()
-        if key in seen:
+        key = bgm_selector.keyword_key(name)
+        if not key or key in seen:
             continue
         seen.add(key)
         out.append(name)
     return out
 
 
-def _update_keyword_table(result_dict: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
-    """收割完成后把本次新增曲名逐个追加到维护关键词表(去重、保留原数据)。"""
+def _extract_new_bgm_names(result_dict: dict[str, Any]) -> list[str]:
+    """从核心结果读取本次新增 BGM 名称。
+
+    优先级:``new_names`` > ``new_ids``+``merged`` 曲名 > 解析 ``new_files`` 文件名。
+    """
+    names = [
+        keyword_extractor.sanitize_track_name(raw)
+        for raw in _string_list(result_dict.get("new_names"))
+    ]
+    names = [name for name in names if name]
+    if not names:
+        names = _names_from_ids_merged(result_dict)
+    if not names:
+        names = _names_from_new_files(result_dict)
+    return _dedupe_names(names)
+
+
+def _tracks_from_ids(
+    result_dict: dict[str, Any],
+    ids: list[str],
+    *,
+    fallback_names: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """按指定 ids 从 merged 取白名单曲目摘要;仅限本次收割结果涉及的曲目。"""
+    if not ids:
+        return []
+    entries = _merged_entries_by_id(result_dict)
+    tracks: list[dict[str, Any]] = []
+    for idx, mid in enumerate(ids):
+        entry = entries.get(mid) if isinstance(entries.get(mid), dict) else {}
+        name = keyword_extractor.sanitize_track_name(entry.get("name"))
+        if not name and fallback_names is not None and idx < len(fallback_names):
+            name = fallback_names[idx]
+        if not name:
+            continue
+        track = keyword_extractor.normalize_track_context({
+            "name": name,
+            "mood": entry.get("mood"),
+            "genre": entry.get("genre"),
+            "category_name": entry.get("category_name"),
+        })
+        if track is not None:
+            tracks.append(track)
+    return tracks
+
+
+def _extract_new_track_context(result_dict: dict[str, Any]) -> list[dict[str, Any]]:
+    """提取本次收割涉及曲目的白名单摘要(不扫描历史/全量曲库)。
+
+    来源:
+    - ``new_ids`` + ``merged``:本次新增曲目;
+    - ``updated_ids`` + ``merged``:本次草稿命中且重新登记/更新的已有曲目
+      (用于补齐功能上线前已收割曲目的主题关键词,不扩大为全库扫描);
+    - 缺失时回退到本次 ``new_names`` / ``new_files``。
+    仅保留 ``name/mood/genre/category_name``,不带路径/ID/notes。
+    """
+    new_names = [
+        keyword_extractor.sanitize_track_name(raw)
+        for raw in _string_list(result_dict.get("new_names"))
+    ]
+    new_names = [name for name in new_names if name]
+    new_ids = _string_list(result_dict.get("new_ids"))
+    updated_ids = _string_list(result_dict.get("updated_ids"))
+    tracks = _tracks_from_ids(result_dict, new_ids, fallback_names=new_names)
+    tracks.extend(_tracks_from_ids(result_dict, updated_ids))
+    if not tracks:
+        fallback_names = new_names or _names_from_new_files(result_dict)
+        for name in fallback_names:
+            track = keyword_extractor.normalize_track_context({"name": name})
+            if track is not None:
+                tracks.append(track)
+    # 按曲名唯一键去重,保持首次出现顺序
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for track in tracks:
+        key = bgm_selector.keyword_key(track["name"])
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(track)
+    return out
+
+
+def _keyword_table_snapshot() -> Optional[dict[str, Any]]:
+    try:
+        return bgm_selector.keyword_table_for_ui()
+    except Exception:  # noqa: BLE001 - 快照失败不影响收割终态
+        logger.exception("[bgm_harvest] 读取维护关键词表快照失败")
+        return None
+
+
+def _summarize_themes(themes: Any) -> list[dict[str, Any]]:
+    """主题列表 → 非敏感摘要(仅白名单字段)。"""
+    out: list[dict[str, Any]] = []
+    for item in themes or []:
+        if not isinstance(item, dict):
+            continue
+        tag = str(item.get("tag") or "")[:64]
+        if not tag:
+            continue
+        evidence = item.get("evidence_count")
+        out.append({
+            "theme": str(item.get("theme") or tag)[:80],
+            "tag": tag,
+            "label": str(item.get("label") or tag)[:40],
+            "match_tag": str(item.get("match_tag") or "unmapped")[:64],
+            "source": str(item.get("source") or "rule")[:16],
+            "evidence_count": int(evidence) if isinstance(evidence, (int, float)) and not isinstance(evidence, bool) else 0,
+        })
+        if len(out) >= MAX_KEYWORD_THEMES_IN_DTO:
+            break
+    return out
+
+
+def _keyword_update_payload(
+    *,
+    status: str,
+    error: Optional[str] = None,
+    added_track_names: Optional[list[str]] = None,
+    added_theme_keywords: Optional[list[str]] = None,
+    themes: Optional[list[dict[str, Any]]] = None,
+    keyword_table: Any = None,
+) -> dict[str, Any]:
+    return {
+        "keyword_update_status": status,
+        "keyword_update_error": error,
+        "added_keywords": [str(x) for x in (added_track_names or [])],
+        "added_theme_keywords": [str(x) for x in (added_theme_keywords or [])],
+        "keyword_themes": _summarize_themes(themes),
+        "keyword_table": keyword_table,
+    }
+
+
+def _compute_keyword_update(result_dict: dict[str, Any]) -> dict[str, Any]:
+    """执行一次关键词维护(曲名追加 + 主题提炼 + 事务式合并),返回结果字段。
+
+    不修改 job.status;失败以结构化状态返回。
+    """
     names = _extract_new_bgm_names(result_dict)
-    if names:
-        res = bgm_selector.append_harvested_keywords(names)
-        added = [str(x) for x in (res.get("added") or [])]
-        return added, bgm_selector.keyword_table_for_ui(res.get("table"))
-    return [], bgm_selector.keyword_table_for_ui()
+    tracks = _extract_new_track_context(result_dict)
+    if not tracks and not names:
+        return _keyword_update_payload(
+            status="skipped",
+            error=None,
+            keyword_table=_keyword_table_snapshot(),
+        )
+    if not tracks:
+        tracks = [
+            {"name": name, "mood": [], "genre": [], "category_name": ""}
+            for name in names
+        ]
+    table_before = bgm_selector.load_keyword_table()
+    labels_before = bgm_selector.load_keyword_labels()
+    try:
+        themes = keyword_extractor.extract_theme_keywords(
+            tracks,
+            client=_keyword_llm_client,
+            existing_tags=list(table_before.keys()),
+            existing_labels=labels_before,
+            llm_timeout_s=_keyword_llm_timeout_s,
+        )
+    except Exception:  # noqa: BLE001 - 主题提炼失败降级为仅曲名追加
+        logger.exception("[bgm_harvest] 主题关键词提炼失败,降级为仅追加曲名")
+        themes = []
+    merged = bgm_selector.merge_harvest_keywords(names, themes)
+    error = merged.get("error")
+    keyword_table = bgm_selector.keyword_table_for_ui(
+        merged.get("table"), merged.get("labels")
+    )
+    if error:
+        logger.warning("[bgm_harvest] 关键词维护写盘失败: %s", error)
+        return _keyword_update_payload(
+            status="failed",
+            error=str(error)[:120],
+            themes=themes,
+            keyword_table=keyword_table,
+        )
+    return _keyword_update_payload(
+        status="completed",
+        error=None,
+        added_track_names=merged.get("added_track_names"),
+        added_theme_keywords=merged.get("added_theme_keywords"),
+        themes=themes,
+        keyword_table=keyword_table,
+    )
+
+
+def _update_keyword_table(result_dict: dict[str, Any]) -> tuple[list[str], dict[str, Any]]:
+    """兼容旧调用:同步执行关键词维护并返回 (新增曲名, 关键词表 DTO)。"""
+    payload = _compute_keyword_update(result_dict)
+    return list(payload.get("added_keywords") or []), payload.get("keyword_table") or _keyword_table_snapshot() or {}
 
 
 def keyword_table_snapshot() -> dict[str, Any]:
@@ -208,33 +452,64 @@ def keyword_table_snapshot() -> dict[str, Any]:
 
 
 def _finish_job(job_id: str, result: Any) -> None:
+    """BGM 收割终态处理(第18期:与关键词维护子任务状态隔离)。
+
+    - ``job.status`` 只表达 BGM 收割结果;
+    - 失败收割直接 ``keyword_update_status=skipped``,不写关键词表;
+    - 规则路径(无真实 LLM)同步完成关键词维护后落终态,保持既有契约;
+    - 真实 LLM 路径先落 BGM 终态,再在受控后台线程执行关键词维护,
+      通过 ``keyword_update_status=pending/running/completed/failed`` 独立反馈。
+    """
     global _ACTIVE_JOB_ID
+    result_dict = result if isinstance(result, dict) else {}
+    status = str(result_dict.get("status") or "failed")
+    if status not in JOB_STATUSES or status == "running":
+        status = "failed"
+    raw_counts = result_dict.get("counts") if isinstance(result_dict.get("counts"), dict) else {}
+    counts = {
+        key: int(raw_counts.get(key) or 0) if isinstance(raw_counts.get(key), (int, float)) else 0
+        for key in core.COUNT_KEYS
+    }
+    issues: list[dict[str, str]] = []
+    for item in result_dict.get("issues") or []:
+        issue = _sanitize_issue(item)
+        if issue is not None:
+            issues.append(issue)
+    counts["issues_total"] = len(issues)
+    new_files = [_redact_text(item) for item in (result_dict.get("new_files") or [])]
+
+    start_worker = False
+    snapshot: Optional[dict[str, Any]] = None
+    if status == "failed":
+        keyword_fields = _keyword_update_payload(
+            status="skipped", error=None, keyword_table=_keyword_table_snapshot()
+        )
+    elif keyword_extractor.llm_client_is_available(_keyword_llm_client):
+        # 真实 LLM 路径:先定 BGM 终态,关键词维护由独立后台任务完成
+        keyword_fields = _keyword_update_payload(
+            status="pending", error=None, keyword_table=_keyword_table_snapshot()
+        )
+        snapshot = {
+            key: copy.deepcopy(result_dict.get(key))
+            for key in ("new_files", "new_names", "new_ids", "merged")
+        }
+        start_worker = True
+    else:
+        # 规则兜底路径(无 LLM 阻塞风险):同步完成关键词合并与写盘
+        try:
+            keyword_fields = _compute_keyword_update(result_dict)
+        except Exception:  # noqa: BLE001 - 关键词维护失败不得改变 BGM 终态
+            logger.exception("[bgm_harvest] 更新维护关键词表失败")
+            keyword_fields = _keyword_update_payload(
+                status="failed",
+                error="keyword_update_error",
+                keyword_table=_keyword_table_snapshot(),
+            )
+
     with _LOCK:
         job = _JOBS.get(job_id)
         if job is None:
             return
-        result_dict = result if isinstance(result, dict) else {}
-        status = str(result_dict.get("status") or "failed")
-        if status not in JOB_STATUSES or status == "running":
-            status = "failed"
-        raw_counts = result_dict.get("counts") if isinstance(result_dict.get("counts"), dict) else {}
-        counts = {
-            key: int(raw_counts.get(key) or 0) if isinstance(raw_counts.get(key), (int, float)) else 0
-            for key in core.COUNT_KEYS
-        }
-        issues: list[dict[str, str]] = []
-        for item in result_dict.get("issues") or []:
-            issue = _sanitize_issue(item)
-            if issue is not None:
-                issues.append(issue)
-        counts["issues_total"] = len(issues)
-        new_files = [_redact_text(item) for item in (result_dict.get("new_files") or [])]
-        try:
-            added_keywords, keyword_table = _update_keyword_table(result_dict)
-        except Exception:  # noqa: BLE001 - 关键词表更新失败不影响收割终态
-            logger.exception("[bgm_harvest] 更新维护关键词表失败")
-            added_keywords, keyword_table = [], bgm_selector.keyword_table_for_ui()
-
         job["status"] = status
         job["stage"] = "done"
         job["stage_label"] = "失败" if status == "failed" else "完成"
@@ -243,12 +518,12 @@ def _finish_job(job_id: str, result: Any) -> None:
         job["current"] = None
         job["counts"] = counts
         job["issues"] = issues
-        job["result"] = {
+        result_payload: dict[str, Any] = {
             "new_files": new_files,
             "stage_failed": result_dict.get("stage_failed"),
-            "added_keywords": added_keywords,
-            "keyword_table": keyword_table,
         }
+        result_payload.update(keyword_fields)
+        job["result"] = result_payload
         job["finished_at"] = _now_iso()
         if status == "failed":
             fatal_code = str(result_dict.get("fatal_code") or "harvest_failed")
@@ -260,6 +535,59 @@ def _finish_job(job_id: str, result: Any) -> None:
         if _ACTIVE_JOB_ID == job_id:
             _ACTIVE_JOB_ID = None
         _prune_jobs_locked()
+    if start_worker and snapshot is not None:
+        _spawn_keyword_worker(job_id, snapshot)
+
+
+def _spawn_keyword_worker(job_id: str, snapshot: dict[str, Any]) -> None:
+    """在 BGM 终态确定后启动关键词维护后台线程(失败只更新子状态)。"""
+    try:
+        thread = threading.Thread(
+            target=_run_keyword_worker,
+            args=(job_id, snapshot),
+            name=f"bgm-keywords-{job_id[-8:]}",
+            daemon=True,
+        )
+        thread.start()
+    except Exception:  # noqa: BLE001 - 启动失败不得反向改变 BGM 收割终态
+        logger.exception("[bgm_harvest] 启动关键词维护线程失败")
+        with _LOCK:
+            job = _JOBS.get(job_id)
+            if job is None or not isinstance(job.get("result"), dict):
+                return
+            payload = dict(job["result"])
+            payload.update(_keyword_update_payload(
+                status="failed",
+                error="keyword_thread_start_failed",
+                keyword_table=payload.get("keyword_table"),
+            ))
+            job["result"] = payload
+
+
+def _run_keyword_worker(job_id: str, snapshot: dict[str, Any]) -> None:
+    with _LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            return
+        result_payload = dict(job.get("result") or {})
+        result_payload["keyword_update_status"] = "running"
+        job["result"] = result_payload
+    try:
+        fields = _compute_keyword_update(snapshot)
+    except Exception:  # noqa: BLE001 - 子任务异常仅记录到子状态
+        logger.exception("[bgm_harvest] 关键词维护子任务异常")
+        fields = _keyword_update_payload(
+            status="failed",
+            error="keyword_update_error",
+            keyword_table=_keyword_table_snapshot(),
+        )
+    with _LOCK:
+        job = _JOBS.get(job_id)
+        if job is None:
+            return
+        result_payload = dict(job.get("result") or {})
+        result_payload.update(fields)
+        job["result"] = result_payload
 
 
 def _finish_job_unexpected(job_id: str, exc: BaseException) -> None:
@@ -323,6 +651,15 @@ def _run_job(job_id: str) -> None:
                 _ACTIVE_JOB_ID = None
 
 
+def _keyword_update_in_progress(job: Any) -> bool:
+    if not isinstance(job, dict):
+        return False
+    result = job.get("result")
+    if not isinstance(result, dict):
+        return False
+    return result.get("keyword_update_status") in KEYWORD_UPDATE_ACTIVE_STATUSES
+
+
 def _remove_job_locked(job_id: str) -> None:
     _JOBS.pop(job_id, None)
     _JOB_FINISHED_AT.pop(job_id, None)
@@ -341,7 +678,7 @@ def _prune_jobs_locked() -> None:
         if job is None:
             _remove_job_locked(job_id)
             continue
-        if job.get("status") == "running":
+        if job.get("status") == "running" or _keyword_update_in_progress(job):
             continue
         finished = _JOB_FINISHED_AT.get(job_id)
         if finished is not None and now - finished > JOB_TTL_SEC:
@@ -352,7 +689,9 @@ def _prune_jobs_locked() -> None:
             if job_id == _ACTIVE_JOB_ID:
                 continue
             job = _JOBS.get(job_id)
-            if job is None or job.get("status") != "running":
+            if job is None or (
+                job.get("status") != "running" and not _keyword_update_in_progress(job)
+            ):
                 _remove_job_locked(job_id)
                 removed = True
                 break
@@ -369,7 +708,9 @@ def _prune_before_new_job_locked() -> None:
             if job_id == _ACTIVE_JOB_ID:
                 continue
             job = _JOBS.get(job_id)
-            if job is None or job.get("status") != "running":
+            if job is None or (
+                job.get("status") != "running" and not _keyword_update_in_progress(job)
+            ):
                 _remove_job_locked(job_id)
                 removed = True
                 break
@@ -497,14 +838,44 @@ def build_public_job(job: Optional[dict[str, Any]]) -> Optional[dict[str, Any]]:
         new_files_all = [_redact_text(x) for x in (result_raw.get("new_files") or [])]
         added_keywords = [
             _redact_text(x)[:120] for x in (result_raw.get("added_keywords") or []) if str(x or "").strip()
-        ]
+        ][:MAX_KEYWORDS_IN_DTO]
+        added_theme_keywords = [
+            _redact_text(x)[:120]
+            for x in (result_raw.get("added_theme_keywords") or [])
+            if str(x or "").strip()
+        ][:MAX_KEYWORDS_IN_DTO]
+        raw_themes = result_raw.get("keyword_themes")
+        keyword_themes_public: list[dict[str, Any]] = []
+        if isinstance(raw_themes, list):
+            for item in raw_themes[:MAX_KEYWORD_THEMES_IN_DTO]:
+                if not isinstance(item, dict):
+                    continue
+                evidence = item.get("evidence_count")
+                keyword_themes_public.append({
+                    "theme": _redact_text(item.get("theme"))[:80],
+                    "tag": _redact_text(item.get("tag"))[:64],
+                    "label": _redact_text(item.get("label"))[:40],
+                    "match_tag": _redact_text(item.get("match_tag"))[:64],
+                    "source": _redact_text(item.get("source"))[:16],
+                    "evidence_count": int(evidence) if isinstance(evidence, (int, float)) and not isinstance(evidence, bool) else 0,
+                })
+        kw_status = str(result_raw.get("keyword_update_status") or "")
+        if kw_status not in KEYWORD_UPDATE_STATUSES:
+            kw_status = ""
+        kw_error_raw = result_raw.get("keyword_update_error")
+        kw_error = _redact_text(kw_error_raw)[:200] if kw_error_raw else None
+        keyword_table_raw = result_raw.get("keyword_table")
         result_public = {
             "new_files": new_files_all[:MAX_NEW_FILES_IN_DTO],
             "new_files_truncated": len(new_files_all) > MAX_NEW_FILES_IN_DTO,
             "new_files_total": len(new_files_all),
             "stage_failed": result_raw.get("stage_failed"),
             "added_keywords": added_keywords,
-            "keyword_table": result_raw.get("keyword_table"),
+            "added_theme_keywords": added_theme_keywords,
+            "keyword_themes": keyword_themes_public,
+            "keyword_table": keyword_table_raw if isinstance(keyword_table_raw, dict) else None,
+            "keyword_update_status": kw_status or None,
+            "keyword_update_error": kw_error,
         }
     error_raw = job.get("error") if isinstance(job.get("error"), dict) else None
     error_public = None
@@ -555,8 +926,11 @@ def reset_jobs() -> None:
 __all__ = [
     "JOB_STATUSES",
     "JOB_TTL_SEC",
+    "KEYWORD_UPDATE_STATUSES",
     "MAX_ISSUES_IN_DTO",
     "MAX_JOBS",
+    "MAX_KEYWORDS_IN_DTO",
+    "MAX_KEYWORD_THEMES_IN_DTO",
     "MAX_NEW_FILES_IN_DTO",
     "TERMINAL_STATUSES",
     "build_public_job",

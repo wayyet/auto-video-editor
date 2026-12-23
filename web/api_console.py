@@ -1306,7 +1306,7 @@ def latest_bgm_harvest(request: Request) -> JSONResponse:
 
 @router.get("/bgm/keywords")
 def get_bgm_keyword_table(request: Request) -> JSONResponse:
-    """返回维护关键词表(内置情绪/节日标签 + 收割新增曲名),供监控页初始化展示。"""
+    """返回维护关键词表(内置情绪/节日标签 + 收割新增曲名/主题关键词与动态标签)。"""
     _verify_same_origin(request)
     try:
         table = bgm_harvest_service.keyword_table_snapshot()

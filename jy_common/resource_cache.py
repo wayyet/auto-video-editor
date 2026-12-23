@@ -40,6 +40,7 @@ class CacheResolution:
     root: Path | None
     path: Path | None
     manifest_sha256: str | None = None
+    file_count: int | None = None
 
 
 def default_resource_root() -> Path:
@@ -129,27 +130,162 @@ def resolve_effect_cache_dir(
             continue
         path = root / eid / digest
         digest_value = str(manifest.get("manifest_sha256") or "")
+        file_count = int(manifest.get("file_count") or 0)
         if not expected:
-            return CacheResolution(True, "ready", source, root, path, digest_value)
+            return CacheResolution(True, "ready", source, root, path, digest_value, file_count)
         if digest_value == expected:
-            return CacheResolution(True, "ready", source, root, path, digest_value)
+            return CacheResolution(True, "ready", source, root, path, digest_value, file_count)
         # 既有工作流测试/占位环境用空目录模拟「已下载可用缓存」,且模板条目可能
         # 携带真实文件的 verification 摘要;对原缓存根的空占位目录保留旧的存在性
         # 语义(归档根与任何含文件的目录仍严格执行 manifest 摘要比对)。
         if (
             source == "cache"
-            and int(manifest.get("file_count") or 0) == 0
+            and file_count == 0
         ):
-            return CacheResolution(True, "ready", source, root, path, digest_value)
+            return CacheResolution(True, "ready", source, root, path, digest_value, file_count)
         if stale is None:
             stale = CacheResolution(
-                True, "verification_stale", source, root, path, digest_value
+                True, "verification_stale", source, root, path, digest_value, file_count
             )
     if stale is not None:
         return stale
     if unsafe is not None:
         return unsafe
     return CacheResolution(False, "cache_missing", "", None, None)
+
+
+CACHE_RECOVERY_HINTS: dict[str, str] = {
+    "cache_missing": (
+        "本机未找到该资源缓存；请打开剪映 GUI 使用或重新下载该资源，"
+        "完成后重新生成缓存清单并人工复核验证记录（系统不会自动下载或修改 verified）。"
+    ),
+    "verification_stale": (
+        "本机缓存内容与已记录的 manifest 摘要不一致；请在剪映 GUI 中重新下载/使用该资源，"
+        "完成后重新生成缓存清单并人工复核更新验证记录。"
+    ),
+    "cache_unverified": (
+        "本机存在缓存但缺少可校验的 manifest 摘要；请重新生成缓存清单并人工复核验证记录。"
+    ),
+    "unsafe": (
+        "本机缓存路径包含链接/重解析点或特殊文件，已拒绝使用；请检查并清理本机缓存目录。"
+    ),
+}
+
+
+def cache_recovery_hint(status: str) -> str | None:
+    if status == "ready":
+        return None
+    return CACHE_RECOVERY_HINTS.get(str(status or ""))
+
+
+def _inspect_cache_root(
+    source: str,
+    root: Path,
+    eid: str,
+    digest: str,
+    expected: str,
+) -> tuple[str, int, str]:
+    try:
+        manifest = build_cache_manifest_safe(
+            root, eid, digest, verify_stable=False, strict_md5=False
+        )
+    except CacheManifestSecurityError:
+        return "unsafe", 0, ""
+    except OSError:
+        return "cache_missing", 0, ""
+    if manifest is None:
+        return "cache_missing", 0, ""
+    sha = str(manifest.get("manifest_sha256") or "")
+    file_count = int(manifest.get("file_count") or 0)
+    if not expected or sha == expected:
+        return "ready", file_count, sha
+    if source == "cache" and file_count == 0:
+        return "ready", file_count, sha
+    return "verification_stale", file_count, sha
+
+
+def inspect_effect_cache(
+    kind: str,
+    effect_id: Any,
+    md5: Any,
+    expected_manifest_sha256: str | None = None,
+    *,
+    resource_root: str | Path | None = None,
+    legacy_root: str | Path | None = None,
+) -> dict[str, Any]:
+    """只读缓存审计:与 :func:`resolve_effect_cache_dir` 同语义,并分根记录状态。
+
+    返回值仅含状态/来源/无绝对路径的计数信息,可直接进入快照 DTO:
+    ``status`` ∈ ready / verification_stale / cache_missing / unsafe;
+    ``source`` ∈ archive / cache / none; ``manifest_status`` ∈ matched / mismatch /
+    missing / unsafe / unknown; ``roots`` 分别记录 archive 与 cache 两个根的
+    找到情况与文件数(不含路径)。
+    """
+    empty_roots = {
+        "archive": {"status": "cache_missing", "found": False, "file_count": 0},
+        "cache": {"status": "cache_missing", "found": False, "file_count": 0},
+    }
+    identity = validate_cache_identity(effect_id, md5, strict_md5=False)
+    if identity is None:
+        return {
+            "status": "cache_missing",
+            "source": "none",
+            "manifest_status": "missing",
+            "manifest_sha256": None,
+            "file_count": 0,
+            "roots": empty_roots,
+            "recovery_hint": cache_recovery_hint("cache_missing"),
+        }
+    eid, digest = identity
+    expected = str(expected_manifest_sha256 or "").strip()
+    roots_audit: dict[str, dict[str, Any]] = {}
+    ready: tuple[str, str, int] | None = None
+    stale: tuple[str, str, int] | None = None
+    unsafe_source = ""
+    for source, root in candidate_cache_roots(
+        kind, resource_root=resource_root, legacy_root=legacy_root
+    ):
+        status, file_count, sha = _inspect_cache_root(source, root, eid, digest, expected)
+        roots_audit[source] = {
+            "status": status,
+            "found": status in ("ready", "verification_stale"),
+            "file_count": file_count,
+        }
+        if status == "ready" and ready is None:
+            ready = (source, sha, file_count)
+        elif status == "verification_stale" and stale is None:
+            stale = (source, sha, file_count)
+        elif status == "unsafe" and not unsafe_source:
+            unsafe_source = source
+    if ready is not None:
+        final_status, final_source, final_sha, final_count = "ready", ready[0], ready[1], ready[2]
+    elif stale is not None:
+        final_status, final_source, final_sha, final_count = (
+            "verification_stale", stale[0], stale[1], stale[2]
+        )
+    elif unsafe_source:
+        final_status, final_source, final_sha, final_count = "unsafe", unsafe_source, "", 0
+    else:
+        final_status, final_source, final_sha, final_count = "cache_missing", "", "", 0
+    for source in ("archive", "cache"):
+        roots_audit.setdefault(source, dict(empty_roots[source]))
+    if final_status == "verification_stale":
+        manifest_status = "mismatch"
+    elif final_status == "ready":
+        manifest_status = "matched" if expected else "unknown"
+    elif final_status == "unsafe":
+        manifest_status = "unsafe"
+    else:
+        manifest_status = "missing"
+    return {
+        "status": final_status,
+        "source": final_source if final_source in ("archive", "cache") else "none",
+        "manifest_status": manifest_status,
+        "manifest_sha256": final_sha or None,
+        "file_count": final_count,
+        "roots": roots_audit,
+        "recovery_hint": cache_recovery_hint(final_status),
+    }
 
 
 def effect_cache_exists(
@@ -176,11 +312,14 @@ def effect_cache_exists(
 
 __all__ = [
     "ARCHIVE_SUBDIRS",
+    "CACHE_RECOVERY_HINTS",
     "CacheResolution",
     "archive_cache_root",
+    "cache_recovery_hint",
     "candidate_cache_roots",
     "default_resource_root",
     "effect_cache_exists",
+    "inspect_effect_cache",
     "legacy_cache_root",
     "resolve_effect_cache_dir",
 ]

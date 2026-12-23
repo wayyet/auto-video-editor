@@ -204,6 +204,19 @@ function introCacheCount(animations) {
   return Number.isFinite(n) ? n : 0;
 }
 
+function outroPoolSize(animations) {
+  const n = Number(animations?.outro_pool_size);
+  return Number.isFinite(n) ? n : 0;
+}
+
+function outroCacheCount(animations) {
+  if (!animations || animations.outro_cache_available_count === undefined || animations.outro_cache_available_count === null) {
+    return null;
+  }
+  const n = Number(animations.outro_cache_available_count);
+  return Number.isFinite(n) ? n : null;
+}
+
 /**
  * 摘要字符串(第17期 §7.1):
  * - 无任务:"仅更新全局资源池 · 花字 ready X/Y · intro 缓存 A/B"
@@ -219,17 +232,25 @@ export function computeSummary(snapshot) {
   const flowerPool = flowerPoolSize(flowers);
   const introCache = introCacheCount(animations);
   const introPool = introPoolSize(animations);
+  const outroCache = outroCacheCount(animations);
+  const outroPool = outroPoolSize(animations);
+  const outroSuffix = (outroPool > 0 || outroCache !== null)
+    ? ` · 出场动画缓存 ${outroCache === null ? "未计算" : outroCache}/${outroPool}`
+    : "";
   const zhCount = countTextItems(text.zh);
   const enCount = countTextItems(text.en);
 
   if (text.status === "no_thread" || !snapshot.thread_id) {
-    return `仅更新全局资源池 · 花字 ready ${flowerReady}/${flowerPool} · intro 缓存 ${introCache}/${introPool}`;
+    return `仅更新全局资源池 · 花字 ready ${flowerReady}/${flowerPool} · intro 缓存 ${introCache}/${introPool}${outroSuffix}`;
   }
   if (snapshot.status === "ok") {
     const parts = ["已同步", `中文 ${zhCount} 条`];
     if (enCount > 0) parts.push(`英文 ${enCount} 条`);
     parts.push(`花字 ready ${flowerReady}/${flowerPool}`);
     parts.push(`intro 缓存 ${introCache}/${introPool}`);
+    if (outroPool > 0 || outroCache !== null) {
+      parts.push(`出场动画缓存 ${outroCache === null ? "未计算" : outroCache}/${outroPool}`);
+    }
     return parts.join(" · ");
   }
 
@@ -481,23 +502,131 @@ export function restoreJobState(state, { job, currentThreadId } = {}) {
   );
 }
 
+function _categoryBadgeMeta(status, meta, raw) {
+  if (!raw || (status !== "ok" && status !== "partial")) {
+    return { statusLabel: meta.label, cls: meta.cls };
+  }
+  const badgeLabel = String(raw.badge_label || "").trim();
+  if (badgeLabel) {
+    const availability = String(raw.availability_status || "");
+    return {
+      statusLabel: badgeLabel,
+      cls: availability === "ready" ? "jy-cat-ok" : "jy-cat-partial",
+    };
+  }
+  if (raw.collection_status && raw.availability_status) {
+    const collection = String(raw.collection_status);
+    const availability = String(raw.availability_status);
+    const prefix = collection === "ok" ? "资源库已读取" : "资源库部分异常";
+    const suffix = availability === "ready" ? "缓存可用" : (availability === "partial" ? "缓存部分可用" : "缓存不可用");
+    return {
+      statusLabel: `${prefix} / ${suffix}`,
+      cls: availability === "ready" ? "jy-cat-ok" : "jy-cat-partial",
+    };
+  }
+  return { statusLabel: meta.label, cls: meta.cls };
+}
+
+function _categoryDisplayText(key, status, metrics, successCount, failureCount) {
+  if (status === "pending" || status === "skipped" || status === "running") return "—";
+  if (!metrics || typeof metrics !== "object") {
+    return `成功 ${successCount} / 失败 ${failureCount}`;
+  }
+  if (key === "text") {
+    const total = Number(metrics.total);
+    const readable = Number(metrics.readable);
+    if (Number.isFinite(total) && Number.isFinite(readable)) {
+      return `文本可解析 ${readable}/${total}`;
+    }
+  }
+  if (key === "flowers") {
+    const ready = Number(metrics.cache_ready);
+    const pool = Number(metrics.pool_total);
+    if (Number.isFinite(ready) && Number.isFinite(pool)) {
+      return `花字缓存就绪 ${ready}/${pool}`;
+    }
+  }
+  if (key === "animations") {
+    const intro = metrics.intro && typeof metrics.intro === "object" ? metrics.intro : null;
+    const outro = metrics.outro && typeof metrics.outro === "object" ? metrics.outro : null;
+    const parts = [];
+    if (intro) {
+      const ready = Number(intro.cache_ready);
+      const pool = Number(intro.pool_total);
+      if (Number.isFinite(ready) && Number.isFinite(pool)) {
+        parts.push(`入场动画缓存可用 ${ready}/${pool}`);
+      }
+    }
+    if (outro) {
+      const pool = Number(outro.pool_total);
+      if (Number.isFinite(pool)) {
+        const ready = outro.cache_ready === null || outro.cache_ready === undefined
+          ? "未计算"
+          : String(Number(outro.cache_ready));
+        parts.push(`出场动画缓存可用 ${ready}/${pool}`);
+      }
+    }
+    if (parts.length) return parts.join(" · ");
+  }
+  return `成功 ${successCount} / 失败 ${failureCount}`;
+}
+
 function normalizeCategory(key, raw) {
   const label = raw?.label || JIANYING_CATEGORY_LABELS[key] || key;
   const status = String(raw?.status || "pending");
   const meta = CATEGORY_STATUS_META[status] || { label: status || "—", cls: "" };
+  const badge = _categoryBadgeMeta(status, meta, raw);
   const issues = Array.isArray(raw?.issues) ? raw.issues : [];
+  const successCount = Number(raw?.success_count) || 0;
+  const failureCount = Number(raw?.failure_count) || 0;
+  const metrics = raw?.metrics && typeof raw.metrics === "object" ? raw.metrics : null;
   return {
     key,
     label,
     status,
-    statusLabel: meta.label,
-    cls: meta.cls,
-    successCount: Number(raw?.success_count) || 0,
-    failureCount: Number(raw?.failure_count) || 0,
+    statusLabel: badge.statusLabel,
+    cls: badge.cls,
+    collectionStatus: String(raw?.collection_status || ""),
+    availabilityStatus: String(raw?.availability_status || ""),
+    verificationStatus: String(raw?.verification_status || ""),
+    cacheStatus: String(raw?.cache_status || ""),
+    recoveryHint: String(raw?.recovery_hint || ""),
+    metrics,
+    displayText: _categoryDisplayText(key, status, metrics, successCount, failureCount),
+    successCount,
+    failureCount,
     issueCount: Number(raw?.issue_count) || issues.length || 0,
     summary: String(raw?.summary || ""),
     issues,
   };
+}
+
+function _metricsTextFromMetrics(metrics) {
+  if (!metrics || typeof metrics !== "object") return "";
+  const parts = [];
+  const text = metrics.text;
+  if (text && Number.isFinite(Number(text.total))) {
+    parts.push(`文本可解析 ${Number(text.readable) || 0}/${Number(text.total) || 0}`);
+  }
+  const flowers = metrics.flowers;
+  if (flowers && Number.isFinite(Number(flowers.pool_total))) {
+    parts.push(`花字缓存就绪 ${Number(flowers.cache_ready) || 0}/${Number(flowers.pool_total) || 0}`);
+  }
+  const anims = metrics.animations;
+  if (anims) {
+    const intro = anims.intro || {};
+    if (Number.isFinite(Number(intro.pool_total))) {
+      parts.push(`入场动画缓存可用 ${Number(intro.cache_ready) || 0}/${Number(intro.pool_total) || 0}`);
+    }
+    const outro = anims.outro || {};
+    if (Number.isFinite(Number(outro.pool_total))) {
+      const ready = outro.cache_ready === null || outro.cache_ready === undefined
+        ? "未计算"
+        : String(Number(outro.cache_ready) || 0);
+      parts.push(`出场动画缓存可用 ${ready}/${Number(outro.pool_total) || 0}`);
+    }
+  }
+  return parts.join(" · ");
 }
 
 function normalizeIssues(rawIssues, categories) {
@@ -548,6 +677,9 @@ export function getComputePanelView(state) {
       progressText: "失败",
       currentText: `计算失败：${message}`,
       categories: [],
+      metrics: null,
+      metricsText: "",
+      countsText: "",
       successCount: 0,
       failureCount: 1,
       issueCount: 1,
@@ -570,6 +702,9 @@ export function getComputePanelView(state) {
       progressText: "尚未计算",
       currentText: "",
       categories: [],
+      metrics: null,
+      metricsText: "",
+      countsText: "",
       successCount: 0,
       failureCount: 0,
       issueCount: 0,
@@ -606,6 +741,19 @@ export function getComputePanelView(state) {
     job.result_summary
     || (status === "failed" ? `计算失败：${job.error?.message || "未知错误"}` : ""),
   );
+  const metrics = job.metrics && typeof job.metrics === "object" ? job.metrics : null;
+  let metricParts = _metricsTextFromMetrics(metrics);
+  if (!metricParts) {
+    const catTexts = categories
+      .filter((cat) => cat.metrics && cat.displayText && cat.displayText !== "—")
+      .map((cat) => cat.displayText);
+    if (catTexts.length) metricParts = catTexts.join(" · ");
+  }
+  const issueCount = issues.length || Number(job.issue_count) || 0;
+  // 主体口径:有领域 metrics 时不再展示总 成功/失败 作为整体指标;旧 job 无 metrics 时才回退
+  const countsText = metricParts
+    ? `${metricParts}${issueCount ? ` · 异常提示 ${issueCount} 条` : ""}`
+    : `成功 ${successCount} · 失败 ${failureCount} · 异常提示 ${issueCount} 条`;
   return {
     active: true,
     busy: state?.phase === JIANYING_SYNC_PHASE.SYNCING || !!state?.inFlight,
@@ -617,9 +765,13 @@ export function getComputePanelView(state) {
     progressText: stageLabel || `${meta.badge} ${percent}%`,
     currentText,
     categories,
+    metrics,
+    metricsText: countsText,
+    countsText,
+    // 兼容字段(已弃用):保留旧客户端读取,不作为页面主体指标
     successCount,
     failureCount,
-    issueCount: issues.length || Number(job.issue_count) || 0,
+    issueCount,
     issues,
     resultSummary,
     taskLabel: normalizeThreadId(job.thread_id) ? `任务 ${normalizeThreadId(job.thread_id)}` : "仅全局资源池",

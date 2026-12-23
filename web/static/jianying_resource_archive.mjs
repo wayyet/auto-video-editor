@@ -103,22 +103,46 @@ export function beginArchive(state, threadId) {
   };
 }
 
+function _completionFromJob(job, result) {
+  const raw = String((result && result.completion) || (job && job.completion) || "").trim();
+  if (raw === "complete" || raw === "partial" || raw === "failed") return raw;
+  // 旧客户端/旧 job 兼容回退:仅当新字段缺失时才用 status 推导
+  const status = String((job && job.status) || "");
+  if (status === "failed") return "failed";
+  if (status === "completed") return "complete";
+  if (status === "completed_with_warnings") return "partial";
+  return "";
+}
+
+function _hasWarningsFromJob(job, result) {
+  if (result && typeof result.has_warnings === "boolean") return result.has_warnings;
+  if (job && typeof job.has_warnings === "boolean") return job.has_warnings;
+  const issues = (result && result.issues) || (job && job.issues) || [];
+  return Array.isArray(issues) && issues.length > 0;
+}
+
 function _phaseFromJob(job) {
   if (!job) return ARCHIVE_PHASE.SYNCING;
-  if (job.status === "failed") return ARCHIVE_PHASE.ERROR;
-  if (job.status === "completed") return ARCHIVE_PHASE.SUCCESS;
-  if (job.status === "completed_with_warnings") return ARCHIVE_PHASE.PARTIAL;
+  const completion = _completionFromJob(job, _archiveResult(job));
+  if (completion === "failed") return ARCHIVE_PHASE.ERROR;
+  if (completion === "partial") return ARCHIVE_PHASE.PARTIAL;
+  if (completion === "complete") return ARCHIVE_PHASE.SUCCESS;
   return ARCHIVE_PHASE.SYNCING;
 }
 
 function _statusTextFromJob(job) {
   if (!job) return "正在归档资源…";
-  if (job.status === "failed") {
+  const result = _archiveResult(job);
+  const completion = _completionFromJob(job, result);
+  const hasWarnings = _hasWarningsFromJob(job, result);
+  if (completion === "failed" || job.status === "failed") {
     const msg = normalizeArchiveError(job.error || {}).detail;
     return `归档失败：${msg}`;
   }
-  if (job.status === "completed") return "归档完成";
-  if (job.status === "completed_with_warnings") return "归档完成（部分成功）";
+  if (completion === "partial") return "归档完成（部分成功）";
+  if (completion === "complete") {
+    return hasWarnings ? "归档完成（有提示）" : "归档完成";
+  }
   const label = String(job.stage_label || "归档中");
   const percent = Number.isFinite(Number(job.percent)) ? Number(job.percent) : 0;
   return `${label} ${Math.max(0, Math.min(100, Math.round(percent)))}%`;
@@ -230,13 +254,22 @@ function _archiveResult(job) {
 }
 
 function _countsFromResult(result) {
+  const nested = result && result.counts && typeof result.counts === "object"
+    ? result.counts
+    : {};
+  const pick = (key, nestedKey) => {
+    if (result && result[key] !== undefined && result[key] !== null) {
+      return Number(result[key]) || 0;
+    }
+    return Number(nested[nestedKey || key]) || 0;
+  };
   return {
-    candidate_count: Number(result && result.candidate_count) || 0,
-    added: Number(result && result.added) || 0,
-    updated: Number(result && result.updated) || 0,
-    unchanged: Number(result && result.unchanged) || 0,
-    skipped: Number(result && result.skipped) || 0,
-    failed: Number(result && result.failed) || 0,
+    candidate_count: pick("candidate_count", "candidate"),
+    added: pick("added"),
+    updated: pick("updated"),
+    unchanged: pick("unchanged"),
+    skipped: pick("skipped"),
+    failed: pick("failed"),
   };
 }
 
@@ -246,11 +279,16 @@ export function getArchivePanelView(state) {
   const active = Boolean(state.phase !== ARCHIVE_PHASE.IDLE || job || state.staleNotice);
   const busy = state.phase === ARCHIVE_PHASE.STARTING || state.phase === ARCHIVE_PHASE.SYNCING;
   const failed = state.phase === ARCHIVE_PHASE.ERROR;
+  const completion = _completionFromJob(job, result);
+  const hasWarnings = _hasWarningsFromJob(job, result);
   const badgeMap = {
     [ARCHIVE_PHASE.IDLE]: { label: "尚未归档", cls: "" },
     [ARCHIVE_PHASE.STARTING]: { label: "归档中", cls: "jy-run" },
     [ARCHIVE_PHASE.SYNCING]: { label: "归档中", cls: "jy-run" },
-    [ARCHIVE_PHASE.SUCCESS]: { label: "已完成", cls: "jy-ok" },
+    [ARCHIVE_PHASE.SUCCESS]: {
+      label: completion === "complete" && hasWarnings ? "已完成（有提示）" : "已完成",
+      cls: "jy-ok",
+    },
     [ARCHIVE_PHASE.PARTIAL]: { label: "部分成功", cls: "jy-warn" },
     [ARCHIVE_PHASE.ERROR]: { label: "失败", cls: "jy-err" },
   };
@@ -274,17 +312,42 @@ export function getArchivePanelView(state) {
     .filter((it) => it && typeof it === "object")
     .map((it) => {
       const code = String(it.code || "");
-      const level = ERROR_LEVEL_CODES.has(code) || failed ? "error" : "warning";
+      const severity = String(it.severity || "").toLowerCase();
+      let level;
+      let levelLabel;
+      if (severity === "error") {
+        level = "error";
+        levelLabel = "错误";
+      } else if (severity === "warning") {
+        level = "warning";
+        levelLabel = "警告";
+      } else if (severity === "info") {
+        level = "warning";
+        levelLabel = "提示";
+      } else {
+        level = ERROR_LEVEL_CODES.has(code) || failed ? "error" : "warning";
+        levelLabel = level === "error" ? "错误" : "提示";
+      }
       return {
         code,
         level,
-        levelLabel: level === "error" ? "错误" : "提示",
+        levelLabel,
+        severity: severity || (level === "error" ? "error" : "warning"),
+        blocksCompletion: Boolean(it.blocks_completion),
+        sourceScope: String(it.source_scope || ""),
         message: String(it.message || code || "归档提示"),
       };
     });
+  const blockingIssueCount = Number(
+    (result && result.blocking_issue_count)
+    ?? (job && job.blocking_issue_count)
+    ?? issues.filter((it) => it.blocksCompletion).length
+  ) || 0;
   let resultSummary = "";
   if (result && (state.phase === ARCHIVE_PHASE.SUCCESS || state.phase === ARCHIVE_PHASE.PARTIAL)) {
-    resultSummary = `资源包已归档：${countsText}`;
+    resultSummary = completion === "complete" && hasWarnings
+      ? `资源包已归档（有提示）：${countsText}`
+      : `资源包已归档：${countsText}`;
   } else if (failed) {
     resultSummary = `归档失败：${normalizeArchiveError(state.error || {}).detail}`;
   }
@@ -292,6 +355,9 @@ export function getArchivePanelView(state) {
   return {
     active,
     busy,
+    completion: completion || null,
+    hasWarnings,
+    blockingIssueCount,
     badgeLabel: badge.label,
     badgeClass: badge.cls,
     stageLabel,
