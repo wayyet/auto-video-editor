@@ -38,25 +38,67 @@ from jy_common.resource_cache import cache_recovery_hint, inspect_effect_cache
 from jy_common.template_library import TemplateLibrary
 
 
+def _inspection_payload(
+    *,
+    status: str,
+    cache_source: str,
+    manifest_status: str,
+    verification_status: str,
+    cache_state: str,
+    recovery_hint: str | None,
+    archive_state: str,
+    client_cache_state: str,
+) -> dict[str, Any]:
+    return {
+        "status": status,
+        "cache_source": cache_source,
+        "manifest_status": manifest_status,
+        "verification_status": verification_status,
+        "cache_state": cache_state,
+        "recovery_hint": recovery_hint,
+        "archive_state": archive_state,
+        "client_cache_state": client_cache_state,
+        "archive_ready": archive_state == "ready",
+        "client_cache_ready": client_cache_state == "ready",
+    }
+
+
+def _cache_root_states(audit: dict[str, Any] | None) -> tuple[str, str]:
+    roots = (audit or {}).get("roots") or {}
+    archive_state = str((roots.get("archive") or {}).get("status") or "cache_missing")
+    client_state = str((roots.get("cache") or {}).get("status") or "cache_missing")
+    return archive_state, client_state
+
+
 def flower_entry_inspection(
     flower_meta: dict[str, Any], cache_root: str | Path | None
 ) -> dict[str, Any]:
-    """只读审计单个花字条目的缓存/验证状态(第18期阶段5)。
+    """只读审计单个花字条目的缓存/验证状态(第18期阶段1/5)。
 
     返回状态拆分字段:``status``(兼容旧 flower_entry_status)、``cache_source``
     (archive/cache/none)、``manifest_status``(matched/mismatch/missing/unsafe/
-    unknown)、``verification_status``、``cache_state`` 与 ``recovery_hint``;
-    不包含本机缓存绝对路径。
+    unknown)、``verification_status``、``cache_state``、``recovery_hint``,以及
+    **分开建模**的 ``archive_state`` / ``client_cache_state`` 与布尔能力
+    ``archive_ready`` / ``client_cache_ready``:
+
+    - ``status="ready"``:剪映客户端缓存根存在且 manifest 通过校验,可写入草稿
+      ``path``(客户端缓存可用);
+    - ``status="archive_only"``:仅项目归档副本存在且 manifest 匹配,客户端缓存
+      缺失/不可用;工作流可读取归档副本,但**不得**直接写入草稿 path(需先在
+      剪映 GUI 触发缓存下载);
+    - 不包含本机缓存绝对路径。
     """
     if not flower_meta.get("enabled", True):
-        return {
-            "status": "disabled",
-            "cache_source": "none",
-            "manifest_status": "unknown",
-            "verification_status": "unverified",
-            "cache_state": "disabled",
-            "recovery_hint": None,
-        }
+        return _inspection_payload(
+            status="disabled",
+            cache_source="none",
+            manifest_status="unknown",
+            verification_status="unverified",
+            cache_state="disabled",
+            recovery_hint=None,
+            archive_state="disabled",
+            client_cache_state="disabled",
+        )
     effect_id = str(flower_meta.get("effect_id") or "")
     md5 = str(flower_meta.get("md5") or "")
     verified = bool(flower_meta.get("verified"))
@@ -64,14 +106,16 @@ def flower_entry_inspection(
         (flower_meta.get("verification") or {}).get("cache_manifest_sha256") or ""
     )
     if not effect_id or not md5:
-        return {
-            "status": "unverified" if not verified else "cache_missing",
-            "cache_source": "none",
-            "manifest_status": "missing",
-            "verification_status": "unverified" if not verified else "verified",
-            "cache_state": "cache_missing",
-            "recovery_hint": cache_recovery_hint("cache_missing"),
-        }
+        return _inspection_payload(
+            status="unverified" if not verified else "cache_missing",
+            cache_source="none",
+            manifest_status="missing",
+            verification_status="unverified" if not verified else "verified",
+            cache_state="cache_missing",
+            recovery_hint=cache_recovery_hint("cache_missing"),
+            archive_state="cache_missing",
+            client_cache_state="cache_missing",
+        )
     audit = inspect_effect_cache(
         "flower",
         effect_id,
@@ -83,80 +127,108 @@ def flower_entry_inspection(
     cache_state = str(audit.get("status") or "cache_missing")
     manifest_status = str(audit.get("manifest_status") or "missing")
     hint = audit.get("recovery_hint")
+    archive_state, client_state = _cache_root_states(audit)
     if not verified:
-        return {
-            "status": "unverified",
-            "cache_source": source,
-            "manifest_status": manifest_status,
-            "verification_status": "unverified",
-            "cache_state": cache_state,
-            "recovery_hint": "该花字尚未取得剪映 GUI 验证(verified=false)，不参与可用候选。",
-        }
+        return _inspection_payload(
+            status="unverified",
+            cache_source=source,
+            manifest_status=manifest_status,
+            verification_status="unverified",
+            cache_state=cache_state,
+            recovery_hint="该花字尚未取得剪映 GUI 验证(verified=false)，不参与可用候选。",
+            archive_state=archive_state,
+            client_cache_state=client_state,
+        )
     if not expected_sha:
         # 有 GUI 实证但验证记录未固化 manifest 摘要 → 不得静默当作完整可用;
         # 但要区分「缓存完全不存在」(cache_missing)、「路径不安全」(unsafe)与
         # 「存在但未固化摘要」(cache_unverified)。
         if cache_state == "ready":
-            return {
-                "status": "cache_unverified",
-                "cache_source": source,
-                "manifest_status": "unknown",
-                "verification_status": "verified",
-                "cache_state": "ready",
-                "recovery_hint": cache_recovery_hint("cache_unverified"),
-            }
+            return _inspection_payload(
+                status="cache_unverified",
+                cache_source=source,
+                manifest_status="unknown",
+                verification_status="verified",
+                cache_state="ready",
+                recovery_hint=cache_recovery_hint("cache_unverified"),
+                archive_state=archive_state,
+                client_cache_state=client_state,
+            )
         if cache_state == "unsafe":
-            return {
-                "status": "unsafe",
-                "cache_source": source,
-                "manifest_status": "unsafe",
-                "verification_status": "verified",
-                "cache_state": "unsafe",
-                "recovery_hint": hint,
-            }
-        return {
-            "status": "cache_missing",
-            "cache_source": source,
-            "manifest_status": "missing",
-            "verification_status": "verified",
-            "cache_state": cache_state,
-            "recovery_hint": hint or cache_recovery_hint("cache_missing"),
-        }
+            return _inspection_payload(
+                status="unsafe",
+                cache_source=source,
+                manifest_status="unsafe",
+                verification_status="verified",
+                cache_state="unsafe",
+                recovery_hint=hint,
+                archive_state=archive_state,
+                client_cache_state=client_state,
+            )
+        return _inspection_payload(
+            status="cache_missing",
+            cache_source=source,
+            manifest_status="missing",
+            verification_status="verified",
+            cache_state=cache_state,
+            recovery_hint=hint or cache_recovery_hint("cache_missing"),
+            archive_state=archive_state,
+            client_cache_state=client_state,
+        )
     if cache_state == "ready":
-        return {
-            "status": "ready",
-            "cache_source": source,
-            "manifest_status": "matched",
-            "verification_status": "verified",
-            "cache_state": "ready",
-            "recovery_hint": None,
-        }
+        if client_state == "ready":
+            return _inspection_payload(
+                status="ready",
+                cache_source=source,
+                manifest_status="matched",
+                verification_status="verified",
+                cache_state="ready",
+                recovery_hint=None,
+                archive_state=archive_state,
+                client_cache_state=client_state,
+            )
+        return _inspection_payload(
+            status="archive_only",
+            cache_source=source,
+            manifest_status="matched",
+            verification_status="verified",
+            cache_state="ready",
+            recovery_hint=cache_recovery_hint("archive_only"),
+            archive_state=archive_state,
+            client_cache_state=client_state,
+        )
     if cache_state == "verification_stale":
-        return {
-            "status": "verification_stale",
-            "cache_source": source,
-            "manifest_status": "mismatch",
-            "verification_status": "stale",
-            "cache_state": "verification_stale",
-            "recovery_hint": hint,
-        }
+        return _inspection_payload(
+            status="verification_stale",
+            cache_source=source,
+            manifest_status="mismatch",
+            verification_status="stale",
+            cache_state="verification_stale",
+            recovery_hint=hint,
+            archive_state=archive_state,
+            client_cache_state=client_state,
+        )
     if cache_state == "unsafe":
-        return {
-            "status": "unsafe",
-            "cache_source": source,
-            "manifest_status": "unsafe",
-            "verification_status": "verified",
-            "cache_state": "unsafe",
-            "recovery_hint": hint,
-        }
-    return {
-        "status": "cache_missing",
-        "cache_source": source,
-        "manifest_status": "missing",
-        "verification_status": "verified",
-        "cache_state": cache_state,
-        "recovery_hint": hint or cache_recovery_hint("cache_missing"),
-    }
+        return _inspection_payload(
+            status="unsafe",
+            cache_source=source,
+            manifest_status="unsafe",
+            verification_status="verified",
+            cache_state="unsafe",
+            recovery_hint=hint,
+            archive_state=archive_state,
+            client_cache_state=client_state,
+        )
+    return _inspection_payload(
+        status="cache_missing",
+        cache_source=source,
+        manifest_status="missing",
+        verification_status="verified",
+        cache_state=cache_state,
+        recovery_hint=hint or cache_recovery_hint("cache_missing"),
+        archive_state=archive_state,
+        client_cache_state=client_state,
+    )
 
 
 def flower_entry_status(flower_meta: dict[str, Any], cache_root: str | Path | None) -> str:
@@ -169,7 +241,9 @@ def flower_entry_status(flower_meta: dict[str, Any], cache_root: str | Path | No
 
     Returns:
         ``disabled`` / ``unverified`` / ``cache_missing`` / ``cache_unverified`` /
-        ``verification_stale`` / ``unsafe`` / ``ready`` —— 只有 ``ready`` 进入可用候选。
+        ``verification_stale`` / ``unsafe`` / ``archive_only`` / ``ready`` ——
+        只有 ``ready``(剪映客户端缓存可用)进入草稿选取候选;``archive_only``
+        表示仅项目归档副本完整、客户端缓存缺失,不进入草稿 spec。
     """
     return str(flower_entry_inspection(flower_meta, cache_root)["status"])
 

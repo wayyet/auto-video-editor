@@ -21,6 +21,7 @@ ensure_sdk_on_path()
 
 import pyJianYingDraft as jy  # noqa: E402
 
+import jianying_sdk.text_effect_adapter as text_effect_adapter  # noqa: E402
 from jianying_sdk.compiler import compile_spec  # noqa: E402
 from jianying_sdk.publisher import validate_sdk_payload  # noqa: E402
 from jianying_sdk.spec import (  # noqa: E402
@@ -37,8 +38,43 @@ from tests.unit.test_jianying_sdk_phase4 import (  # noqa: E402
     _supported_effect_id,
 )
 
+_FLOWER_MD5 = "c093f229a5b9529beab4d27c00bc0c4f"
 _NEW_FLOWER_ID = "7371391474404986150"
 _NEW_FLOWER_MD5 = "d52e735b99d974586cac1d861d8c0d65"
+
+
+def _flower_pkg_sha(root, eid: str = _FLOWER_ID, md5: str = _FLOWER_MD5, payload: str = "v1") -> str:
+    from jy_common.cache_manifest import build_cache_manifest
+
+    leaf = root / eid / md5
+    leaf.mkdir(parents=True, exist_ok=True)
+    (leaf / "config.json").write_text('{"version":"1.0"}', encoding="utf-8")
+    (leaf / "data.json").write_text(json.dumps({"demo": payload}), encoding="utf-8")
+    manifest = build_cache_manifest(root, eid, md5)
+    assert manifest is not None
+    return str(manifest["manifest_sha256"])
+
+
+@pytest.fixture(autouse=True)
+def _client_flower_cache(monkeypatch, tmp_path):
+    """准备真实客户端花字缓存包,并把资源池行摘要对齐到该包(第18期阶段1)。"""
+    root = tmp_path / "artistEffect-client"
+    sha = _flower_pkg_sha(root)
+    monkeypatch.setattr("config.JIANYING_ARTIST_EFFECT_CACHE_ROOT", str(root))
+    original_lookup = text_effect_adapter.lookup_flower_row
+
+    def _lookup(effect_id: str):
+        row = original_lookup(effect_id)
+        if str(effect_id) == _FLOWER_ID and row:
+            patched = copy.deepcopy(row)
+            verification = dict(patched.get("verification") or {})
+            verification["cache_manifest_sha256"] = sha
+            patched["verification"] = verification
+            return patched
+        return row
+
+    monkeypatch.setattr(text_effect_adapter, "lookup_flower_row", _lookup)
+    return {"root": root, "sha": sha, "md5": _FLOWER_MD5}
 
 # GUI 样本 materials.effects[] type=text_effect 观测到的 26 个字段
 _GUI_FIELDS = {
@@ -123,8 +159,10 @@ def test_compiled_flower_matches_gui_sample_fields(monkeypatch) -> None:
     validate_sdk_payload(result.payload)
 
 
-def test_compiled_new_flower_uses_ref_metadata(monkeypatch) -> None:
+def test_compiled_new_flower_uses_ref_metadata(_client_flower_cache) -> None:
     """第17期新资源(火焰燃烧花字):ResourceRef 透传 md5/category → path 正确且过校验。"""
+    root = _client_flower_cache["root"]
+    sha = _flower_pkg_sha(root, _NEW_FLOWER_ID, _NEW_FLOWER_MD5)
     spec = _flower_spec(
         _NEW_FLOWER_ID,
         name="火焰燃烧花字",
@@ -133,7 +171,7 @@ def test_compiled_new_flower_uses_ref_metadata(monkeypatch) -> None:
         category_name="花字",
         platform="all",
         source_platform=1,
-        cache_manifest_sha256="a" * 64,
+        cache_manifest_sha256=sha,
     )
     result = _compile(spec)
     eff = _text_effect_material(result)
@@ -148,14 +186,113 @@ def test_compiled_new_flower_uses_ref_metadata(monkeypatch) -> None:
 def test_adapter_uses_config_root_dynamically(monkeypatch, tmp_path) -> None:
     custom_root = tmp_path / "artistRoot"
     monkeypatch.setattr("config.JIANYING_ARTIST_EFFECT_CACHE_ROOT", str(custom_root))
+    sha = _flower_pkg_sha(custom_root)
     meta = resolve_flower_metadata(
-        ResourceRef(effect_id=_FLOWER_ID, resource_id=_FLOWER_ID, verification="cache_verified")
+        ResourceRef(
+            effect_id=_FLOWER_ID,
+            resource_id=_FLOWER_ID,
+            verification="cache_verified",
+            cache_manifest_sha256=sha,
+        )
     )
-    from jianying_sdk.text_effect_adapter import lookup_flower_row
-
-    md5 = lookup_flower_row(_FLOWER_ID)["md5"]
-    assert meta["path"] == (custom_root / _FLOWER_ID / md5).as_posix()
+    assert meta["path"] == (custom_root / _FLOWER_ID / _FLOWER_MD5).as_posix()
     assert meta["request_id"] == ""
+
+
+def test_compile_flower_degrades_when_client_cache_missing(
+    monkeypatch, tmp_path, _client_flower_cache
+) -> None:
+    """archive 存在而 client cache 缺失:不得生成指向缺失路径的 path,按降级不进 spec。"""
+    archive_base = tmp_path / "resource"
+    _flower_pkg_sha(archive_base / "artistEffect")
+    empty_client = tmp_path / "empty-client"
+    monkeypatch.setattr("config.JIANYING_ARTIST_EFFECT_CACHE_ROOT", str(empty_client))
+    monkeypatch.setattr("config.AUTO_VIDEO_RESOURCE_ROOT", str(archive_base))
+    result = _compile(_flower_spec(cache_manifest_sha256=_client_flower_cache["sha"]))
+    effects = [
+        e for e in result.payload["materials"]["effects"] if e.get("type") == "text_effect"
+    ]
+    assert effects == []
+    degradations = [
+        d for d in result.summary["degradations"] if d.get("kind") == "text_flower"
+    ]
+    assert len(degradations) == 1
+    assert "客户端缓存不可用" in degradations[0]["reason"]
+    assert str(empty_client) not in degradations[0]["reason"]
+    assert result.summary["counts"]["flowers_applied"] == 0
+    # 字幕仍正常编译,不受花字降级影响
+    assert result.payload["materials"]["texts"]
+    # 空占位目录同样不算客户端缓存可用
+    (empty_client / _FLOWER_ID / _FLOWER_MD5).mkdir(parents=True)
+    result = _compile(_flower_spec(cache_manifest_sha256=_client_flower_cache["sha"]))
+    assert not [
+        e for e in result.payload["materials"]["effects"] if e.get("type") == "text_effect"
+    ]
+
+
+def test_compile_flower_prefers_verified_client_cache_and_blocks_digest_mismatch(
+    monkeypatch, tmp_path, _client_flower_cache
+) -> None:
+    """双根并存摘要不同:只输出与客户端缓存命中一致的 path,客户端摘要被篡改则降级。"""
+    root = _client_flower_cache["root"]
+    archive_base = tmp_path / "resource"
+    archive_sha = _flower_pkg_sha(archive_base / "artistEffect", payload="archive-other")
+    assert archive_sha != _client_flower_cache["sha"]
+    monkeypatch.setattr("config.AUTO_VIDEO_RESOURCE_ROOT", str(archive_base))
+    spec = _flower_spec(cache_manifest_sha256=_client_flower_cache["sha"])
+    result = _compile(spec)
+    eff = _text_effect_material(result)
+    assert eff["path"] == (root / _FLOWER_ID / _FLOWER_MD5).as_posix()
+
+    # 客户端缓存内容被改 → 摘要不再匹配,即使 archive 存在也不得混用/输出
+    (root / _FLOWER_ID / _FLOWER_MD5 / "data.json").write_text(
+        '{"demo":"tampered"}', encoding="utf-8"
+    )
+    result = _compile(_flower_spec(cache_manifest_sha256=_client_flower_cache["sha"]))
+    assert not [
+        e for e in result.payload["materials"]["effects"] if e.get("type") == "text_effect"
+    ]
+    degradations = [
+        d for d in result.summary["degradations"] if d.get("kind") == "text_flower"
+    ]
+    assert len(degradations) == 1
+    assert "verification_stale" in degradations[0]["reason"]
+
+
+def test_compile_flower_degrades_on_unsafe_client_cache(_client_flower_cache) -> None:
+    """客户端缓存目录含符号链接 → fail-closed,不输出花字 path。"""
+    import os
+
+    root = _client_flower_cache["root"]
+    leaf = root / _FLOWER_ID / _FLOWER_MD5
+    link = leaf / "link.json"
+    try:
+        os.symlink(leaf / "config.json", link)
+    except (OSError, NotImplementedError):
+        pytest.skip("当前环境不允许创建符号链接")
+    result = _compile(_flower_spec(cache_manifest_sha256=_client_flower_cache["sha"]))
+    effects = [
+        e for e in result.payload["materials"]["effects"] if e.get("type") == "text_effect"
+    ]
+    assert effects == []
+    degradations = [
+        d for d in result.summary["degradations"] if d.get("kind") == "text_flower"
+    ]
+    assert len(degradations) == 1
+    assert "unsafe" in degradations[0]["reason"]
+
+
+def test_resolve_flower_metadata_rejects_missing_explicit_client_cache_path(tmp_path) -> None:
+    with pytest.raises(ValueError, match="客户端缓存目录不存在"):
+        resolve_flower_metadata(
+            ResourceRef(
+                effect_id=_FLOWER_ID,
+                resource_id=_FLOWER_ID,
+                verification="cache_verified",
+                cache_manifest_sha256="a" * 64,
+            ),
+            client_cache_path=tmp_path / "not-there",
+        )
 
 
 def test_add_effect_is_idempotent_and_rejects_conflict() -> None:

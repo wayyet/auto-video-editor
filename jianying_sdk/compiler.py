@@ -420,7 +420,9 @@ def _apply_text_decorations(
       ``text_animation_duplicate_type`` 降级;SDK ``ValueError`` 捕获为降级;
     - 花字经 ``text_effect_adapter.resolve_flower_metadata`` 生成 GUI 样本同款
       原生字段,再调 ``TextSegment.add_effect(effect_id, resource_id, metadata)``;
-      仅当 ``effect_id == resource_id``、cache_verified、交叉表 supported;
+      仅当 ``effect_id == resource_id``、cache_verified、交叉表 supported,且
+      **剪映客户端缓存真实存在并通过 manifest 校验**(仅项目归档副本不算);
+      客户端缓存缺失时 ``ValueError`` 被捕获为降级,不输出指向缺失路径的 path;
     - 不支持的装饰资源 **降级不阻断**(记录 degradations;§6.2 非破坏性降级),
       每条降级含 subtitle_id / effect_id(或动画类型)/ kind / reason。
 

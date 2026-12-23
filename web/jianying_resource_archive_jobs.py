@@ -127,14 +127,19 @@ def _map_error(exc: BaseException) -> tuple[int, str]:
 
 
 def _result_summary(result: dict[str, Any]) -> str:
-    return (
+    summary = (
         f"候选 {int(result.get('candidate_count') or 0)} · "
         f"新增 {int(result.get('added') or 0)} · "
         f"更新 {int(result.get('updated') or 0)} · "
         f"未变化 {int(result.get('unchanged') or 0)} · "
-        f"跳过 {int(result.get('skipped') or 0)} · "
-        f"失败 {int(result.get('failed') or 0)}"
+        f"仅归档存在 {int(result.get('archive_only') or 0)} · "
+        f"源缺失跳过 {int(result.get('skipped') or 0)} · "
+        f"失败 {int(result.get('failed') or 0)} · "
+        f"阻断问题 {int(result.get('blocking_issue_count') or 0)}"
     )
+    if int(result.get("archive_only") or 0) > 0:
+        summary += "（仅归档存在的资源剪映客户端缓存缺失，如需草稿使用请先在剪映 GUI 打开草稿触发缓存下载）"
+    return summary
 
 
 def _run_job(job_id: str, thread_id: str) -> None:

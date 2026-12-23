@@ -1592,3 +1592,45 @@ class TestPhase18MetricsOutroAndCacheAudit:
             i["code"] == "flowers_cache_unsafe" and i["level"] == "error"
             for i in view["issues"]
         )
+
+
+def test_flower_archive_only_status_exposed_separately_from_client_cache(env, monkeypatch):
+    """仅项目归档存在时:客户端缓存未就绪、不可编译,并给出剪映 GUI 下一步提示。"""
+    resource_root = env["tmp"] / "resource"
+    monkeypatch.setattr(config, "AUTO_VIDEO_RESOURCE_ROOT", str(resource_root))
+    sha = _make_flower_cache(
+        resource_root / "artistEffect", FLOWER_EFFECT, FLOWER_MD5
+    )
+    _write_json(
+        env["templates"] / "text_flower_resource_library.json",
+        {
+            "flowers": [
+                _flower_row(
+                    "仅归档花字", FLOWER_EFFECT, FLOWER_MD5, manifest_sha=sha
+                )
+            ]
+        },
+    )
+    snap = svc.build_snapshot(None)
+    item = snap["flowers"]["items"][0]
+    assert item["cache_status"] == "archive_only"
+    assert item["cache_source"] == "archive"
+    assert item["archive_ready"] is True
+    assert item["client_cache_ready"] is False
+    assert item["archive_state"] == "ready"
+    assert item["client_cache_state"] == "cache_missing"
+    assert item["cache_ready"] is False
+    assert item["compiler_eligible"] is False
+    view = svc.build_compute_view(snap)
+    flower_metrics = view["metrics"]["flowers"]
+    assert flower_metrics["archive_only"] == 1
+    assert flower_metrics["cache_ready"] == 0
+    assert flower_metrics["cache_missing"] == 0
+    flower_cat = next(c for c in view["categories"] if c["key"] == "flowers")
+    assert flower_cat["cache_status"] == "archive_only"
+    assert "仅归档存在 1" in flower_cat["summary"]
+    assert "剪映客户端缓存缺失" in flower_cat["recovery_hint"]
+    unavailable = next(
+        i for i in flower_cat["issues"] if i["code"] == "flowers_cache_unavailable"
+    )
+    assert "仅归档存在 1" in unavailable["message"]

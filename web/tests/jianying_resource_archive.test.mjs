@@ -65,6 +65,8 @@ function completedJob(overrides = {}) {
       unchanged: 0,
       skipped: 0,
       failed: 0,
+      archive_only: 0,
+      repaired: 0,
       issues: [],
       registry_version: "abc",
       projection_status: "updated",
@@ -85,8 +87,11 @@ test("初始状态:空闲提示与只读边界文案", () => {
   assert.equal(panel.active, false);
   assert.equal(panel.badgeLabel, "尚未归档");
   assert.match(panel.hintText, /不修改剪映草稿/);
+  assert.match(panel.hintText, /不调用剪映客户端、不主动下载资源/);
   assert.match(panel.hintText, /不会自动授予资源 verified/);
   assert.match(panel.hintText, /归档成功不等于剪映能够渲染该资源/);
+  assert.match(panel.hintText, /仅项目归档存在、剪映客户端缓存缺失的资源不会进入草稿编译/);
+  assert.match(panel.hintText, /服务进程内/);
   assert.doesNotMatch(panel.hintText, /已渲染|花字已写入剪映/);
   assert.match(ARCHIVE_HINT_TEXT, /只写项目 resource\//);
 });
@@ -121,7 +126,11 @@ test("点击归档:立即禁用、请求体仅含 thread_id、运行/完成/部�
   const doneView = getArchivePanelView(done);
   assert.equal(doneView.badgeLabel, "已完成");
   assert.equal(doneView.badgeClass, "jy-ok");
-  assert.equal(doneView.countsText, "候选 16 · 新增 16 · 更新 0 · 未变化 0 · 跳过 0 · 失败 0");
+  assert.equal(
+    doneView.countsText,
+    "候选 16 · 新增 16 · 更新 0 · 未变化 0 · 仅归档存在 0 · 源缺失跳过 0 · 失败 0 · 阻断问题 0",
+  );
+  assert.equal(doneView.archiveOnlyNotice, "");
   assert.match(doneView.resultSummary, /资源包已归档/);
   assert.doesNotMatch(doneView.resultSummary, /已写入剪映/);
   assert.equal(getArchiveButtonView(done).disabled, false);
@@ -228,6 +237,84 @@ test("新 completion 字段:complete+普通提示显示已完成（有提示）,
   assert.equal(partialView.issues[0].levelLabel, "警告");
 });
 
+test("archive_only 结果:区分仅归档存在与客户端缓存缺失,展示 issue code 与下一步提示", () => {
+  const archiveOnlyIssue = {
+    code: "client_cache_missing_archive_present",
+    kind: "animation",
+    effect_id: "40877554",
+    md5: "00b40103690bfb45e0125592b6ec0f5c",
+    message: "剪映客户端缓存缺失，但项目归档副本完整，按未变化处理；如需在草稿中使用，请先在剪映 GUI 打开草稿触发缓存下载",
+    severity: "info",
+    blocks_completion: false,
+    source_scope: "resource",
+  };
+  const job = completedJob({
+    status: "completed_with_warnings",
+    completion: "complete",
+    has_warnings: true,
+    blocking_issue_count: 0,
+    issues: [archiveOnlyIssue],
+    result: {
+      ...completedJob().result,
+      status: "completed_with_warnings",
+      completion: "complete",
+      has_warnings: true,
+      blocking_issue_count: 0,
+      unchanged: 1,
+      archive_only: 1,
+      issues: [archiveOnlyIssue],
+    },
+  });
+  const started = applyArchiveStarted(beginArchive(createArchiveState(), TID).state, {
+    job: runningJob(),
+  });
+  const state = applyArchiveJobSnapshot(started, { job });
+  assert.equal(state.phase, ARCHIVE_PHASE.SUCCESS);
+  const view = getArchivePanelView(state);
+  assert.equal(view.badgeLabel, "已完成（有提示）");
+  assert.equal(view.counts.archive_only, 1);
+  assert.match(view.countsText, /仅归档存在 1/);
+  assert.match(view.countsText, /阻断问题 0/);
+  assert.match(view.archiveOnlyNotice, /剪映客户端缓存缺失/);
+  assert.match(view.archiveOnlyNotice, /剪映 GUI 打开草稿/);
+  assert.match(view.resultSummary, /其中 1 个资源仅项目归档存在/);
+  assert.equal(view.issues[0].code, "client_cache_missing_archive_present");
+  assert.equal(view.blockingIssueCount, 0);
+
+  // 阻断问题数来自 result/job 字段,并展示在 countsText
+  const blocked = completedJob({
+    status: "completed_with_warnings",
+    completion: "partial",
+    has_warnings: true,
+    blocking_issue_count: 2,
+    result: {
+      ...completedJob().result,
+      completion: "partial",
+      failed: 2,
+      blocking_issue_count: 2,
+      issues: [{
+        code: "archive_target_corrupt",
+        message: "项目归档目录与注册表摘要不一致且无法从客户端缓存修复，需人工处理",
+        severity: "error",
+        blocks_completion: true,
+        source_scope: "resource",
+      }],
+    },
+  });
+  const blockedState = applyArchiveJobSnapshot(runningJobState(), { job: blocked });
+  assert.equal(blockedState.phase, ARCHIVE_PHASE.PARTIAL);
+  const blockedView = getArchivePanelView(blockedState);
+  assert.match(blockedView.countsText, /阻断问题 2/);
+  assert.equal(blockedView.blockingIssueCount, 2);
+  assert.equal(blockedView.issues[0].level, "error");
+  assert.equal(blockedView.issues[0].code, "archive_target_corrupt");
+});
+
+function runningJobState() {
+  const started = beginArchive(createArchiveState(), TID);
+  return applyArchiveStarted(started.state, { job: runningJob() });
+}
+
 test("错误归一化与轮询终止判断", () => {
   assert.equal(normalizeArchiveError({ status: 404 }).detail, "任务不存在");
   assert.equal(normalizeArchiveError({ status: 409 }).detail, "已有归档写入任务正在进行，请稍后重试");
@@ -280,6 +367,10 @@ test("API 路径与资源更新页静态契约:归档按钮/状态/面板已迁�
   assert.match(page, /#jianyingArchiveStatus\.jy-error\{ color:var\(--err-text\); \}/);
   assert.match(page, /CONSOLE_API_PATHS\.archiveJianyingResourcesStatus/);
   assert.match(page, /CONSOLE_API_PATHS\.archiveJianyingResourcesLatest/);
+  // 归档边界提示与 issue code 渲染
+  assert.match(page, /不调用剪映客户端、不主动下载资源/);
+  assert.match(page, /服务重启后旧任务不可查询/);
+  assert.match(page, /const codePrefix = it\.code \?/);
 
   // 原页不再包含归档按钮/状态/面板
   for (const id of ["btnArchiveJianyingResources", "jianyingArchiveStatus", "jyArchivePanel", "jyArchiveBadge"]) {

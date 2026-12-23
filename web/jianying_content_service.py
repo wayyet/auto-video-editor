@@ -2027,6 +2027,14 @@ def _collect_flower_config(
                 ),
                 "cache_status": status,
                 "cache_source": str(inspection.get("cache_source") or "none"),
+                "archive_state": str(
+                    inspection.get("archive_state") or "cache_missing"
+                ),
+                "client_cache_state": str(
+                    inspection.get("client_cache_state") or "cache_missing"
+                ),
+                "archive_ready": bool(inspection.get("archive_ready")),
+                "client_cache_ready": bool(inspection.get("client_cache_ready")),
                 "manifest_status": str(inspection.get("manifest_status") or "unknown"),
                 "recovery_hint": inspection.get("recovery_hint"),
                 "sdk_compatibility": compat,
@@ -2727,11 +2735,13 @@ def _category_badge_label(
 
 
 def _cache_recovery_hint_for_counts(
-    *, missing: int, stale: int, unsafe: int, unverified: int
+    *, missing: int, stale: int, unsafe: int, unverified: int, archive_only: int = 0
 ) -> str:
     from jy_common.resource_cache import CACHE_RECOVERY_HINTS
 
     hints: list[str] = []
+    if archive_only:
+        hints.append(CACHE_RECOVERY_HINTS["archive_only"])
     if missing:
         hints.append(CACHE_RECOVERY_HINTS["cache_missing"])
     if stale:
@@ -2760,6 +2770,9 @@ def _flower_category_block(flowers: dict[str, Any]) -> dict[str, Any]:
         1 for it in items if it.get("cache_status") == "verification_stale"
     )
     unsafe_count = sum(1 for it in items if it.get("cache_status") == "unsafe")
+    archive_only_count = sum(
+        1 for it in items if it.get("cache_status") == "archive_only"
+    )
     cache_unverified_count = sum(
         1
         for it in items
@@ -2796,7 +2809,8 @@ def _flower_category_block(flowers: dict[str, Any]) -> dict[str, Any]:
             "flowers",
             "flowers_cache_unavailable",
             f"{non_ready} 条启用花字本机缓存未就绪（就绪 {ready_count}/{len(items)}；"
-            f"缺失 {cache_missing_count}、摘要过期 {verification_stale_count}、"
+            f"缺失 {cache_missing_count}、仅归档存在 {archive_only_count}、"
+            f"摘要过期 {verification_stale_count}、"
             f"未验证 {cache_unverified_count}、不安全 {unsafe_count}）",
         ))
     if verification_stale_count:
@@ -2870,8 +2884,10 @@ def _flower_category_block(flowers: dict[str, Any]) -> dict[str, Any]:
         cache_status = "stale"
     elif unsafe_count > 0:
         cache_status = "unsafe"
-    elif cache_unverified_count > 0 and cache_missing_count == 0:
+    elif cache_unverified_count > 0 and cache_missing_count == 0 and archive_only_count == 0:
         cache_status = "unverified"
+    elif archive_only_count > 0 and cache_missing_count == 0:
+        cache_status = "archive_only"
     else:
         cache_status = "missing"
     badge_label = _category_badge_label(collection_status, availability_status)
@@ -2880,6 +2896,7 @@ def _flower_category_block(flowers: dict[str, Any]) -> dict[str, Any]:
         stale=verification_stale_count,
         unsafe=unsafe_count,
         unverified=cache_unverified_count,
+        archive_only=archive_only_count,
     )
     if raw_status == "unavailable":
         success_count = 0
@@ -2890,6 +2907,7 @@ def _flower_category_block(flowers: dict[str, Any]) -> dict[str, Any]:
     summary = (
         f"资源池 {len(items)} 条 · 就绪 {ready_count} · 可编译 {compiler_eligible_count} · "
         f"草稿已应用 {applied_true}"
+        + (f" · 仅归档存在 {archive_only_count}" if archive_only_count else "")
         + (f" · 停用 {disabled_count}" if disabled_count else "")
     )
     metrics = {
@@ -2902,6 +2920,7 @@ def _flower_category_block(flowers: dict[str, Any]) -> dict[str, Any]:
         "verified": verified_count,
         "cache_ready": ready_count,
         "cache_missing": cache_missing_count,
+        "archive_only": archive_only_count,
         "cache_unverified": cache_unverified_count,
         "verification_stale": verification_stale_count,
         "unsafe": unsafe_count,

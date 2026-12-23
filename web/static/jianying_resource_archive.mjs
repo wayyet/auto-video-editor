@@ -23,8 +23,10 @@ export const ARCHIVE_STATUS_LABELS = Object.freeze({
 
 export const ARCHIVE_HINT_TEXT =
   "点击顶部「归档当前草稿资源」把当前草稿引用的花字/动画资源包归档到项目 resource/ 目录。"
-  + "归档只写项目 resource/，不修改剪映草稿，也不会自动授予资源 verified；"
-  + "归档成功不等于剪映能够渲染该资源。";
+  + "归档只写项目 resource/，不修改剪映草稿，不调用剪映客户端、不主动下载资源，"
+  + "也不会自动授予资源 verified；归档成功不等于剪映能够渲染该资源。"
+  + "仅项目归档存在、剪映客户端缓存缺失的资源不会进入草稿编译；"
+  + "归档作业记录只保存在当前服务进程内，服务重启后旧任务不可查询。";
 
 const ERROR_LEVEL_CODES = new Set([
   "copy_failed", "identity_conflict", "invalid_identity", "style_mismatch",
@@ -32,6 +34,8 @@ const ERROR_LEVEL_CODES = new Set([
   "reparse_point_rejected", "special_file_rejected", "target_locked",
   "registry_corrupt", "registry_write_failed", "transaction_recovery_required",
   "lock_busy", "source_empty", "source_changed_during_scan",
+  "archive_target_corrupt", "archive_target_missing",
+  "archive_target_unregistered", "archive_target_unregistered_conflict",
 ]);
 
 export function createArchiveState() {
@@ -270,6 +274,8 @@ function _countsFromResult(result) {
     unchanged: pick("unchanged"),
     skipped: pick("skipped"),
     failed: pick("failed"),
+    archive_only: pick("archive_only"),
+    repaired: pick("repaired"),
   };
 }
 
@@ -302,9 +308,6 @@ export function getArchivePanelView(state) {
     || ""
   );
   const counts = _countsFromResult(result);
-  const countsText = result
-    ? `候选 ${counts.candidate_count} · 新增 ${counts.added} · 更新 ${counts.updated} · 未变化 ${counts.unchanged} · 跳过 ${counts.skipped} · 失败 ${counts.failed}`
-    : "";
   const rawIssues = Array.isArray(result && result.issues)
     ? result.issues
     : (Array.isArray(job && job.issues) ? job.issues : []);
@@ -343,11 +346,18 @@ export function getArchivePanelView(state) {
     ?? (job && job.blocking_issue_count)
     ?? issues.filter((it) => it.blocksCompletion).length
   ) || 0;
+  const countsText = result
+    ? `候选 ${counts.candidate_count} · 新增 ${counts.added} · 更新 ${counts.updated} · 未变化 ${counts.unchanged} · 仅归档存在 ${counts.archive_only} · 源缺失跳过 ${counts.skipped} · 失败 ${counts.failed} · 阻断问题 ${blockingIssueCount}`
+    : "";
+  const archiveOnlyNotice = result && counts.archive_only > 0
+    ? `其中 ${counts.archive_only} 个资源仅项目归档存在、剪映客户端缓存缺失；如需在草稿中使用，请先在剪映 GUI 打开草稿触发缓存下载。`
+    : "";
   let resultSummary = "";
   if (result && (state.phase === ARCHIVE_PHASE.SUCCESS || state.phase === ARCHIVE_PHASE.PARTIAL)) {
-    resultSummary = completion === "complete" && hasWarnings
+    const baseSummary = completion === "complete" && hasWarnings
       ? `资源包已归档（有提示）：${countsText}`
       : `资源包已归档：${countsText}`;
+    resultSummary = archiveOnlyNotice ? `${baseSummary}。${archiveOnlyNotice}` : baseSummary;
   } else if (failed) {
     resultSummary = `归档失败：${normalizeArchiveError(state.error || {}).detail}`;
   }
@@ -366,6 +376,7 @@ export function getArchivePanelView(state) {
     currentText,
     counts,
     countsText,
+    archiveOnlyNotice,
     issues,
     resultSummary,
     taskLabel,

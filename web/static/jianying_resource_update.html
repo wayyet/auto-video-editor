@@ -263,7 +263,7 @@
       <div id="jyArchiveCounts" class="jy-line" hidden></div>
       <ul id="jyArchiveIssues" class="jy-issues" hidden></ul>
       <div id="jyArchiveResult" class="jy-result" hidden></div>
-      <div id="jyArchiveHint" class="hint">点击顶部「归档当前草稿资源」把当前草稿引用的花字/动画资源包归档到项目 resource/ 目录。归档只写项目 resource/，不修改剪映草稿，也不会自动授予资源 verified；归档成功不等于剪映能够渲染该资源。</div>
+      <div id="jyArchiveHint" class="hint">点击顶部「归档当前草稿资源」把当前草稿引用的花字/动画资源包归档到项目 resource/ 目录。归档只写项目 resource/，不修改剪映草稿，不调用剪映客户端、不主动下载资源，也不会自动授予资源 verified；归档成功不等于剪映能够渲染该资源。仅项目归档存在、剪映客户端缓存缺失的资源不会进入草稿编译；归档作业记录只保存在当前服务进程内，服务重启后旧任务不可查询。</div>
     </section>
   </main>
 
@@ -986,9 +986,10 @@
         jyArchiveCounts.textContent = view.countsText;
         jyArchiveIssues.hidden = !view.showIssues;
         jyArchiveIssues.innerHTML = view.issues.length
-          ? view.issues.map((it) =>
-            `<li class="jy-issue-${it.level}">[${escapeHtml(it.levelLabel)}] ${escapeHtml(it.message)}</li>`
-          ).join("")
+          ? view.issues.map((it) => {
+            const codePrefix = it.code ? `${escapeHtml(it.code)}：` : "";
+            return `<li class="jy-issue-${it.level}">[${escapeHtml(it.levelLabel)}] ${codePrefix}${escapeHtml(it.message)}</li>`;
+          }).join("")
           : "";
         jyArchiveResult.hidden = !view.showResult;
         jyArchiveResult.textContent = view.showResult ? `最终结果：${view.resultSummary}` : "";

@@ -34,6 +34,11 @@
 | 日期 | 补丁 | 说明 |
 |---|---|---|
 | 2026-11-21 | (无) | 原样引入,零修改 |
+| 2026-12-21 | `pyJianYingDraft/animation.py` | **第17期花字/文字动画修复**:`Animation` 增加 `metadata`;导出 `effect_id`、`md5`、分类字段、`path`、`trailable`、`visible`、`has_virtual`、`matting_backwards` 等字段;动画 ID 按组 ID 与动画类型组合。**不新增下载能力**。回归:`tests/unit/test_jianying_sdk_phase4.py`、`tests/unit/test_jianying_sdk_phase5.py` |
+| 2026-12-21 | `pyJianYingDraft/text_segment.py` | **第17期花字/文字动画修复**:`TextEffect` 增加 `effect_id` / `resource_id` 双 ID 与 `metadata`;按 GUI 真实样本导出原生花字字段;`add_effect()` / `add_animation()` 可接收 metadata;不伪造客户端 `request_id`。**不新增下载能力**。回归:`tests/unit/test_text_flower_sdk_native.py`、`tests/unit/test_jianying_sdk_phase4.py` |
+| 2026-12-21 | `pyJianYingDraft/_script_file_segments.py` | **第17期草稿结构完整性修复**:贴纸段、文本段引用的 `speed.global_id` 补登记 `materials.speeds`,避免发布前引用校验误报悬空 ref。回归:`tests/unit/test_jianying_sdk_phase6.py`、`tests/unit/test_text_flower_sdk_native.py` |
+
+> 2026-12-23 第18期复核基线:项目仓库 HEAD `cb6ea4e92bdd584c6537dfd5823c65fa7f8de1f7`;上游锁定 commit `1e228479dda361e312e85f6037002346cf6dca9a`(版本 `0.3.1`)。本轮确认上述三个文件与上游对应文件内容不同,且均不含云端下载/缓存归档逻辑;其他 vendor 文件未逐文件 diff。后续升级 SDK 时必须对 `pyJianYingDraft/` 全目录执行差异检查,禁止用上游整目录覆盖本地补丁。花字/文字动画 GUI 证据见 `docs/第17期开发/花字审计证据_20261221/采集说明.md`。第18期复核与修复方案见 `docs/第18期开发/第18期_pyJianYingDraft资源下载与本地归档_复核与修复方案_20261223.md`。
 
 ## 版本核查记录
 

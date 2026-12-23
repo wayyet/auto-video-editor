@@ -83,7 +83,15 @@ def test_flower_entry_status_uses_archive_root_and_manifest_gate(tmp_path, monke
         "verification": {"cache_manifest_sha256": sha},
     }
     assert flower_effect_cache_available(meta, legacy) is True
-    assert text_flower.flower_entry_status(meta, legacy) == "ready"
+    # 仅项目归档存在、客户端缓存缺失:不得再返回 ready(避免写出缺失客户端路径)
+    assert text_flower.flower_entry_status(meta, legacy) == "archive_only"
+    inspection = text_flower.flower_entry_inspection(meta, legacy)
+    assert inspection["archive_ready"] is True
+    assert inspection["client_cache_ready"] is False
+    assert inspection["archive_state"] == "ready"
+    assert inspection["client_cache_state"] == "cache_missing"
+    assert inspection["cache_source"] == "archive"
+    assert "剪映客户端" in str(inspection["recovery_hint"])
     # 归档根存在但未固化摘要 → cache_unverified
     meta_no_sha = {**meta, "verification": {"status": "verified"}}
     assert text_flower.flower_entry_status(meta_no_sha, legacy) == "cache_unverified"
@@ -99,6 +107,81 @@ def test_flower_entry_status_uses_archive_root_and_manifest_gate(tmp_path, monke
         "md5": "a" * 32,
     }
     assert text_flower.flower_entry_status(meta_missing, legacy) == "cache_missing"
+
+
+def test_flower_client_cache_state_is_modeled_separately(tmp_path, monkeypatch):
+    """archive 与 client cache 分开建模:客户端缓存存在且匹配才 ready。"""
+    archive_base = tmp_path / "resource"
+    legacy = tmp_path / "cache-artistEffect"
+    monkeypatch.setattr(config, "AUTO_VIDEO_RESOURCE_ROOT", str(archive_base))
+    monkeypatch.setattr("nodes._text_flower.JIANYING_ARTIST_EFFECT_CACHE_ROOT", str(legacy))
+    client_sha = _write_pkg(legacy, EID, MD5, "client")
+    meta = {
+        "enabled": True,
+        "verified": True,
+        "effect_id": EID,
+        "md5": MD5,
+        "verification": {"cache_manifest_sha256": client_sha},
+    }
+    inspection = text_flower.flower_entry_inspection(meta, legacy)
+    assert inspection["status"] == "ready"
+    assert inspection["cache_source"] == "cache"
+    assert inspection["archive_ready"] is False
+    assert inspection["client_cache_ready"] is True
+    assert inspection["archive_state"] == "cache_missing"
+    assert inspection["client_cache_state"] == "ready"
+
+    # 两边都存在但摘要不同:以 expected(客户端缓存)匹配为准 → 客户端缓存优先可用
+    archive_sha = _write_pkg(archive_base / "artistEffect", EID, MD5, "archive")
+    assert archive_sha != client_sha
+    inspection = text_flower.flower_entry_inspection(meta, legacy)
+    assert inspection["status"] == "ready"
+    assert inspection["cache_source"] == "cache"
+    assert inspection["archive_state"] == "verification_stale"
+    assert inspection["client_cache_state"] == "ready"
+    # 若 expected 只匹配归档副本,则仅 archive_only,客户端缓存不可用
+    meta_archive_expected = {
+        **meta,
+        "verification": {"cache_manifest_sha256": archive_sha},
+    }
+    inspection = text_flower.flower_entry_inspection(meta_archive_expected, legacy)
+    assert inspection["status"] == "archive_only"
+    assert inspection["cache_source"] == "archive"
+    assert inspection["archive_ready"] is True
+    assert inspection["client_cache_ready"] is False
+    assert inspection["client_cache_state"] == "verification_stale"
+
+
+def test_select_text_flower_excludes_archive_only_from_draft_spec(tmp_path, monkeypatch):
+    """archive_only 可审计但不进入草稿 spec(非破坏降级)。"""
+    from jy_common.template_library import TemplateLibrary
+
+    archive_base = tmp_path / "resource"
+    legacy = tmp_path / "cache-artistEffect"
+    monkeypatch.setattr(config, "AUTO_VIDEO_RESOURCE_ROOT", str(archive_base))
+    monkeypatch.setattr("nodes._text_flower.JIANYING_ARTIST_EFFECT_CACHE_ROOT", str(legacy))
+    sha = _write_pkg(archive_base / "artistEffect", EID, MD5)
+    row = {
+        "name": "归档花字",
+        "enabled": True,
+        "verified": True,
+        "effect_id": EID,
+        "resource_id": EID,
+        "md5": MD5,
+        "category_id": "panel-text-flower",
+        "category_name": "花字",
+        "verification": {"cache_manifest_sha256": sha},
+    }
+    lib = TemplateLibrary({"default_style": {}}, fx_lib={}, text_lib={}, flower_lib={"flowers": [row]})
+    warnings, summary = text_flower.select_text_flower(
+        lib, job_id="job-1", enabled=True, tag="t", cache_root=legacy
+    )
+    assert summary["status"] == "degraded_no_resource"
+    assert summary["selected"] is None
+    assert any("花字降级" in w for w in warnings)
+    audit = summary["selection_audit"]
+    assert audit["status_counts"]["archive_only"] == 1
+    assert audit["status_counts"].get("ready", 0) == 0
 
 
 def test_animation_usable_finds_archive_root_with_manifest_verification(tmp_path, monkeypatch):

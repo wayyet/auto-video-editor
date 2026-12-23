@@ -273,6 +273,8 @@ def run_archive(
         "unchanged": int(result.get("unchanged") or 0),
         "skipped": skipped,
         "failed": failed,
+        "archive_only": int(result.get("archive_only") or 0),
+        "repaired": int(result.get("repaired") or 0),
     }
     # 兼容旧客户端 status(completed/completed_with_warnings);新前端优先读 completion
     if result.get("status") == "completed" and combined_issues:

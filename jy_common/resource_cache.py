@@ -159,6 +159,11 @@ CACHE_RECOVERY_HINTS: dict[str, str] = {
         "本机未找到该资源缓存；请打开剪映 GUI 使用或重新下载该资源，"
         "完成后重新生成缓存清单并人工复核验证记录（系统不会自动下载或修改 verified）。"
     ),
+    "archive_only": (
+        "项目归档副本存在且 manifest 匹配，但剪映客户端缓存缺失；"
+        "如需在剪映草稿中使用，请先在剪映客户端打开草稿或重新使用该资源触发缓存下载；"
+        "系统不会自动下载或把归档副本冒充客户端缓存。"
+    ),
     "verification_stale": (
         "本机缓存内容与已记录的 manifest 摘要不一致；请在剪映 GUI 中重新下载/使用该资源，"
         "完成后重新生成缓存清单并人工复核更新验证记录。"
@@ -202,6 +207,55 @@ def _inspect_cache_root(
     if source == "cache" and file_count == 0:
         return "ready", file_count, sha
     return "verification_stale", file_count, sha
+
+
+def resolve_client_cache_dir(
+    kind: str,
+    effect_id: Any,
+    md5: Any,
+    expected_manifest_sha256: str | None = None,
+    *,
+    legacy_root: str | Path | None = None,
+) -> CacheResolution:
+    """只解析剪映客户端缓存根(不查项目归档根),用于“写入剪映草稿”场景。
+
+    与 :func:`resolve_effect_cache_dir` 的差异:
+    - 只接受 ``legacy_root``(``JIANYING_ARTIST_EFFECT_CACHE_ROOT`` /
+      ``JIANYING_CACHE_ROOT``),不会把项目 ``resource/`` 归档副本当作客户端缓存;
+    - 要求缓存目录含真实常规文件(``file_count > 0``),空占位目录按缺失处理;
+    - 目录含链接/重解析点/特殊文件返回 ``unsafe``,摘要不一致返回
+      ``verification_stale``,调用方必须 fail-closed。
+    """
+    legacy = legacy_cache_root(kind, legacy_root=legacy_root)
+    if legacy is None:
+        return CacheResolution(False, "cache_missing", "", None, None)
+    identity = validate_cache_identity(effect_id, md5, strict_md5=False)
+    if identity is None:
+        return CacheResolution(False, "cache_missing", "", None, None)
+    eid, digest = identity
+    path = legacy / eid / digest
+    try:
+        manifest = build_cache_manifest_safe(
+            legacy, eid, digest, verify_stable=False, strict_md5=False
+        )
+    except CacheManifestSecurityError:
+        return CacheResolution(False, "unsafe", "cache", legacy, path, None)
+    except OSError:
+        return CacheResolution(False, "cache_missing", "", None, None)
+    if manifest is None:
+        return CacheResolution(False, "cache_missing", "", None, None)
+    file_count = int(manifest.get("file_count") or 0)
+    digest_value = str(manifest.get("manifest_sha256") or "")
+    if file_count <= 0:
+        return CacheResolution(False, "cache_missing", "", None, None)
+    expected = str(expected_manifest_sha256 or "").strip()
+    if expected and digest_value != expected:
+        return CacheResolution(
+            True, "verification_stale", "cache", legacy, path, digest_value, file_count
+        )
+    return CacheResolution(
+        True, "ready", "cache", legacy, path, digest_value, file_count
+    )
 
 
 def inspect_effect_cache(
@@ -321,5 +375,6 @@ __all__ = [
     "effect_cache_exists",
     "inspect_effect_cache",
     "legacy_cache_root",
+    "resolve_client_cache_dir",
     "resolve_effect_cache_dir",
 ]

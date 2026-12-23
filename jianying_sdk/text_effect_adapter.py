@@ -6,12 +6,15 @@
 ``TextEffect.export_json`` 未输出或写占位值(``effectStyle.path = "C:"``),
 导致"Python 结构合法但客户端不识别"。
 
-本模块只负责**纯数据拼装**:
+本模块只负责**纯数据拼装 + 客户端缓存路径校验**:
 - 资源身份/名称来自 ``ResourceRef``(无字段的旧 spec 回退查花字资源池);
-- ``path`` 由 ``config.JIANYING_ARTIST_EFFECT_CACHE_ROOT`` 动态拼接
-  ``<cache_root>/<effect_id>/<md5>`` 并转 POSIX 正斜杠(与 GUI 样本一致);
-- 不读取/不校验缓存目录是否存在(可用性已由 node_10 选取三条件与编译器门禁
-  保证;测试环境缓存根是临时目录);
+- ``path`` **不再无条件拼接**:必须由调用方传入经过校验的 ``client_cache_path``,
+  或经 :func:`jy_common.resource_cache.resolve_client_cache_dir` 验证
+  ``JIANYING_ARTIST_EFFECT_CACHE_ROOT/<effect_id>/<md5>`` 存在且 manifest
+  通过校验后才输出 POSIX 正斜杠路径;客户端缓存缺失/摘要不符/路径不安全
+  一律抛 ``ValueError``(由编译器捕获为降级,不写坏 path);
+- 项目 ``resource/artistEffect`` 归档副本不等同于客户端缓存,不会直接被当作
+  草稿 path 来源;
 - ``request_id`` 不伪造:GUI 样本中是客户端请求追踪号,适配器固定写空串,
   是否必填待多资源/删减样本确认(证据目录字段差异表)。
 """
@@ -60,11 +63,20 @@ def resolve_flower_metadata(
     ref: Any,
     *,
     cache_root: str | Path | None = None,
+    client_cache_path: str | Path | None = None,
 ) -> dict[str, Any]:
     """由 ResourceRef(或同形 dict)生成原生 text_effect 素材元数据。
 
+    Args:
+        ref: ResourceRef 或同形 dict(可携带 ``cache_manifest_sha256``)。
+        cache_root: 剪映客户端花字缓存根;缺省读
+            ``config.JIANYING_ARTIST_EFFECT_CACHE_ROOT``。
+        client_cache_path: 调用方已校验过的客户端缓存目录;显式传入时跳过
+            二次 root 解析,但仍要求目录存在。
+
     Raises:
-        ValueError: 资源身份缺失或无法确定 md5/缓存根(无法构造真实 path)。
+        ValueError: 资源身份缺失/md5 缺失/客户端缓存缺失或未通过 manifest
+            校验/路径不安全(均不含本机绝对路径)。
     """
     effect_id = str(_ref_value(ref, "effect_id", "") or "")
     resource_id = str(_ref_value(ref, "resource_id", "") or effect_id)
@@ -74,13 +86,38 @@ def resolve_flower_metadata(
     md5 = str(_ref_value(ref, "md5", "") or row.get("md5") or "")
     if not md5:
         raise ValueError(f"花字资源 {effect_id} 缺少 md5,无法生成缓存素材 path")
-    if cache_root is None:
-        import config
+    expected_sha = str(_ref_value(ref, "cache_manifest_sha256", "") or "")
+    if not expected_sha:
+        verification = (
+            row.get("verification") if isinstance(row.get("verification"), dict) else {}
+        )
+        expected_sha = str(verification.get("cache_manifest_sha256") or "")
+    if client_cache_path is not None:
+        path_obj = Path(str(client_cache_path))
+        if not str(client_cache_path).strip() or not path_obj.is_dir():
+            raise ValueError("花字客户端缓存目录不存在,无法生成花字素材 path")
+    else:
+        if cache_root is None:
+            import config
 
-        cache_root = getattr(config, "JIANYING_ARTIST_EFFECT_CACHE_ROOT", "")
-    if not cache_root:
-        raise ValueError("未配置 JIANYING_ARTIST_EFFECT_CACHE_ROOT,无法生成花字素材 path")
-    path = (Path(str(cache_root)) / effect_id / md5).as_posix()
+            cache_root = getattr(config, "JIANYING_ARTIST_EFFECT_CACHE_ROOT", "")
+        if not cache_root:
+            raise ValueError("未配置 JIANYING_ARTIST_EFFECT_CACHE_ROOT,无法生成花字素材 path")
+        from jy_common.resource_cache import resolve_client_cache_dir
+
+        resolution = resolve_client_cache_dir(
+            "flower",
+            effect_id,
+            md5,
+            expected_sha or None,
+            legacy_root=cache_root,
+        )
+        if resolution.status != "ready" or resolution.path is None:
+            raise ValueError(
+                f"花字客户端缓存不可用(status={resolution.status}),无法生成花字素材 path"
+            )
+        path_obj = resolution.path
+    path = path_obj.as_posix()
 
     category_id = str(
         _ref_value(ref, "category_id", "")

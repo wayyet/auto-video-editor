@@ -130,6 +130,26 @@ def test_archive_job_success_and_latest(sync_env, monkeypatch):
     assert client.get(f"{ARCHIVE}/unknown-job").status_code == 404
 
 
+def test_archive_job_state_is_process_memory_only(sync_env, monkeypatch):
+    """job 轮询记录只存在当前服务进程内:reset/重启后 latest 为空、旧 job 404。"""
+    _prepare_draft(sync_env, monkeypatch)
+    resp = _post(
+        {"thread_id": TID},
+        headers={"Origin": ORIGIN, "X-CSRF-Token": _csrf()},
+    )
+    assert resp.status_code == 202, resp.text
+    job_id = resp.json()["job_id"]
+    _wait_job(job_id)
+    latest = client.get(f"{ARCHIVE}/latest")
+    assert latest.status_code == 200
+    assert latest.json()["job"]["job_id"] == job_id
+    archive_jobs.reset_jobs()
+    latest_after = client.get(f"{ARCHIVE}/latest")
+    assert latest_after.status_code == 200
+    assert latest_after.json().get("job") is None
+    assert client.get(f"{ARCHIVE}/{job_id}").status_code == 404
+
+
 def test_archive_busy_409_and_same_thread_attach(sync_env, monkeypatch):
     _prepare_draft(sync_env, monkeypatch)
     from tests.unit.test_jianying_resource_archive_service import _make_task

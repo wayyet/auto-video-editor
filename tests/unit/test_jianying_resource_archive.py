@@ -193,12 +193,18 @@ def test_missing_source_and_invalid_conflict_counters_preserve_existing(env):
         flower_cache_root=env["flower_cache"],
         task_id="t1",
     )
-    assert r["source_missing"] == 1 and r["skipped"] == 1
+    # 目标归档完整、registry 摘要匹配 → 明确按“仅归档存在/未变化”处理,
+    # 不再误报 source_missing。
+    assert r["source_missing"] == 0 and r["skipped"] == 0
+    assert r["archive_only"] == 1 and r["unchanged"] == 1
     assert r["invalid_identity"] == 1
     assert r["failed"] == 1
+    assert r["completion"] == "partial"
     assert r["status"] == "completed_with_warnings"
     codes = {i["code"] for i in r["issues"]}
-    assert {"source_missing", "invalid_identity"} <= codes
+    assert {"client_cache_missing_archive_present", "invalid_identity"} <= codes
+    info = next(i for i in r["issues"] if i["code"] == "client_cache_missing_archive_present")
+    assert info["severity"] == "info" and info["blocks_completion"] is False
     doc_after, _ = load_registry(env["resource"])
     assert doc_after["resources"][0]["cache_manifest_sha256"] == sha_before
 
@@ -232,6 +238,235 @@ def test_unsafe_source_symlink_rejected(env):
     assert r["failed"] == 1 and r["added"] == 0
     assert any(i["code"] in ("symlink_rejected", "reparse_point_rejected") for i in r["issues"])
     assert not (env["resource"] / "artistEffect" / EID / MD5).exists()
+
+
+def test_source_missing_without_archive_skips(env):
+    """目标与源都不存在:仍按 source_missing 跳过(与仅归档存在区分)。"""
+    r = archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+        task_id="t1",
+    )
+    assert r["source_missing"] == 1 and r["skipped"] == 1
+    assert r["failed"] == 0 and r["completion"] == "partial"
+    codes = {i["code"] for i in r["issues"]}
+    assert codes == {"source_missing"}
+    assert r["issues"][0]["blocks_completion"] is True
+
+
+def test_archive_only_when_client_cache_missing_but_target_intact(env):
+    _write_cache(env["flower_cache"])
+    archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    doc_before, _ = load_registry(env["resource"])
+    sha_before = doc_before["resources"][0]["cache_manifest_sha256"]
+    leaf = env["flower_cache"] / EID / MD5
+    for p in sorted(leaf.rglob("*"), reverse=True):
+        if p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            p.rmdir()
+    leaf.rmdir()
+    r = archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    assert r["completion"] == "complete"
+    assert r["blocking_issue_count"] == 0
+    assert r["unchanged"] == 1 and r["archive_only"] == 1
+    assert r["skipped"] == 0 and r["failed"] == 0
+    assert r["has_warnings"] is True
+    assert r["issues"][-1]["code"] == "client_cache_missing_archive_present"
+    doc_after, _ = load_registry(env["resource"])
+    assert doc_after["resources"][0]["cache_manifest_sha256"] == sha_before
+
+
+def test_corrupt_target_repaired_from_client_cache_or_fails_closed(env):
+    _write_cache(env["flower_cache"])
+    archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    target = env["resource"] / "artistEffect" / EID / MD5
+    original = (target / "effect.json").read_text(encoding="utf-8")
+    (target / "effect.json").write_text('{"tampered":true}', encoding="utf-8")
+    r = archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    assert r["repaired"] == 1 and r["updated"] == 1 and r["failed"] == 0
+    assert r["completion"] == "complete"
+    assert r["blocking_issue_count"] == 0
+    codes = {i["code"] for i in r["issues"]}
+    assert "archive_target_corrupt_repaired" in codes
+    assert (target / "effect.json").read_text(encoding="utf-8") == original
+
+    # 目标再次损坏且客户端缓存也缺失 → 无法修复,精确报 archive_target_corrupt
+    (target / "effect.json").write_text('{"tampered":true}', encoding="utf-8")
+    leaf = env["flower_cache"] / EID / MD5
+    for p in sorted(leaf.rglob("*"), reverse=True):
+        if p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            p.rmdir()
+    leaf.rmdir()
+    r2 = archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    assert r2["failed"] == 1 and r2["repaired"] == 0
+    assert r2["completion"] == "partial"
+    code2 = next(i for i in r2["issues"] if i["code"] == "archive_target_corrupt")
+    assert code2["severity"] == "error" and code2["blocks_completion"] is True
+    assert "source_missing" not in {i["code"] for i in r2["issues"]}
+    assert (target / "effect.json").read_text(encoding="utf-8") == '{"tampered":true}'
+
+
+def test_missing_target_repaired_from_client_cache_or_fails(env):
+    import shutil
+
+    _write_cache(env["flower_cache"])
+    archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    target = env["resource"] / "artistEffect" / EID / MD5
+    shutil.rmtree(target)
+    r = archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    assert r["repaired"] == 1 and r["updated"] == 1 and r["failed"] == 0
+    assert r["completion"] == "complete"
+    assert "archive_target_missing_repaired" in {i["code"] for i in r["issues"]}
+    assert (target / "effect.json").is_file()
+
+    shutil.rmtree(target)
+    leaf = env["flower_cache"] / EID / MD5
+    for p in sorted(leaf.rglob("*"), reverse=True):
+        if p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            p.rmdir()
+    leaf.rmdir()
+    r2 = archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    assert r2["failed"] == 1 and r2["repaired"] == 0
+    assert r2["completion"] == "partial"
+    assert "archive_target_missing" in {i["code"] for i in r2["issues"]}
+    assert not target.exists()
+
+
+def test_unregistered_target_adopted_conflict_or_fails_closed(env):
+    _write_cache(env["flower_cache"])
+    archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    target = env["resource"] / "artistEffect" / EID / MD5
+    original = (target / "effect.json").read_text(encoding="utf-8")
+
+    def _clear_registry() -> None:
+        doc, _ = load_registry(env["resource"])
+        doc["resources"] = []
+        (env["resource"] / "resource_registry.json").write_bytes(registry_bytes(doc))
+
+    # 目标存在、无 registry、与客户端缓存一致 → 补登记(不复制)
+    _clear_registry()
+    r = archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    assert r["added"] == 1 and r["failed"] == 0
+    assert "archive_target_unregistered_adopted" in {i["code"] for i in r["issues"]}
+    doc, _ = load_registry(env["resource"])
+    assert len(doc["resources"]) == 1
+
+    # 目标存在、无 registry、与客户端缓存内容冲突 → 拒绝覆盖
+    _clear_registry()
+    _write_cache(
+        env["flower_cache"],
+        {"config.json": json.dumps({"version": "1.0"}), "effect.json": '{"a":2}'},
+    )
+    r2 = archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    assert r2["failed"] == 1 and r2["added"] == 0
+    assert "archive_target_unregistered_conflict" in {
+        i["code"] for i in r2["issues"]
+    }
+    assert (target / "effect.json").read_text(encoding="utf-8") == original
+
+    # 目标存在、无 registry、源缺失 → 无法校验,拒绝覆盖
+    leaf = env["flower_cache"] / EID / MD5
+    for p in sorted(leaf.rglob("*"), reverse=True):
+        if p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            p.rmdir()
+    leaf.rmdir()
+    r3 = archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    assert r3["failed"] == 1
+    assert "archive_target_unregistered" in {i["code"] for i in r3["issues"]}
+    assert (target / "effect.json").read_text(encoding="utf-8") == original
+
+
+def test_source_inside_archive_root_rejected(env):
+    _write_cache(env["flower_cache"])
+    archive_resources(
+        [_candidate()],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    # 把归档目标目录本身当客户端缓存源 → 必须拒绝(禁止自拷贝)
+    r = archive_resources(
+        [_candidate(key=f"flower:{EID}:{MD5}", md5=MD5)],
+        resource_root=env["resource"],
+        flower_cache_root=env["resource"] / "artistEffect",
+    )
+    assert r["failed"] == 1
+    assert "source_invalid" in {i["code"] for i in r["issues"]}
+
+
+def test_unsupported_resource_kind_rejected(env):
+    """第18期仍只归档 flower/animation;其他资源类型须走后续扩展流程。"""
+    _write_cache(env["flower_cache"])
+    r = archive_resources(
+        [
+            _candidate(
+                key=f"sticker:{EID}:{MD5}",
+                kind="sticker",
+            )
+        ],
+        resource_root=env["resource"],
+        flower_cache_root=env["flower_cache"],
+    )
+    assert r["added"] == 0 and r["failed"] == 1 and r["invalid_identity"] == 1
+    assert "invalid_identity" in {i["code"] for i in r["issues"]}
+    assert not env["resource"].exists() or not any(
+        (env["resource"] / "artistEffect").rglob("*")
+    )
 
 
 def test_source_changed_during_scan_rejected(env, monkeypatch):

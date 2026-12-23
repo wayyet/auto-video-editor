@@ -7,8 +7,69 @@
 #  仓库根由 $PSScriptRoot 推导（脚本并入根 scripts/ 后不再依赖调用方 CWD）。
 # =============================================================================
 
+param(
+    [string]$PrecheckZip = "",
+    [string]$RepoRoot = ""
+)
+
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $PSScriptRoot
+if (-not $RepoRoot) { $RepoRoot = Split-Path -Parent $PSScriptRoot }
+
+# 第18期:OpenStoryline resource.zip 解压冲突保护。
+# 项目 resource/ 同时承载剪映资源归档(artistEffect/effect/注册表/事务目录),
+# 下载脚本解压前必须检查 zip 清单,发现受保护路径时拒绝使用 -Force 覆盖。
+function Get-ResourceZipProtectedConflicts {
+    param([Parameter(Mandatory = $true)][string]$ZipPath)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $protectedPrefixes = @(
+        "artistEffect/", "effect/", "bgms/", "fonts/",
+        ".staging/", ".transactions/"
+    )
+    $protectedFiles = @(
+        "resource_registry.json", "resource_registry.md", ".sync.lock"
+    )
+    $conflicts = New-Object System.Collections.Generic.List[string]
+    $resolved = (Resolve-Path -LiteralPath $ZipPath).Path
+    $archive = [System.IO.Compression.ZipFile]::OpenRead($resolved)
+    try {
+        foreach ($entry in $archive.Entries) {
+            $rel = ($entry.FullName -replace '\\', '/').TrimStart('./')
+            if (-not $rel -or $rel.EndsWith('/')) { continue }
+            $variants = @($rel)
+            if ($rel.StartsWith('resource/')) { $variants += $rel.Substring(9) }
+            foreach ($v in $variants) {
+                $hit = $false
+                foreach ($prefix in $protectedPrefixes) {
+                    if ($v.StartsWith($prefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                        $hit = $true
+                        break
+                    }
+                }
+                if (-not $hit) {
+                    foreach ($file in $protectedFiles) {
+                        if ($v -ieq $file) { $hit = $true; break }
+                    }
+                }
+                if ($hit) { $conflicts.Add($rel); break }
+            }
+        }
+    } finally {
+        $archive.Dispose()
+    }
+    return @($conflicts | Sort-Object -Unique)
+}
+
+if ($PrecheckZip) {
+    $conflicts = @(Get-ResourceZipProtectedConflicts -ZipPath $PrecheckZip)
+    if ($conflicts.Count -gt 0) {
+        Write-Host "[!] 资源包包含受保护的剪映归档路径，拒绝解压覆盖：" -ForegroundColor Red
+        $conflicts | ForEach-Object { Write-Host "    $_" -ForegroundColor Red }
+        exit 2
+    }
+    Write-Host "[OK] 资源包前置检查通过：未包含剪映归档保护路径" -ForegroundColor Green
+    exit 0
+}
+
 Set-Location $RepoRoot
 $base = "https://image-url-2-feature-1251524319.cos.ap-shanghai.myqcloud.com/openstoryline"
 
@@ -33,6 +94,10 @@ Remove-Item ".storyline\models.zip" -Force
 
 # 2) 资源 → resource\
 Get-Zip "$base/resource.zip" ".storyline\resource.zip"
+$zipConflicts = @(Get-ResourceZipProtectedConflicts -ZipPath ".storyline\resource.zip")
+if ($zipConflicts.Count -gt 0) {
+    throw "resource.zip 包含受保护的剪映资源归档路径，已中止解压（不覆盖 project resource）：$($zipConflicts -join ', ')"
+}
 Write-Host "[i] 解压 resource.zip → resource\" -ForegroundColor Blue
 Expand-Archive -Path ".storyline\resource.zip" -DestinationPath "resource" -Force
 Remove-Item ".storyline\resource.zip" -Force

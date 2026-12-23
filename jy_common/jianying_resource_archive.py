@@ -74,6 +74,30 @@ _ISSUE_MESSAGES: dict[str, str] = {
     "draft_unreadable": "草稿不可读或无法解析",
     "manifest_mismatch": "源/目标资源包摘要不一致，已跳过",
     "source_invalid": "源目录位于归档目标或暂存区域，已拒绝",
+    "client_cache_missing_archive_present": (
+        "剪映客户端缓存缺失，但项目归档副本完整，按未变化处理；如需在草稿中使用，请先在剪映 GUI 打开草稿触发缓存下载"
+    ),
+    "archive_target_corrupt": (
+        "项目归档目录与注册表摘要不一致且无法从客户端缓存修复，需人工处理"
+    ),
+    "archive_target_corrupt_repaired": (
+        "项目归档目录与注册表摘要不一致，已从客户端缓存修复"
+    ),
+    "archive_target_missing": (
+        "注册表存在记录但项目归档目录缺失，且无法从客户端缓存重建"
+    ),
+    "archive_target_missing_repaired": (
+        "注册表存在记录但项目归档目录缺失，已从客户端缓存重建"
+    ),
+    "archive_target_unregistered": (
+        "项目归档目录存在但缺少注册表记录，且无客户端缓存可校验，已拒绝覆盖"
+    ),
+    "archive_target_unregistered_conflict": (
+        "项目归档目录存在但缺少注册表记录且内容与客户端缓存不一致，已拒绝覆盖"
+    ),
+    "archive_target_unregistered_adopted": (
+        "项目归档目录已存在且与客户端缓存摘要一致，已补登记注册表"
+    ),
 }
 
 # 第18期阶段3:所有 issue code 的结构化分类(severity / blocks_completion / source_scope)。
@@ -250,6 +274,46 @@ _ISSUE_METADATA: dict[str, dict[str, Any]] = {
         "severity": "warning",
         "blocks_completion": False,
         "source_scope": "transaction",
+    },
+    "client_cache_missing_archive_present": {
+        "severity": "info",
+        "blocks_completion": False,
+        "source_scope": "resource",
+    },
+    "archive_target_corrupt": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "archive_target_corrupt_repaired": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "resource",
+    },
+    "archive_target_missing": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "archive_target_missing_repaired": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "resource",
+    },
+    "archive_target_unregistered": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "archive_target_unregistered_conflict": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "archive_target_unregistered_adopted": {
+        "severity": "warning",
+        "blocks_completion": False,
+        "source_scope": "resource",
     },
 }
 
@@ -1154,6 +1218,29 @@ def recover_transactions(
         lock.release()
 
 
+def _inspect_archive_target(
+    root: Path, kind: str, effect_id: str, md5: str
+) -> tuple[dict[str, Any] | None, str]:
+    """核验项目归档目标目录,返回 (manifest, problem)。
+
+    ``problem`` 为空字符串表示目标目录存在且 manifest 可读;``"missing"`` 表示
+    目标目录不存在或为空;其余为安全扫描错误码(链接/重解析点/越界等)。
+    """
+    try:
+        manifest = build_cache_manifest_safe(
+            root / KIND_SUBDIRS[kind], effect_id, md5, verify_stable=False, strict_md5=True
+        )
+    except CacheManifestSecurityError as exc:
+        return None, (
+            exc.code if exc.code in _ISSUE_MESSAGES else "archive_target_corrupt"
+        )
+    except OSError:
+        return None, "archive_target_corrupt"
+    if manifest is None or int(manifest.get("file_count") or 0) <= 0:
+        return None, "missing"
+    return manifest, ""
+
+
 def archive_resources(
     candidates: list[dict[str, Any]],
     *,
@@ -1259,6 +1346,8 @@ def archive_resources(
             "invalid_identity": 0,
             "identity_conflict": 0,
             "copy_failed": 0,
+            "archive_only": 0,
+            "repaired": 0,
         }
 
         def _result_payload(registry_sha: str, proj_status: str) -> dict[str, Any]:
@@ -1298,6 +1387,8 @@ def archive_resources(
                     "unchanged": counts["unchanged"],
                     "skipped": counts["skipped"],
                     "failed": counts["failed"],
+                    "archive_only": counts["archive_only"],
+                    "repaired": counts["repaired"],
                 },
                 **counts,
                 "issues": deduped_issues,
@@ -1376,95 +1467,328 @@ def archive_resources(
                 issues.append(_issue("invalid_identity", kind=kind, effect_id=effect_id, md5=md5))
                 continue
             legacy_base = flower_cache if kind == "flower" else animation_cache
-            if not legacy_base or not str(legacy_base).strip():
-                counts["source_missing"] += 1
-                counts["skipped"] += 1
-                issues.append(_issue("source_missing", kind=kind, effect_id=effect_id, md5=md5))
-                continue
-            legacy_root = Path(legacy_base)
-            source_leaf = legacy_root / effect_id / md5
-            # 不允许把 .staging / .transactions / 归档目标目录本身作为源目录
-            try:
-                root_resolved = root.resolve()
-                leaf_resolved = source_leaf.resolve()
-                if leaf_resolved == root_resolved or leaf_resolved.is_relative_to(root_resolved):
-                    counts["failed"] += 1
-                    issues.append(
-                        _issue("source_invalid", kind=kind, effect_id=effect_id, md5=md5)
-                    )
-                    continue
-            except OSError:
+            target_rel = f"{KIND_SUBDIRS[kind]}/{effect_id}/{md5}"
+            target_manifest, target_problem = _inspect_archive_target(
+                root, kind, effect_id, md5
+            )
+
+            if existing is not None:
+                registry_sha = str(existing.get("cache_manifest_sha256") or "")
+                if target_manifest is None:
+                    target_state = "missing" if target_problem == "missing" else "unsafe"
+                    target_code = "" if target_problem == "missing" else target_problem
+                elif str(target_manifest.get("manifest_sha256") or "") == registry_sha:
+                    target_state = "ok"
+                    target_code = ""
+                else:
+                    target_state = "mismatch"
+                    target_code = ""
+            else:
+                if target_manifest is not None:
+                    target_state = "unregistered_present"
+                    target_code = ""
+                elif target_problem in ("", "missing"):
+                    target_state = "none"
+                    target_code = ""
+                else:
+                    target_state = "unsafe"
+                    target_code = target_problem
+
+            # 解析客户端缓存源状态(只读,不修改客户端缓存)
+            legacy_root: Path | None = None
+            source_leaf: Path | None = None
+            manifest: dict[str, Any] | None = None
+            source_state = "missing"
+            source_code = ""
+            if legacy_base and str(legacy_base).strip():
+                legacy_root = Path(legacy_base)
+                source_leaf = legacy_root / effect_id / md5
+                # 不允许把 .staging / .transactions / 归档目标目录本身作为源目录
+                try:
+                    root_resolved = root.resolve()
+                    leaf_resolved = source_leaf.resolve()
+                    if (
+                        leaf_resolved == root_resolved
+                        or leaf_resolved.is_relative_to(root_resolved)
+                    ):
+                        source_state = "invalid"
+                        source_code = "source_invalid"
+                except OSError:
+                    source_state = "invalid"
+                    source_code = "source_invalid"
+                if source_state != "invalid":
+                    if not source_leaf.exists() or not source_leaf.is_dir():
+                        source_state = "missing"
+                    else:
+                        try:
+                            manifest = build_cache_manifest_safe(
+                                legacy_root, effect_id, md5, verify_stable=True, strict_md5=True
+                            )
+                        except CacheManifestSecurityError as exc:
+                            source_state = "security_error"
+                            source_code = (
+                                exc.code if exc.code in _ISSUE_MESSAGES else "unsafe_source"
+                            )
+                        except OSError:
+                            source_state = "copy_error"
+                            source_code = "copy_failed"
+                        else:
+                            if manifest is None:
+                                source_state = "missing"
+                            elif int(manifest.get("file_count") or 0) <= 0:
+                                source_state = "empty"
+                            else:
+                                source_state = "valid"
+
+            def _fail(code: str) -> None:
                 counts["failed"] += 1
-                issues.append(
-                    _issue("source_invalid", kind=kind, effect_id=effect_id, md5=md5)
-                )
-                continue
-            if not source_leaf.exists() or not source_leaf.is_dir():
-                counts["source_missing"] += 1
-                counts["skipped"] += 1
-                issues.append(_issue("source_missing", kind=kind, effect_id=effect_id, md5=md5))
-                continue
-            try:
-                manifest = build_cache_manifest_safe(
-                    legacy_root, effect_id, md5, verify_stable=True, strict_md5=True
-                )
-            except CacheManifestSecurityError as exc:
-                counts["failed"] += 1
-                code = exc.code if exc.code in _ISSUE_MESSAGES else "unsafe_source"
                 issues.append(_issue(code, kind=kind, effect_id=effect_id, md5=md5))
-                continue
-            except OSError:
+
+            def _fail_copy_error(code: str) -> None:
                 counts["failed"] += 1
                 counts["copy_failed"] += 1
-                issues.append(_issue("copy_failed", kind=kind, effect_id=effect_id, md5=md5))
-                continue
-            if manifest is None:
+                issues.append(_issue(code, kind=kind, effect_id=effect_id, md5=md5))
+
+            def _skip_source_missing() -> None:
                 counts["source_missing"] += 1
                 counts["skipped"] += 1
-                issues.append(_issue("source_missing", kind=kind, effect_id=effect_id, md5=md5))
-                continue
-            counts["source_ready"] += 1
-            if int(manifest.get("file_count") or 0) <= 0:
-                counts["failed"] += 1
-                issues.append(_issue("source_empty", kind=kind, effect_id=effect_id, md5=md5))
-                continue
-            new_sha = str(manifest["manifest_sha256"])
-            target_rel = f"{KIND_SUBDIRS[kind]}/{effect_id}/{md5}"
-
-            if existing is not None and str(existing.get("cache_manifest_sha256") or "") == new_sha:
-                updated_entry = _build_entry_from_candidate(
-                    cand, manifest, existing=existing, now=now
+                issues.append(
+                    _issue("source_missing", kind=kind, effect_id=effect_id, md5=md5)
                 )
-                meta_changed = _entry_meta_changed(existing, updated_entry)
-                if not meta_changed:
-                    updated_entry["updated_at"] = str(existing.get("updated_at") or now)
+
+            repair_issue = ""
+            adopt_only = False
+            needs_copy = False
+            action = ""
+
+            if existing is None:
+                if target_state == "unregistered_present":
+                    if source_state == "valid":
+                        assert manifest is not None and target_manifest is not None
+                        counts["source_ready"] += 1
+                        if str(manifest.get("manifest_sha256") or "") == str(
+                            target_manifest.get("manifest_sha256") or ""
+                        ):
+                            adopt_only = True
+                            action = "add"
+                        else:
+                            _fail("archive_target_unregistered_conflict")
+                            continue
+                    else:
+                        _fail("archive_target_unregistered")
+                        continue
+                elif target_state == "unsafe":
+                    _fail(target_code or "archive_target_corrupt")
+                    continue
                 else:
-                    updated_entry["updated_at"] = now
+                    if source_state == "valid":
+                        counts["source_ready"] += 1
+                        needs_copy = True
+                        action = "add"
+                    elif source_state == "security_error":
+                        _fail(source_code or "unsafe_source")
+                        continue
+                    elif source_state == "invalid":
+                        _fail("source_invalid")
+                        continue
+                    elif source_state == "copy_error":
+                        _fail_copy_error(source_code or "copy_failed")
+                        continue
+                    elif source_state == "empty":
+                        counts["source_ready"] += 1
+                        _fail("source_empty")
+                        continue
+                    else:
+                        _skip_source_missing()
+                        continue
+            else:
+                if target_state == "ok":
+                    if source_state == "valid":
+                        assert manifest is not None
+                        counts["source_ready"] += 1
+                        if (
+                            str(manifest.get("manifest_sha256") or "")
+                            == str(existing.get("cache_manifest_sha256") or "")
+                        ):
+                            updated_entry = _build_entry_from_candidate(
+                                cand, manifest, existing=existing, now=now
+                            )
+                            meta_changed = _entry_meta_changed(existing, updated_entry)
+                            if not meta_changed:
+                                updated_entry["updated_at"] = str(
+                                    existing.get("updated_at") or now
+                                )
+                            else:
+                                updated_entry["updated_at"] = now
+                            planned_doc_entries[key] = updated_entry
+                            changed_keys.add(key)
+                            action = "update" if meta_changed else "unchanged"
+                            entry = {
+                                "key": key,
+                                "kind": kind,
+                                "effect_id": effect_id,
+                                "md5": md5,
+                                "action": action,
+                                "status": "prepared",
+                                "needs_install": False,
+                                "target_rel": target_rel,
+                                "backup_rel": None,
+                                "staged_rel": "",
+                                "had_previous": False,
+                                "previous_manifest_sha256": str(
+                                    existing.get("cache_manifest_sha256") or ""
+                                ),
+                                "new_manifest_sha256": str(
+                                    manifest.get("manifest_sha256") or ""
+                                ),
+                                "error_code": "",
+                            }
+                            entries.append(entry)
+                            pending_outcome.append((key, action))
+                            continue
+                        needs_copy = True
+                        action = "update"
+                    elif source_state in ("security_error", "invalid", "copy_error"):
+                        if source_state == "copy_error":
+                            _fail_copy_error(source_code or "copy_failed")
+                        else:
+                            _fail(source_code or "unsafe_source")
+                        continue
+                    else:
+                        # 目标归档完整且 registry 摘要匹配,但客户端缓存缺失/为空:
+                        # 明确返回已归档(仅归档存在),不得误报 source_missing。
+                        assert target_manifest is not None
+                        counts["archive_only"] += 1
+                        updated_entry = _build_entry_from_candidate(
+                            cand, target_manifest, existing=existing, now=now
+                        )
+                        meta_changed = _entry_meta_changed(existing, updated_entry)
+                        if not meta_changed:
+                            updated_entry["updated_at"] = str(
+                                existing.get("updated_at") or now
+                            )
+                        else:
+                            updated_entry["updated_at"] = now
+                        planned_doc_entries[key] = updated_entry
+                        changed_keys.add(key)
+                        action = "update" if meta_changed else "unchanged"
+                        entry = {
+                            "key": key,
+                            "kind": kind,
+                            "effect_id": effect_id,
+                            "md5": md5,
+                            "action": action,
+                            "status": "prepared",
+                            "needs_install": False,
+                            "target_rel": target_rel,
+                            "backup_rel": None,
+                            "staged_rel": "",
+                            "had_previous": False,
+                            "previous_manifest_sha256": str(
+                                existing.get("cache_manifest_sha256") or ""
+                            ),
+                            "new_manifest_sha256": str(
+                                existing.get("cache_manifest_sha256") or ""
+                            ),
+                            "error_code": "",
+                        }
+                        entries.append(entry)
+                        pending_outcome.append((key, action))
+                        issues.append(
+                            _issue(
+                                "client_cache_missing_archive_present",
+                                kind=kind,
+                                effect_id=effect_id,
+                                md5=md5,
+                            )
+                        )
+                        continue
+                elif target_state == "unsafe":
+                    _fail(target_code or "archive_target_corrupt")
+                    continue
+                else:
+                    # registry 有记录但归档目标缺失/摘要不符:能从客户端缓存修复则修复,
+                    # 否则按精确 issue code 失败(fail-closed)。
+                    if source_state == "valid":
+                        assert manifest is not None
+                        counts["source_ready"] += 1
+                        needs_copy = True
+                        action = "update"
+                        repair_issue = (
+                            "archive_target_missing_repaired"
+                            if target_state == "missing"
+                            else "archive_target_corrupt_repaired"
+                        )
+                    elif source_state == "empty":
+                        counts["source_ready"] += 1
+                        _fail(
+                            "archive_target_missing"
+                            if target_state == "missing"
+                            else "archive_target_corrupt"
+                        )
+                        continue
+                    elif source_state in ("security_error", "invalid", "copy_error"):
+                        code = target_code or source_code or "archive_target_corrupt"
+                        if target_state == "missing":
+                            code = "archive_target_missing"
+                        elif target_state == "mismatch":
+                            code = "archive_target_corrupt"
+                        if source_state == "copy_error":
+                            _fail_copy_error(code)
+                        else:
+                            _fail(code)
+                        continue
+                    else:
+                        _fail(
+                            "archive_target_missing"
+                            if target_state == "missing"
+                            else "archive_target_corrupt"
+                        )
+                        continue
+
+            if adopt_only:
+                assert target_manifest is not None
+                updated_entry = _build_entry_from_candidate(
+                    cand, target_manifest, existing=None, now=now
+                )
                 planned_doc_entries[key] = updated_entry
                 changed_keys.add(key)
-                action = "update" if meta_changed else "unchanged"
                 entry = {
                     "key": key,
                     "kind": kind,
                     "effect_id": effect_id,
                     "md5": md5,
-                    "action": action,
+                    "action": "add",
                     "status": "prepared",
                     "needs_install": False,
                     "target_rel": target_rel,
                     "backup_rel": None,
                     "staged_rel": "",
                     "had_previous": False,
-                    "previous_manifest_sha256": str(existing.get("cache_manifest_sha256") or ""),
-                    "new_manifest_sha256": new_sha,
+                    "previous_manifest_sha256": "",
+                    "new_manifest_sha256": str(
+                        target_manifest.get("manifest_sha256") or ""
+                    ),
                     "error_code": "",
                 }
                 entries.append(entry)
-                pending_outcome.append((key, action))
+                pending_outcome.append((key, "add"))
+                issues.append(
+                    _issue(
+                        "archive_target_unregistered_adopted",
+                        kind=kind,
+                        effect_id=effect_id,
+                        md5=md5,
+                    )
+                )
                 continue
 
-            # 新增或内容变化:复制到 staging 并复核
-            action = "add" if existing is None else "update"
+            # 需要复制(新增/内容变化/修复目标):复制到 staging 并复核
+            assert needs_copy and source_leaf is not None and legacy_root is not None
+            assert manifest is not None
+            new_sha = str(manifest["manifest_sha256"])
+            if not action:
+                action = "add" if existing is None else "update"
             staging_root = staging_base / KIND_SUBDIRS[kind]
             stage_leaf = staging_root / effect_id / md5
             try:
@@ -1532,6 +1856,7 @@ def archive_resources(
                 ),
                 "new_manifest_sha256": new_sha,
                 "error_code": "",
+                "repair_issue": repair_issue,
             }
             entries.append(entry)
             pending_outcome.append((key, action))
@@ -1688,6 +2013,17 @@ def archive_resources(
                 counts["updated"] += 1
             elif action == "unchanged":
                 counts["unchanged"] += 1
+            repair_code = str(entry.get("repair_issue") or "")
+            if repair_code:
+                counts["repaired"] += 1
+                issues.append(
+                    _issue(
+                        repair_code,
+                        kind=str(entry.get("kind") or ""),
+                        effect_id=str(entry.get("effect_id") or ""),
+                        md5=str(entry.get("md5") or ""),
+                    )
+                )
         _progress("done", 100)
         return _result_payload(after_sha, projection_status)
     finally:

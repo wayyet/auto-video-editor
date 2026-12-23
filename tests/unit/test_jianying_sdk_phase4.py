@@ -193,7 +193,17 @@ def test_compile_unsupported_animation_degrades() -> None:
 _FLOWER_ID = "7407340226189757733"  # 互动立体(交叉表 supported,effect_id==resource_id)
 
 
-def test_compile_flower_applied_when_verified() -> None:
+def test_compile_flower_applied_when_verified(monkeypatch, tmp_path) -> None:
+    from jy_common.cache_manifest import build_cache_manifest
+
+    md5 = "c093f229a5b9529beab4d27c00bc0c4f"
+    client_root = tmp_path / "artistEffect"
+    leaf = client_root / _FLOWER_ID / md5
+    leaf.mkdir(parents=True)
+    (leaf / "config.json").write_text('{"version":"1.0"}', encoding="utf-8")
+    manifest = build_cache_manifest(client_root, _FLOWER_ID, md5)
+    assert manifest is not None
+    monkeypatch.setattr("config.JIANYING_ARTIST_EFFECT_CACHE_ROOT", str(client_root))
     spec = _spec_with_subtitle()
     spec.text_decorations = [
         TextDecorationSpec(
@@ -201,6 +211,7 @@ def test_compile_flower_applied_when_verified() -> None:
             text_effect=ResourceRef(
                 effect_id=_FLOWER_ID, resource_id=_FLOWER_ID,
                 name="互动立体", verification="cache_verified",
+                cache_manifest_sha256=str(manifest["manifest_sha256"]),
             ),
         ),
     ]
@@ -209,8 +220,20 @@ def test_compile_flower_applied_when_verified() -> None:
     assert len(effects) == 1
     assert effects[0]["type"] == "text_effect"
     assert effects[0]["effect_id"] == _FLOWER_ID
+    assert effects[0]["path"] == (client_root / _FLOWER_ID / md5).as_posix()
     segs = _segments_by_material(result)
     assert effects[0]["id"] in segs["第一句"]["extra_material_refs"]
+
+
+def test_text_segment_speed_material_registered() -> None:
+    """第17期 vendor 补丁:文本段引用的 speed.global_id 必须登记在 materials.speeds。"""
+    result = _compile(_spec_with_subtitle())
+    payload = result.payload
+    speed_ids = {str(s.get("id") or "") for s in payload["materials"].get("speeds", [])}
+    text_track = next(t for t in payload["tracks"] if t.get("type") == "text")
+    assert speed_ids and len(speed_ids) == len(text_track["segments"])
+    for seg in text_track["segments"]:
+        assert any(str(ref) in speed_ids for ref in seg.get("extra_material_refs", []))
 
 
 def test_compile_flower_degrades_on_id_mismatch() -> None:

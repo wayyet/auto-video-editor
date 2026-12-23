@@ -122,7 +122,8 @@ def test_run_archive_adds_flower_and_animation_and_is_readonly(sync_env, monkeyp
     assert r2["unchanged"] == 2 and r2["added"] == 0 and r2["updated"] == 0
 
 
-def test_run_archive_source_missing_skips_and_keeps_registry(sync_env, monkeypatch):
+def test_run_archive_source_missing_with_archive_is_archive_only(sync_env, monkeypatch):
+    """客户端缓存缺失但归档副本完整 → archive_only 未变化,不得误报 source_missing。"""
     ctx = _prepare_draft(sync_env, monkeypatch)
     run_archive(TID)
     doc_before, _ = load_registry(ctx["resource_root"])
@@ -134,17 +135,45 @@ def test_run_archive_source_missing_skips_and_keeps_registry(sync_env, monkeypat
             p.rmdir()
     anim_leaf.rmdir()
     r = run_archive(TID)
-    assert r["skipped"] == 1 and r["failed"] == 0
-    assert r["status"] == "completed_with_warnings"
-    assert r["completion"] == "partial"
+    assert r["unchanged"] == 2 and r["archive_only"] == 1
+    assert r["skipped"] == 0 and r["failed"] == 0
+    assert r["completion"] == "complete"
+    assert r["blocking_issue_count"] == 0
     assert r["has_warnings"] is True
-    assert r["blocking_issue_count"] >= 1
-    missing_issue = next(i for i in r["issues"] if i["code"] == "source_missing")
-    assert missing_issue["severity"] == "warning"
-    assert missing_issue["blocks_completion"] is True
-    assert missing_issue["source_scope"] == "resource"
+    assert r["counts"]["archive_only"] == 1
+    assert r["counts"]["repaired"] == 0
+    issue = next(
+        i for i in r["issues"] if i["code"] == "client_cache_missing_archive_present"
+    )
+    assert issue["severity"] == "info"
+    assert issue["blocks_completion"] is False
+    assert issue["source_scope"] == "resource"
     doc_after, _ = load_registry(ctx["resource_root"])
     assert len(doc_after["resources"]) == len(doc_before["resources"]) == 2
+
+
+def test_run_archive_target_missing_and_source_missing_fails_closed(sync_env, monkeypatch):
+    import shutil
+
+    ctx = _prepare_draft(sync_env, monkeypatch)
+    run_archive(TID)
+    anim_target = ctx["resource_root"] / "effect" / ANIM_EFFECT / ANIM_MD5
+    shutil.rmtree(anim_target)
+    anim_leaf = sync_env["anim_cache"] / ANIM_EFFECT / ANIM_MD5
+    for p in sorted(anim_leaf.rglob("*"), reverse=True):
+        if p.is_file():
+            p.unlink()
+        elif p.is_dir():
+            p.rmdir()
+    anim_leaf.rmdir()
+    r = run_archive(TID)
+    assert r["failed"] == 1 and r["skipped"] == 0
+    assert r["completion"] == "partial"
+    assert r["blocking_issue_count"] >= 1
+    missing = next(i for i in r["issues"] if i["code"] == "archive_target_missing")
+    assert missing["severity"] == "error"
+    assert missing["blocks_completion"] is True
+    assert missing["source_scope"] == "resource"
 
 
 def test_run_archive_draft_changed_during_scan_not_committed(sync_env, monkeypatch):
