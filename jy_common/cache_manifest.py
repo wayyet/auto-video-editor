@@ -112,7 +112,10 @@ def _scan_regular_files(root: Path, *, verify_stable: bool) -> list[dict[str, An
                 entries.append((rel, path))
             else:
                 raise CacheManifestSecurityError("special_file_rejected", rel)
-    entries.sort(key=lambda item: item[0])
+    # 与 build_cache_manifest 的 ``sorted(root.rglob("*"))`` 保持同一排序口径
+    # (Path 排序在 Windows 下按归一化后的路径比较;按纯字符串排序会让同一
+    # 缓存目录算出的 manifest_sha256 与固化记录不一致,导致资源被误判 stale)。
+    entries.sort(key=lambda item: Path(item[0]))
     files: list[dict[str, Any]] = []
     for rel, path in entries:
         try:

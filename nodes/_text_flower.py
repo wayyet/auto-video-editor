@@ -33,6 +33,11 @@ from config import (
     TEXT_FLOWER_NAME,
     TEXT_FLOWER_POOL_MODE,
 )
+from jy_common.effect_identity import (
+    KIND_TEXT_FLOWER,
+    identity_key,
+    make_identity,
+)
 from jy_common.native_fx import flower_effect_cache_available
 from jy_common.resource_cache import cache_recovery_hint, inspect_effect_cache
 from jy_common.template_library import TemplateLibrary
@@ -248,17 +253,42 @@ def flower_entry_status(flower_meta: dict[str, Any], cache_root: str | Path | No
     return str(flower_entry_inspection(flower_meta, cache_root)["status"])
 
 
+def _flower_identity(row: dict[str, Any]) -> dict[str, Any]:
+    return make_identity(
+        KIND_TEXT_FLOWER,
+        row.get("effect_id"),
+        row.get("resource_id"),
+        row.get("md5"),
+        row.get("name"),
+    )
+
+
 def _pick_flower(
-    flower_lib: TemplateLibrary, job_id: str, cache_root: str | Path | None
+    flower_lib: TemplateLibrary,
+    job_id: str,
+    cache_root: str | Path | None,
+    *,
+    exclude_identities: set[tuple[str, str, str, str]] | None = None,
+    strict: bool = True,
+    rotation_active: bool = False,
+    previous_known: bool | None = None,
+    fixed_fallback: str = "strict",
 ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
     """花字选取(池化,与 node_10 ``_pick_intro_animation`` 同款机制)。
 
     - auto(缺省):全池按 ``sha256(job_id|"text_flower_pool")`` 定起点,按池序
-      轮转取第一个 ``ready`` 条目 —— 同任务同结果、zh/en 一致、跨任务多样化。
-    - fixed:config 名(须 ``ready``)→ 回落可用子集池序第一个。
+      轮转取第一个 ``ready`` 且未被排除的条目 —— 同任务同结果、zh/en 一致、
+      跨任务多样化且避开上一份有效草稿已用花字。
+    - fixed:config 名(须 ``ready`` 且未被排除);与排除集冲突时按
+      ``fixed_fallback``(strict=不写入报 conflict / next_available=取下一个
+      未排除可用候选)。
+    - 排除后无可用条目:严格模式返回 ``(None, audit)`` 并标
+      ``rotation_status=no_alternative``;非严格模式显式复用并标
+      ``no_alternative_reused_previous``。
     - 无可用条目 → ``(None, audit)``,调用方降级(不进 spec)。
     """
     cache_root_str = str(cache_root) if cache_root else ""
+    excluded = {k for k in (exclude_identities or set()) if k and k[0] == KIND_TEXT_FLOWER}
     audit: dict[str, Any] = {
         "mode": "fixed" if TEXT_FLOWER_POOL_MODE == "fixed" else "auto",
         "cache_root": cache_root_str,
@@ -268,6 +298,11 @@ def _pick_flower(
         "selected_index": None,
         "fallback_offset": None,
         "degraded_reason": None,
+        "rotation_status": "disabled" if not rotation_active else "previous_unknown",
+        "collision_avoided": False,
+        "excluded_count": len(excluded),
+        "remaining_ready_count": 0,
+        "reused_previous": False,
     }
     if not flower_lib.has_flower_lib:
         audit["degraded_reason"] = "flower_library_missing"
@@ -288,6 +323,46 @@ def _pick_flower(
     if not usable_ids:
         audit["degraded_reason"] = "no_ready_resource"
         return None, audit
+
+    remaining_ids = {
+        id(row)
+        for row in rows
+        if id(row) in usable_ids and identity_key(_flower_identity(row)) not in excluded
+    }
+    audit["remaining_ready_count"] = len(remaining_ids)
+    if rotation_active and excluded and not remaining_ids:
+        if strict:
+            audit["rotation_status"] = "no_alternative"
+            audit["degraded_reason"] = "no_alternative_after_exclusion"
+            return None, audit
+        audit["rotation_status"] = "no_alternative_reused_previous"
+        audit["degraded_reason"] = "no_alternative_reused_previous"
+        audit["reused_previous"] = True
+        # 报告模式:显式回退旧公式(可能选中上一份已用效果,审计可见)
+        if TEXT_FLOWER_POOL_MODE != "fixed":
+            seed_input = f"{job_id}|text_flower_pool"
+            seed = int(hashlib.sha256(seed_input.encode("utf-8")).hexdigest()[:8], 16)
+            start = seed % len(rows)
+            audit["seed_start_index"] = start
+            for offset in range(len(rows)):
+                candidate = rows[(start + offset) % len(rows)]
+                if id(candidate) in usable_ids:
+                    audit["selected_index"] = (start + offset) % len(rows)
+                    audit["fallback_offset"] = offset
+                    return candidate, audit
+            return None, audit
+        fixed = flower_lib.pick_flower_by_name(TEXT_FLOWER_NAME)
+        if fixed is not None and id(fixed) in usable_ids:
+            audit["selected_index"] = next(
+                (i for i, r in enumerate(rows) if r.get("name") == fixed.get("name")), None
+            )
+            return fixed, audit
+        for idx, row in enumerate(rows):
+            if id(row) in usable_ids:
+                audit["selected_index"] = idx
+                return row, audit
+        return None, audit
+
     if TEXT_FLOWER_POOL_MODE != "fixed":
         seed_input = f"{job_id}|text_flower_pool"
         seed = int(hashlib.sha256(seed_input.encode("utf-8")).hexdigest()[:8], 16)
@@ -295,21 +370,97 @@ def _pick_flower(
         audit["seed_start_index"] = start
         for offset in range(len(rows)):
             candidate = rows[(start + offset) % len(rows)]
-            if id(candidate) in usable_ids:
-                audit["selected_index"] = (start + offset) % len(rows)
-                audit["fallback_offset"] = offset
-                return candidate, audit
+            if id(candidate) not in usable_ids:
+                continue
+            if identity_key(_flower_identity(candidate)) in excluded:
+                continue
+            audit["selected_index"] = (start + offset) % len(rows)
+            audit["fallback_offset"] = offset
+            if rotation_active:
+                audit["rotation_status"] = "rotated"
+                audit["collision_avoided"] = bool(excluded)
+            return candidate, audit
+        if rotation_active and excluded:
+            if strict:
+                audit["rotation_status"] = "no_alternative"
+                audit["degraded_reason"] = "no_alternative_after_exclusion"
+                return None, audit
+            audit["rotation_status"] = "no_alternative_reused_previous"
+            audit["degraded_reason"] = "no_alternative_reused_previous"
+            audit["reused_previous"] = True
+            for offset in range(len(rows)):
+                candidate = rows[(start + offset) % len(rows)]
+                if id(candidate) in usable_ids:
+                    audit["selected_index"] = (start + offset) % len(rows)
+                    audit["fallback_offset"] = offset
+                    return candidate, audit
         return None, audit
+
     fixed = flower_lib.pick_flower_by_name(TEXT_FLOWER_NAME)
-    if fixed is not None and id(fixed) in usable_ids:
+    # list_flower_rows/pick_flower_by_name 均返回副本,不能按 id() 比对,改用身份 key。
+    fixed_key = identity_key(_flower_identity(fixed)) if fixed is not None else None
+    fixed_row = next(
+        (
+            row
+            for row in rows
+            if fixed_key is not None
+            and identity_key(_flower_identity(row)) == fixed_key
+        ),
+        None,
+    )
+    fixed_usable = fixed_row is not None and id(fixed_row) in usable_ids
+    fixed_excluded = bool(fixed_usable) and fixed_key in excluded
+    if fixed_usable and not fixed_excluded:
         audit["selected_index"] = next(
-            (i for i, r in enumerate(rows) if r.get("name") == fixed.get("name")), None
+            (i for i, r in enumerate(rows) if identity_key(_flower_identity(r)) == fixed_key),
+            None,
         )
-        return fixed, audit
+        if rotation_active:
+            audit["rotation_status"] = "rotated" if excluded else (
+                "previous_unknown" if previous_known is False else "rotated"
+            )
+            audit["collision_avoided"] = bool(excluded)
+        return fixed_row, audit
+    if fixed_excluded and str(fixed_fallback or "strict").lower() != "next_available":
+        if rotation_active:
+            audit["rotation_status"] = "conflict"
+            audit["degraded_reason"] = "fixed_conflict"
+            return None, audit
+        # 非轮换模式下固定名不可用/被排除,回落可用子集池序第一个
+    if fixed_excluded and str(fixed_fallback or "strict").lower() == "next_available":
+        for idx, row in enumerate(rows):
+            if id(row) in remaining_ids:
+                audit["selected_index"] = idx
+                if rotation_active:
+                    audit["rotation_status"] = "fixed_conflict_fallback"
+                    audit["collision_avoided"] = True
+                return row, audit
+        if rotation_active:
+            audit["rotation_status"] = "no_alternative"
+            audit["degraded_reason"] = "no_alternative_after_exclusion"
+            return None, audit
     for idx, row in enumerate(rows):
-        if id(row) in usable_ids:
-            audit["selected_index"] = idx
-            return row, audit
+        if id(row) not in usable_ids:
+            continue
+        if rotation_active and identity_key(_flower_identity(row)) in excluded:
+            continue
+        audit["selected_index"] = idx
+        if rotation_active:
+            audit["rotation_status"] = "rotated" if excluded else "previous_unknown"
+            audit["collision_avoided"] = bool(excluded)
+        return row, audit
+    if rotation_active and excluded:
+        if strict:
+            audit["rotation_status"] = "no_alternative"
+            audit["degraded_reason"] = "no_alternative_after_exclusion"
+            return None, audit
+        audit["rotation_status"] = "no_alternative_reused_previous"
+        audit["degraded_reason"] = "no_alternative_reused_previous"
+        audit["reused_previous"] = True
+        for idx, row in enumerate(rows):
+            if id(row) in usable_ids:
+                audit["selected_index"] = idx
+                return row, audit
     return None, audit
 
 
@@ -320,12 +471,18 @@ def select_text_flower(
     enabled: bool,
     tag: str,
     cache_root: str | Path | None = None,
+    exclude_identities: set[tuple[str, str, str, str]] | None = None,
+    strict: bool = True,
+    rotation_active: bool = False,
+    previous_known: bool | None = None,
+    fixed_fallback: str = "strict",
 ) -> tuple[list[str], dict[str, Any]]:
     """花字选取(**纯选取,不改草稿**;SDK 链上装饰经 TextDecorationSpec 进 spec)。
 
     Returns:
         (告警列表, 摘要 dict)。摘要 ``status`` ∈ ``disabled`` /
-        ``degraded_no_resource`` / ``selected``;``selected`` 键携带
+        ``degraded_no_resource`` / ``no_alternative`` / ``conflict`` /
+        ``selected``;``selected`` 键携带
         name/effect_id/resource_id/md5/category_id/category_name/platform/
         source_platform 以及**由 ready 状态归一化**的 verification
         (``cache_verified``)+ verification_status(``ready``)+
@@ -338,18 +495,45 @@ def select_text_flower(
         "status": "disabled",
         "selection_audit": {},
         "selected": None,
+        "selected_identity": None,
     }
     warnings: list[str] = []
     # R-10:开关关闭 = 本轮无花字进 spec;不发告警
     if not enabled:
         return warnings, summary
 
-    flower_meta, selection_audit = _pick_flower(flower_lib, job_id, cache_root)
+    flower_meta, selection_audit = _pick_flower(
+        flower_lib,
+        job_id,
+        cache_root,
+        exclude_identities=exclude_identities,
+        strict=strict,
+        rotation_active=rotation_active,
+        previous_known=previous_known,
+        fixed_fallback=fixed_fallback,
+    )
     summary["selection_audit"] = selection_audit
+    rotation_status = selection_audit.get("rotation_status")
     if flower_meta is None:
-        summary["status"] = "degraded_no_resource"
-        warnings.append(f"[{tag}] 无可用花字资源,花字降级(不进 spec)")
+        if rotation_status == "no_alternative":
+            summary["status"] = "no_alternative"
+            warnings.append(
+                f"[{tag}] 花字排除上一份效果后无可用候选(no_alternative_after_exclusion),本轮不写花字"
+            )
+        elif rotation_status == "conflict":
+            summary["status"] = "conflict"
+            warnings.append(
+                f"[{tag}] 花字固定模式与上一份效果冲突(fixed_conflict),本轮不写花字"
+            )
+        else:
+            summary["status"] = "degraded_no_resource"
+            warnings.append(f"[{tag}] 无可用花字资源,花字降级(不进 spec)")
         return warnings, summary
+
+    if rotation_status == "no_alternative_reused_previous":
+        warnings.append(
+            f"[{tag}] 花字候选不足,显式复用上一份效果(no_alternative_reused_previous)"
+        )
 
     # 只有走到这里才说明 _pick_flower 已判定 ready(三条件全过);verification
     # 由状态归一化为 ResourceRef 合法枚举,不从池行原始 status 透传。
@@ -373,5 +557,6 @@ def select_text_flower(
             (flower_meta.get("verification") or {}).get("cache_manifest_sha256") or ""
         ),
     }
+    summary["selected_identity"] = _flower_identity(flower_meta)
     summary["status"] = "selected"
     return warnings, summary

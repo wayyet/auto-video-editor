@@ -763,6 +763,44 @@ TEXT_FLOWER_NAME: str = (
     os.environ.get("TEXT_FLOWER_NAME", "").strip() or "互动立体"
 )
 
+# ---------------------------------------------------------------------------
+# 第18期:跨任务效果轮换(花字 / 字幕 intro / 字幕 outro / 视频特效 / 开场钩子)
+# ---------------------------------------------------------------------------
+# 功能开关:缺省开启;设 EFFECT_ROTATION_ENABLED=0 回退旧行为(不读排除集、
+# 不写轮换状态,仅保留旧的选择公式)。
+EFFECT_ROTATION_ENABLED: bool = (
+    os.environ.get("EFFECT_ROTATION_ENABLED", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+# 轮换作用域:全局默认 "default";后续可按项目/系列显式覆盖(state.selection_scope_key)。
+EFFECT_ROTATION_SCOPE: str = (
+    os.environ.get("EFFECT_ROTATION_SCOPE", "").strip() or "default"
+)
+# 严格模式(缺省):排除上一份后无候选时明确 no_alternative、不复用上一份效果;
+# 设 0 进入报告模式,允许显式降级复用并标记 reused_previous。
+EFFECT_ROTATION_STRICT: bool = (
+    os.environ.get("EFFECT_ROTATION_STRICT", "1").strip().lower()
+    not in ("0", "false", "no", "off")
+)
+# fixed 模式与排除集冲突时的策略:strict=不写入并报 conflict;next_available=改用下一个可用候选。
+EFFECT_ROTATION_FIXED_FALLBACK: str = (
+    os.environ.get("EFFECT_ROTATION_FIXED_FALLBACK", "strict").strip().lower()
+    or "strict"
+)
+# 预留租约秒数:进程崩溃后过期预留可被其他任务清理。
+EFFECT_ROTATION_RESERVATION_TTL_SECONDS: int = int(
+    os.environ.get("EFFECT_ROTATION_RESERVATION_TTL_SECONDS", "1800") or 1800
+)
+# 上一份有效草稿指纹来源:final_draft(默认,含 GUI 人工改稿)/ generated。
+EFFECT_ROTATION_FINGERPRINT_SOURCE: str = (
+    os.environ.get("EFFECT_ROTATION_FINGERPRINT_SOURCE", "final_draft").strip().lower()
+    or "final_draft"
+)
+# 开场钩子特效:rotate=纳入轮换(缺省);fixed=固定 CCD 闪光并在审计中标记 fixed_exempt。
+OPENING_HOOK_ROTATION_MODE: str = (
+    os.environ.get("OPENING_HOOK_ROTATION_MODE", "rotate").strip().lower() or "rotate"
+)
+
 # 花字资源包缓存根(审查 R-04:**独立于** JIANYING_CACHE_ROOT —— 后者指向
 # Cache/effect(字幕动画),花字资源包在 Cache/artistEffect/<effect_id>/<md5>,
 # Golden Sample 草稿 path 字段与 flower_cache_inventory.json 双重实证)。

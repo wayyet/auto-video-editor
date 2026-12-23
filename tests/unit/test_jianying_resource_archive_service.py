@@ -122,6 +122,43 @@ def test_run_archive_adds_flower_and_animation_and_is_readonly(sync_env, monkeyp
     assert r2["unchanged"] == 2 and r2["added"] == 0 and r2["updated"] == 0
 
 
+def test_pool_ready_animation_candidates_intro_only_and_default_off(sync_env, monkeypatch):
+    """pool-ready:仅读取 intro、默认关闭;启用后只收 verified+缓存就绪条目。"""
+    import web.jianying_resource_archive_service as archive_service
+
+    monkeypatch.setattr(
+        archive_service,
+        "TEXT_RESOURCE_LIBRARY_PATH",
+        sync_env["templates"] / "text_resource_library.json",
+    )
+    resource_root = sync_env["tmp"] / "resource-archive"
+    monkeypatch.setattr(config, "AUTO_VIDEO_RESOURCE_ROOT", str(resource_root))
+    _make_anim_cache(sync_env["anim_cache"])
+    candidates, count = archive_service._collect_pool_ready_animation_candidates(
+        animation_cache_root=sync_env["anim_cache"],
+        resource_root=resource_root,
+    )
+    assert count == len(candidates) == 1
+    cand = candidates[0]
+    assert cand["kind"] == "animation"
+    assert cand["effect_id"] == ANIM_EFFECT
+    assert cand["association_status"] == "pool_candidate"
+    assert cand["entry_types"] == ["pool_ready"]
+    # 未验证 intro、loop(非 intro)与无缓存条目均未入选
+    assert {c["effect_id"] for c in candidates} == {ANIM_EFFECT}
+
+    # 默认关闭:不传 include_pool_ready 时不收集 pool 候选
+    _prepare_draft(sync_env, monkeypatch)
+    monkeypatch.setattr(config, "AUTO_VIDEO_ARCHIVE_POOL_READY_ANIMATIONS", False)
+    r_off = run_archive(TID)
+    assert r_off["pool_candidate_count"] == 0
+    # 显式启用:收集 pool 候选(与草稿候选同资源去重后仍为 2 个资源)
+    monkeypatch.setattr(config, "AUTO_VIDEO_ARCHIVE_POOL_READY_ANIMATIONS", True)
+    r_on = run_archive(TID)
+    assert r_on["pool_candidate_count"] == 1
+    assert r_on["candidate_count"] == 2
+
+
 def test_run_archive_source_missing_with_archive_is_archive_only(sync_env, monkeypatch):
     """客户端缓存缺失但归档副本完整 → archive_only 未变化,不得误报 source_missing。"""
     ctx = _prepare_draft(sync_env, monkeypatch)

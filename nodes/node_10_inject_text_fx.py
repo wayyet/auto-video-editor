@@ -42,6 +42,7 @@ job_id 解析(2026-11-18 缺陷修复):两个入口统一走公共层
 
 from __future__ import annotations
 
+import copy
 import hashlib
 import json
 from pathlib import Path
@@ -55,6 +56,14 @@ from config import (
     TEXT_FX_INTRO_POOL_MODE,
     TEXT_FX_OUTRO_ANIMATION,
     TEXT_FX_OUTRO_POOL_MODE,
+)
+from jy_common import effect_rotation
+from jy_common.effect_identity import (
+    KIND_TEXT_ANIMATION_INTRO,
+    KIND_TEXT_ANIMATION_OUTRO,
+    KIND_TEXT_FLOWER,
+    identity_key,
+    make_identity,
 )
 from jy_common.job_identity import resolve_job_id
 from jy_common.native_fx import text_animation_cache_available
@@ -93,6 +102,19 @@ def _intro_usable(anim_meta: dict) -> bool:
     return _animation_usable(anim_meta)
 
 
+def _animation_identity(row: dict[str, Any], kind: str) -> dict[str, Any]:
+    identity_kind = (
+        KIND_TEXT_ANIMATION_INTRO if kind == "intro" else KIND_TEXT_ANIMATION_OUTRO
+    )
+    return make_identity(
+        identity_kind,
+        row.get("effect_id"),
+        row.get("resource_id"),
+        row.get("md5"),
+        row.get("name"),
+    )
+
+
 def _pick_text_animation_pool(
     template_lib: TemplateLibrary,
     *,
@@ -100,13 +122,28 @@ def _pick_text_animation_pool(
     job_id: str,
     mode: str,
     fixed_names: tuple[str, ...],
+    exclude_identities: set[tuple[str, str, str, str]] | None = None,
+    strict: bool = True,
+    rotation_active: bool = False,
+    previous_known: bool | None = None,
+    fixed_fallback: str = "strict",
 ) -> tuple[dict | None, dict[str, Any]]:
     """入场/出场动画池选取公共实现(池化 + verified/缓存双重门禁)。
 
     ``kind`` ∈ {"intro", "outro"};auto 模式 seed 输入
     ``f"{job_id}|text_{kind}_pool"``(intro→text_intro_pool / outro→
     text_outro_pool),同任务同结果、zh/en 一致、跨任务多样化。
+
+    第18期:支持 ``exclude_identities``(上一份有效草稿 + 其他任务活跃预留
+    已占用的动画身份);排除后无可用候选时严格模式返回 no_alternative,
+    非严格模式显式复用并标记 ``no_alternative_reused_previous``。
     """
+    identity_kind = (
+        KIND_TEXT_ANIMATION_INTRO if kind == "intro" else KIND_TEXT_ANIMATION_OUTRO
+    )
+    excluded = {
+        k for k in (exclude_identities or set()) if k and k[0] == identity_kind
+    }
     audit: dict[str, Any] = {
         "mode": "fixed" if mode == "fixed" else "auto",
         "cache_root": JIANYING_CACHE_ROOT,
@@ -116,6 +153,11 @@ def _pick_text_animation_pool(
         "selected_index": None,
         "fallback_offset": None,
         "degraded_reason": None,
+        "rotation_status": "disabled" if not rotation_active else "previous_unknown",
+        "collision_avoided": False,
+        "excluded_count": len(excluded),
+        "remaining_usable_count": 0,
+        "reused_previous": False,
     }
     if template_lib.is_empty or not template_lib.has_text_lib:
         audit["degraded_reason"] = "text_library_missing"
@@ -130,6 +172,54 @@ def _pick_text_animation_pool(
     if not usable_ids:
         audit["degraded_reason"] = "no_usable_verified_cache"
         return None, audit
+    remaining_ids = {
+        id(row)
+        for row in rows
+        if id(row) in usable_ids
+        and identity_key(_animation_identity(row, kind)) not in excluded
+    }
+    audit["remaining_usable_count"] = len(remaining_ids)
+
+    def _select_legacy_loop() -> tuple[dict | None, dict[str, Any]]:
+        if mode != "fixed":
+            seed_input = f"{job_id}|text_{kind}_pool"
+            seed = int(hashlib.sha256(seed_input.encode("utf-8")).hexdigest()[:8], 16)
+            start = seed % len(rows)
+            audit["seed_start_index"] = start
+            for offset in range(len(rows)):
+                candidate = rows[(start + offset) % len(rows)]
+                if id(candidate) in usable_ids:
+                    audit["selected_index"] = (start + offset) % len(rows)
+                    audit["fallback_offset"] = offset
+                    return candidate, audit
+            return None, audit
+        for name in fixed_names:
+            if not name:
+                continue
+            anim = template_lib.pick_text_animation(kind, name)
+            if anim is not None and _animation_usable(anim):
+                audit["selected_index"] = next(
+                    (i for i, r in enumerate(rows) if r.get("name") == anim.get("name")),
+                    None,
+                )
+                return anim, audit
+        for idx, row in enumerate(rows):
+            if id(row) in usable_ids:
+                audit["selected_index"] = idx
+                return row, audit
+        audit["degraded_reason"] = "no_usable_resource"
+        return None, audit
+
+    if rotation_active and excluded and not remaining_ids:
+        if strict:
+            audit["rotation_status"] = "no_alternative"
+            audit["degraded_reason"] = "no_alternative_after_exclusion"
+            return None, audit
+        audit["rotation_status"] = "no_alternative_reused_previous"
+        audit["degraded_reason"] = "no_alternative_reused_previous"
+        audit["reused_previous"] = True
+        return _select_legacy_loop()
+
     if mode != "fixed":
         seed_input = f"{job_id}|text_{kind}_pool"
         seed = int(hashlib.sha256(seed_input.encode("utf-8")).hexdigest()[:8], 16)
@@ -137,42 +227,102 @@ def _pick_text_animation_pool(
         audit["seed_start_index"] = start
         for offset in range(len(rows)):
             candidate = rows[(start + offset) % len(rows)]
-            if id(candidate) in usable_ids:
-                audit["selected_index"] = (start + offset) % len(rows)
-                audit["fallback_offset"] = offset
-                return candidate, audit
+            if id(candidate) not in usable_ids:
+                continue
+            if identity_key(_animation_identity(candidate, kind)) in excluded:
+                continue
+            audit["selected_index"] = (start + offset) % len(rows)
+            audit["fallback_offset"] = offset
+            if rotation_active:
+                audit["rotation_status"] = "rotated"
+                audit["collision_avoided"] = bool(excluded)
+            return candidate, audit
+        if rotation_active and excluded:
+            if strict:
+                audit["rotation_status"] = "no_alternative"
+                audit["degraded_reason"] = "no_alternative_after_exclusion"
+                return None, audit
+            audit["rotation_status"] = "no_alternative_reused_previous"
+            audit["degraded_reason"] = "no_alternative_reused_previous"
+            audit["reused_previous"] = True
+            return _select_legacy_loop()
         return None, audit
+
+    fixed_candidate = None
+    fixed_excluded = False
     for name in fixed_names:
         if not name:
             continue
         anim = template_lib.pick_text_animation(kind, name)
-        if anim is not None and _animation_usable(anim):
+        if anim is None or not _animation_usable(anim):
+            continue
+        fixed_candidate = anim
+        fixed_excluded = identity_key(_animation_identity(anim, kind)) in excluded
+        if not fixed_excluded:
             audit["selected_index"] = next(
-                (
-                    i
-                    for i, r in enumerate(rows)
-                    if r.get("name") == anim.get("name")
-                ),
+                (i for i, r in enumerate(rows) if r.get("name") == anim.get("name")),
                 None,
             )
+            if rotation_active:
+                audit["rotation_status"] = "rotated" if excluded else (
+                    "previous_unknown" if previous_known is False else "rotated"
+                )
+                audit["collision_avoided"] = bool(excluded)
             return anim, audit
+        break
+    if fixed_candidate is not None and fixed_excluded:
+        if str(fixed_fallback or "strict").lower() != "next_available":
+            if rotation_active:
+                audit["rotation_status"] = "conflict"
+                audit["degraded_reason"] = "fixed_conflict"
+                return None, audit
+        for idx, row in enumerate(rows):
+            if id(row) in remaining_ids:
+                audit["selected_index"] = idx
+                if rotation_active:
+                    audit["rotation_status"] = "fixed_conflict_fallback"
+                    audit["collision_avoided"] = True
+                return row, audit
+        if rotation_active:
+            audit["rotation_status"] = "no_alternative"
+            audit["degraded_reason"] = "no_alternative_after_exclusion"
+            return None, audit
     # fixed 兜底:可用子集按池序第一个(不再无条件回退 rows[0] —— 它可能不可用)
     for idx, row in enumerate(rows):
-        if id(row) in usable_ids:
+        if id(row) in usable_ids and identity_key(_animation_identity(row, kind)) not in excluded:
             audit["selected_index"] = idx
+            if rotation_active:
+                audit["rotation_status"] = "rotated" if excluded else "previous_unknown"
+                audit["collision_avoided"] = bool(excluded)
             return row, audit
+    if rotation_active and excluded:
+        if strict:
+            audit["rotation_status"] = "no_alternative"
+            audit["degraded_reason"] = "no_alternative_after_exclusion"
+            return None, audit
+        audit["rotation_status"] = "no_alternative_reused_previous"
+        audit["degraded_reason"] = "no_alternative_reused_previous"
+        audit["reused_previous"] = True
+        return _select_legacy_loop()
     audit["degraded_reason"] = "no_usable_resource"
     return None, audit
 
 
 def _pick_intro_animation(
-    template_lib: TemplateLibrary, job_id: str = ""
+    template_lib: TemplateLibrary,
+    job_id: str = "",
+    *,
+    exclude_identities: set[tuple[str, str, str, str]] | None = None,
+    strict: bool = True,
+    rotation_active: bool = False,
+    previous_known: bool | None = None,
+    fixed_fallback: str = "strict",
 ) -> tuple[dict | None, dict[str, Any]]:
     """入场动画选取(池化,2026-11-18;缓存可用性守卫,2026-11-19)。
 
     - auto(缺省):intro 段全部 VIP 动画按 ``sha256(job_id|"text_intro_pool")``
-      定位全池起点,从该位置起**按池序轮转**,选取第一个可用条目(verified
-      且本地缓存存在)—— 同任务同结果,zh/en 一致,跨任务多样化。
+      定位全池起点,从该位置起**按池序轮转**,选取第一个可用且未被排除的
+      条目(verified 且本地缓存存在)—— 同任务同结果,zh/en 一致,跨任务多样化。
     - fixed:config 名 → 旧默认名兜底(均须过守卫)→ 可用子集池序第一个。
     - 无可用条目 → ``(None, audit)``,调用方降级(不进 spec)。
 
@@ -185,11 +335,23 @@ def _pick_intro_animation(
         job_id=job_id,
         mode=TEXT_FX_INTRO_POOL_MODE,
         fixed_names=(TEXT_FX_INTRO_ANIMATION, *_LEGACY_INTRO_NAMES),
+        exclude_identities=exclude_identities,
+        strict=strict,
+        rotation_active=rotation_active,
+        previous_known=previous_known,
+        fixed_fallback=fixed_fallback,
     )
 
 
 def _pick_outro_animation(
-    template_lib: TemplateLibrary, job_id: str = ""
+    template_lib: TemplateLibrary,
+    job_id: str = "",
+    *,
+    exclude_identities: set[tuple[str, str, str, str]] | None = None,
+    strict: bool = True,
+    rotation_active: bool = False,
+    previous_known: bool | None = None,
+    fixed_fallback: str = "strict",
 ) -> tuple[dict | None, dict[str, Any]]:
     """出场动画选取(第18期补齐,2026-12-22;参照 ``_pick_intro_animation``)。
 
@@ -205,6 +367,11 @@ def _pick_outro_animation(
         job_id=job_id,
         mode=TEXT_FX_OUTRO_POOL_MODE,
         fixed_names=(TEXT_FX_OUTRO_ANIMATION,),
+        exclude_identities=exclude_identities,
+        strict=strict,
+        rotation_active=rotation_active,
+        previous_known=previous_known,
+        fixed_fallback=fixed_fallback,
     )
 
 
@@ -218,6 +385,7 @@ def _animation_selection_group(
     warnings: list[str],
 ) -> dict[str, Any]:
     """单类动画(入场/出场)选取摘要块;降级时记 warning 并返回 degraded。"""
+    rotation_status = audit.get("rotation_status")
     group: dict[str, Any] = {
         "kind": kind,
         "status": "degraded_no_resource",
@@ -225,15 +393,31 @@ def _animation_selection_group(
         "degraded": 0,
         "selection_audit": audit,
         "selected": None,
+        "selected_identity": None,
+        "rotation_status": rotation_status,
     }
     if anim_meta is None:
         group["degraded"] = 1
-        if kind == "in":
+        if rotation_status == "no_alternative":
+            group["status"] = "no_alternative"
+            warnings.append(
+                f"[{tag}] {label}动画排除上一份效果后无可用候选(no_alternative_after_exclusion),本轮不写{label}动画"
+            )
+        elif rotation_status == "conflict":
+            group["status"] = "conflict"
+            warnings.append(
+                f"[{tag}] {label}动画固定模式与上一份效果冲突(fixed_conflict),本轮不写{label}动画"
+            )
+        elif kind == "in":
             # 保持第17期既有入场降级告警文案不变(日志/测试兼容)
             warnings.append(f"[{tag}] 无可用入场动画资源,动画降级不进 spec")
         else:
             warnings.append(f"[{tag}] 无可用{label}动画资源,{label}动画降级不进 spec")
         return group
+    if rotation_status == "no_alternative_reused_previous":
+        warnings.append(
+            f"[{tag}] {label}动画候选不足,显式复用上一份效果(no_alternative_reused_previous)"
+        )
     # 选中信息进摘要与 status_log 标签(text_fx_summary 已在死键治理中移除;
     # 第17期改为稳定 *_text_fx_summary 事件,不再写 state 字段)
     group["status"] = "selected"
@@ -247,6 +431,9 @@ def _animation_selection_group(
         "md5": str(anim_meta.get("md5") or ""),
         "verification": "cache_verified",
     }
+    group["selected_identity"] = _animation_identity(
+        anim_meta, "intro" if kind == "in" else "outro"
+    )
     return group
 
 
@@ -254,6 +441,13 @@ def _select_text_animations(
     template_lib: TemplateLibrary,
     tag: str,
     job_id: str = "",
+    *,
+    intro_exclude: set[tuple[str, str, str, str]] | None = None,
+    outro_exclude: set[tuple[str, str, str, str]] | None = None,
+    strict: bool = True,
+    rotation_active: bool = False,
+    previous_known: bool | None = None,
+    fixed_fallback: str = "strict",
 ) -> tuple[list[str], dict]:
     """入场 + 出场动画选取(**纯选取,不改草稿**),返回 (告警, 摘要)。
 
@@ -264,8 +458,30 @@ def _select_text_animations(
     为降级类别计数。
     """
     warnings: list[str] = []
-    intro_meta, intro_audit = _pick_intro_animation(template_lib, job_id)
-    outro_meta, outro_audit = _pick_outro_animation(template_lib, job_id)
+    intro_kwargs: dict[str, Any] = {}
+    if rotation_active or intro_exclude:
+        intro_kwargs = {
+            "exclude_identities": intro_exclude,
+            "strict": strict,
+            "rotation_active": rotation_active,
+            "previous_known": previous_known,
+            "fixed_fallback": fixed_fallback,
+        }
+    outro_kwargs: dict[str, Any] = {}
+    if rotation_active or outro_exclude:
+        outro_kwargs = {
+            "exclude_identities": outro_exclude,
+            "strict": strict,
+            "rotation_active": rotation_active,
+            "previous_known": previous_known,
+            "fixed_fallback": fixed_fallback,
+        }
+    intro_meta, intro_audit = _pick_intro_animation(
+        template_lib, job_id, **intro_kwargs
+    )
+    outro_meta, outro_audit = _pick_outro_animation(
+        template_lib, job_id, **outro_kwargs
+    )
     intro_group = _animation_selection_group(
         intro_meta,
         intro_audit,
@@ -321,11 +537,14 @@ def _build_status_event(
     flower_summary: dict,
     bubble_summary: dict,
     language: str,
+    rotation_audit: dict | None = None,
 ) -> dict[str, Any]:
     """中英文统一的结构化摘要(写稳定 status_log 事件,不落 state 字段)。
 
     第18期(2026-12-22):``text_animation`` 顶层保留入场兼容口径字段,新增
     ``intro`` / ``outro`` 分组块与 ``outro`` 选取审计,便于分别排查两类动画。
+    第18期(2026-12-24):增加 ``effect_rotation`` 轮换审计(scope/上一任务/
+    排除集/状态),资源身份只落 effect_id/md5,不落本机路径。
     """
     intro_group = summary.get("intro") or {}
     outro_group = summary.get("outro") or {}
@@ -340,6 +559,8 @@ def _build_status_event(
             "selected": src.get("selected"),
             "selection_audit": _redact_audit(audit),
             "degraded_reason": audit.get("degraded_reason"),
+            "rotation_status": audit.get("rotation_status"),
+            "collision_avoided": bool(audit.get("collision_avoided")),
         }
 
     return {
@@ -363,13 +584,228 @@ def _build_status_event(
             "selected": flower_summary.get("selected"),
             "selection_audit": _redact_audit(flower_summary.get("selection_audit")),
             "degraded_reason": (flower_summary.get("selection_audit") or {}).get("degraded_reason"),
+            "rotation_status": (flower_summary.get("selection_audit") or {}).get("rotation_status"),
+            "collision_avoided": bool(
+                (flower_summary.get("selection_audit") or {}).get("collision_avoided")
+            ),
         },
         "text_bubble": {
             "status": bubble_summary.get("status"),
             "selected": bubble_summary.get("selected"),
             "selection_audit": _redact_audit(bubble_summary.get("selection_audit")),
         },
+        "effect_rotation": _redact_audit(rotation_audit or {}),
     }
+
+
+def _aggregate_rotation_status(ctx: Any, category_statuses: dict[str, Any]) -> str:
+    if ctx is None:
+        return "disabled"
+    if getattr(ctx, "state_store", "") == "unavailable":
+        return "state_store_unavailable"
+    statuses = [str(v or "") for v in category_statuses.values()]
+    if "conflict" in statuses:
+        return "conflict"
+    if any(s in ("no_alternative", "no_alternative_reused_previous") for s in statuses):
+        return "no_alternative"
+    if not getattr(ctx, "previous_known", False):
+        return "previous_unknown"
+    return "rotated"
+
+
+def _build_rotation_audit(
+    ctx: Any,
+    summary: dict,
+    flower_summary: dict,
+) -> dict[str, Any]:
+    intro_audit = ((summary.get("intro") or {}).get("selection_audit") or {})
+    outro_audit = ((summary.get("outro") or {}).get("selection_audit") or {})
+    flower_audit = flower_summary.get("selection_audit") or {}
+    category_statuses = {
+        "text_animation_intro": intro_audit.get("rotation_status"),
+        "text_animation_outro": outro_audit.get("rotation_status"),
+        "text_flower": flower_audit.get("rotation_status"),
+    }
+    degraded_categories = [
+        kind
+        for kind, status in category_statuses.items()
+        if status in ("no_alternative", "no_alternative_reused_previous", "conflict")
+    ]
+    return {
+        **ctx.to_audit(),
+        "rotation_status": _aggregate_rotation_status(ctx, category_statuses),
+        "collision_avoided": any(
+            bool(a.get("collision_avoided"))
+            for a in (intro_audit, outro_audit, flower_audit)
+        ),
+        "degraded_categories": degraded_categories,
+        "candidate_pool": {
+            "text_flower": {
+                "pool_size": flower_audit.get("pool_size"),
+                "ready_count": (flower_audit.get("status_counts") or {}).get("ready", 0),
+                "excluded_count": flower_audit.get("excluded_count", 0),
+                "remaining_ready_count": flower_audit.get("remaining_ready_count", 0),
+                "rotation_status": flower_audit.get("rotation_status"),
+            },
+            "text_animation_intro": {
+                "pool_size": intro_audit.get("pool_size"),
+                "usable_count": intro_audit.get("usable_count"),
+                "excluded_count": intro_audit.get("excluded_count", 0),
+                "remaining_usable_count": intro_audit.get("remaining_usable_count", 0),
+                "rotation_status": intro_audit.get("rotation_status"),
+            },
+            "text_animation_outro": {
+                "pool_size": outro_audit.get("pool_size"),
+                "usable_count": outro_audit.get("usable_count"),
+                "excluded_count": outro_audit.get("excluded_count", 0),
+                "remaining_usable_count": outro_audit.get("remaining_usable_count", 0),
+                "rotation_status": outro_audit.get("rotation_status"),
+            },
+        },
+    }
+
+
+def _snapshot_text_fx_entry(snapshot: dict | None) -> dict | None:
+    if not isinstance(snapshot, dict):
+        return None
+    selections = snapshot.get("selections")
+    if not isinstance(selections, dict):
+        return None
+    entry = selections.get("text_fx")
+    if (
+        isinstance(entry, dict)
+        and isinstance(entry.get("animation_summary"), dict)
+        and isinstance(entry.get("flower_summary"), dict)
+    ):
+        return entry
+    return None
+
+
+def _merge_snapshot_rotation_audit(
+    snapshot: dict,
+    rotation_audit: dict,
+    ctx: Any,
+) -> None:
+    audit = snapshot.setdefault("audit", {})
+    degraded = list(audit.get("degraded_categories") or [])
+    for kind in rotation_audit.get("degraded_categories") or []:
+        if kind not in degraded:
+            degraded.append(kind)
+    audit.update(
+        {
+            "scope_key": ctx.scope_key,
+            "previous_thread_id": ctx.previous_thread_id,
+            "previous_known": ctx.previous_known,
+            "state_store": ctx.state_store,
+            "degraded_reason": ctx.degraded_reason,
+            "degraded_categories": degraded,
+            "rotation_status": rotation_audit.get("rotation_status"),
+            "collision_avoided": bool(rotation_audit.get("collision_avoided")),
+            "candidate_pool": rotation_audit.get("candidate_pool") or {},
+        }
+    )
+
+
+def _select_text_fx_with_rotation(
+    template_lib: TemplateLibrary,
+    node_tag: str,
+    job_id: str,
+    rotation_context: Any,
+    snapshot_dir: Path | None,
+) -> tuple[list[str], dict, list[str], dict, list[str], dict, dict]:
+    """轮换模式下的文本装饰选取;zh/en 经快照共享同一份决策。"""
+
+    def _compute(ctx: Any) -> tuple:
+        strict = effect_rotation.rotation_strict()
+        fixed_fallback = effect_rotation.rotation_fixed_fallback()
+        warnings, summary = _select_text_animations(
+            template_lib,
+            node_tag,
+            job_id,
+            intro_exclude=ctx.excluded_keys(KIND_TEXT_ANIMATION_INTRO),
+            outro_exclude=ctx.excluded_keys(KIND_TEXT_ANIMATION_OUTRO),
+            strict=strict,
+            rotation_active=True,
+            previous_known=ctx.previous_known,
+            fixed_fallback=fixed_fallback,
+        )
+        bubble_warnings, bubble_summary = select_text_bubble(
+            template_lib,
+            job_id=job_id,
+            enabled=TEXT_BUBBLE_ENABLED,
+            tag=node_tag,
+        )
+        bubble_selected = str(bubble_summary.get("status") or "") == "selected"
+        flower_warnings, flower_summary = select_text_flower(
+            template_lib,
+            job_id=job_id,
+            enabled=TEXT_FLOWER_ENABLED and not bubble_selected,
+            tag=node_tag,
+            exclude_identities=ctx.excluded_keys(KIND_TEXT_FLOWER),
+            strict=strict,
+            rotation_active=True,
+            previous_known=ctx.previous_known,
+            fixed_fallback=fixed_fallback,
+        )
+        rotation_audit = _build_rotation_audit(ctx, summary, flower_summary)
+        return (
+            warnings,
+            summary,
+            flower_warnings,
+            flower_summary,
+            bubble_warnings,
+            bubble_summary,
+            rotation_audit,
+        )
+
+    if snapshot_dir is None:
+        return _compute(rotation_context)
+
+    with effect_rotation.snapshot_lock(snapshot_dir):
+        snapshot = effect_rotation.load_snapshot(snapshot_dir)
+        if snapshot is not None and snapshot.get("job_id") != job_id:
+            snapshot = None
+        existing = _snapshot_text_fx_entry(snapshot)
+        if existing is not None:
+            return (
+                list(existing.get("warnings") or []),
+                copy.deepcopy(existing["animation_summary"]),
+                list(existing.get("flower_warnings") or []),
+                copy.deepcopy(existing["flower_summary"]),
+                list(existing.get("bubble_warnings") or []),
+                copy.deepcopy(existing.get("bubble_summary") or {}),
+                copy.deepcopy(existing.get("rotation_audit") or {}),
+            )
+        ctx = effect_rotation.build_ctx_from_snapshot(snapshot, job_id) or rotation_context
+        result = _compute(ctx)
+        warnings, summary, flower_warnings, flower_summary, bubble_warnings, bubble_summary, rotation_audit = result
+        if snapshot is None:
+            snapshot = effect_rotation.new_snapshot(job_id, ctx)
+        selections = snapshot.setdefault("selections", {})
+        selections["text_fx"] = {
+            "animation_summary": effect_rotation.redact_audit(summary),
+            "flower_summary": effect_rotation.redact_audit(flower_summary),
+            "bubble_summary": effect_rotation.redact_audit(bubble_summary),
+            "rotation_audit": effect_rotation.redact_audit(rotation_audit),
+            "warnings": list(warnings),
+            "flower_warnings": list(flower_warnings),
+            "bubble_warnings": list(bubble_warnings),
+        }
+        _merge_snapshot_rotation_audit(snapshot, rotation_audit, ctx)
+        snapshot["updated_at"] = effect_rotation._now_iso()
+        effect_rotation.save_snapshot(snapshot_dir, snapshot)
+        patch: dict[str, Any] = {}
+        intro_identity = (summary.get("intro") or {}).get("selected_identity")
+        outro_identity = (summary.get("outro") or {}).get("selected_identity")
+        flower_identity = flower_summary.get("selected_identity")
+        if intro_identity:
+            patch[KIND_TEXT_ANIMATION_INTRO] = intro_identity
+        if outro_identity:
+            patch[KIND_TEXT_ANIMATION_OUTRO] = outro_identity
+        if flower_identity:
+            patch[KIND_TEXT_FLOWER] = flower_identity
+        effect_rotation.record_rotation_selection(ctx, patch)
+        return result
 
 
 def apply_text_fx(
@@ -380,6 +816,8 @@ def apply_text_fx(
     done_tag: str,
     job_id: str = "",
     language: str | None = None,
+    rotation_context: Any | None = None,
+    snapshot_dir: Path | None = None,
 ) -> tuple[list[str], dict]:
     """选取动画/花字 → 发射 TextDecorationSpec 到 DraftBuildSpec(**不改草稿**)。
 
@@ -389,6 +827,9 @@ def apply_text_fx(
     ``job_id`` 仅用于 auto 池模式的确定性轮换 seed(zh/en 传同一值保证动画与
     花字一致)。字幕对象来源 = spec sidecar ``subtitles`` 段(node_08/08b 已发射)。
     花字逻辑见 ``nodes._text_flower``(摘要随返回值 ``text_flower`` 子键携带)。
+
+    ``rotation_context`` 非空且启用时(第18期):按排除集选取并写入任务效果决策
+    快照 ``snapshot_dir``(zh 草稿目录),zh/en 双节点共享同一份摘要。
 
     Returns:
         (新的 status_log 列表, 摘要 dict;含 ``language`` / ``spec_status`` /
@@ -404,22 +845,39 @@ def apply_text_fx(
         text_bubble_resource=BUBBLE_LIBRARY_PATH,
     )
 
-    warnings, summary = _select_text_animations(template_lib, node_tag, job_id)
-    bubble_warnings, bubble_summary = select_text_bubble(
-        template_lib,
-        job_id=job_id,
-        enabled=TEXT_BUBBLE_ENABLED,
-        tag=node_tag,
+    rotation_audit: dict[str, Any] | None = None
+    rotation_active = bool(
+        rotation_context is not None and getattr(rotation_context, "enabled", False)
     )
-    # 阶段4 G4 设计 §6.6:气泡与花字默认互斥(叠加渲染效果未实证)。气泡真正
-    # 选中时才跳过花字;库空/降级/开关关闭时不改变花字既有行为。
-    bubble_selected = str(bubble_summary.get("status") or "") == "selected"
-    flower_warnings, flower_summary = select_text_flower(
-        template_lib,
-        job_id=job_id,
-        enabled=TEXT_FLOWER_ENABLED and not bubble_selected,
-        tag=node_tag,
-    )
+    if rotation_active:
+        (
+            warnings,
+            summary,
+            flower_warnings,
+            flower_summary,
+            bubble_warnings,
+            bubble_summary,
+            rotation_audit,
+        ) = _select_text_fx_with_rotation(
+            template_lib, node_tag, job_id, rotation_context, snapshot_dir
+        )
+    else:
+        warnings, summary = _select_text_animations(template_lib, node_tag, job_id)
+        bubble_warnings, bubble_summary = select_text_bubble(
+            template_lib,
+            job_id=job_id,
+            enabled=TEXT_BUBBLE_ENABLED,
+            tag=node_tag,
+        )
+        # 阶段4 G4 设计 §6.6:气泡与花字默认互斥(叠加渲染效果未实证)。气泡真正
+        # 选中时才跳过花字;库空/降级/开关关闭时不改变花字既有行为。
+        bubble_selected = str(bubble_summary.get("status") or "") == "selected"
+        flower_warnings, flower_summary = select_text_flower(
+            template_lib,
+            job_id=job_id,
+            enabled=TEXT_FLOWER_ENABLED and not bubble_selected,
+            tag=node_tag,
+        )
 
     log = list(status_log or [])
     # 动画选取审计标签(P2-01;第18期补出场):池大小/可用数/seed 起点/选中
@@ -477,10 +935,21 @@ def apply_text_fx(
     summary["spec_status"] = emission.get("status")
     summary["subtitles_planned"] = int(emission.get("subtitles") or 0)
     summary["spec_emission"] = emission
-    event = _build_status_event(summary, flower_summary, bubble_summary, expected_language)
+    event = _build_status_event(
+        summary,
+        flower_summary,
+        bubble_summary,
+        expected_language,
+        rotation_audit=rotation_audit,
+    )
     log.append(f"{node_tag}_text_fx_summary:{json.dumps(event, ensure_ascii=False, sort_keys=True)}")
     log.append(done_tag)
-    return log, {**summary, "text_flower": flower_summary, "text_bubble": bubble_summary}
+    return log, {
+        **summary,
+        "text_flower": flower_summary,
+        "text_bubble": bubble_summary,
+        "effect_rotation": rotation_audit,
+    }
 
 
 def _emit_text_decoration_spec(
@@ -697,6 +1166,10 @@ def inject_text_fx(state: WorkflowState, config: Optional[RunnableConfig] = None
             "status_log": status_log,
         }
     try:
+        rotation_context = None
+        snapshot_dir = Path(raw_draft_path).parent
+        if effect_rotation.rotation_enabled():
+            rotation_context = effect_rotation.begin_rotation(job_id, state)
         log, _ = apply_text_fx(
             Path(raw_draft_path).parent,
             state.get("status_log"),
@@ -704,6 +1177,8 @@ def inject_text_fx(state: WorkflowState, config: Optional[RunnableConfig] = None
             done_tag="node_10_inject_text_fx_done",
             job_id=job_id,
             language="zh",
+            rotation_context=rotation_context,
+            snapshot_dir=snapshot_dir if rotation_context is not None else None,
         )
     except BuildSpecLoadError as exc:
         status_log = list(state.get("status_log", []) or [])
@@ -759,6 +1234,14 @@ def inject_text_fx_en(state: WorkflowState, config: Optional[RunnableConfig] = N
             f"[node_10b] {exc},跳过英文字幕动画注入(降级,不伪装成功)",
         )
     try:
+        rotation_context = None
+        snapshot_dir = None
+        if effect_rotation.rotation_enabled():
+            rotation_context = effect_rotation.begin_rotation(job_id, state)
+            raw_zh_draft = state.get("draft_path")
+            snapshot_dir = (
+                Path(raw_zh_draft).parent if raw_zh_draft else Path(draft_dir_raw)
+            )
         log, summary = apply_text_fx(
             Path(draft_dir_raw),
             [],
@@ -766,6 +1249,8 @@ def inject_text_fx_en(state: WorkflowState, config: Optional[RunnableConfig] = N
             done_tag="node_10b_inject_text_fx_en_done",
             job_id=job_id,
             language="en",
+            rotation_context=rotation_context,
+            snapshot_dir=snapshot_dir,
         )
     except BuildSpecLoadError as exc:
         return _en_skipped_delta(

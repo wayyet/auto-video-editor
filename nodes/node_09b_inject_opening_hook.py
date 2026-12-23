@@ -27,10 +27,21 @@
 
 from __future__ import annotations
 
+import hashlib
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 import config
+
+#: 兼容既有测试对 ``nodes.node_09b_inject_opening_hook.config`` 的 monkeypatch;
+#: 节点函数参数名为 ``config``(LangGraph 注入),故内部统一经此别名读取配置。
+_config_module = config
+from jy_common import effect_rotation
+from jy_common.effect_identity import (
+    KIND_OPENING_HOOK_EFFECT,
+    identity_key,
+    make_identity,
+)
 from jy_common.hook_title import (
     HOOK_ANIMATION_CANDIDATES,
     HOOK_EFFECT_CANDIDATES,
@@ -41,6 +52,7 @@ from jy_common.hook_title import (
     HOOK_TRACK_ID,
     pick_hook_title,
 )
+from jy_common.job_identity import resolve_job_id
 from jy_common.native_fx import (
     build_native_text_animation_material,
     build_native_video_effect_material,
@@ -60,6 +72,7 @@ from nodes._subtitle_texts import (
     make_text_segment,
 )
 from state import WorkflowState
+from langchain_core.runnables import RunnableConfig
 
 #: 我方开场钩子产物的确定性 id / 轨道约定(幂等清理只动这些;人工素材 id 是
 #: 剪映 uuid,不落这些前缀,不受影响)。轨道/标题身份常量自
@@ -176,7 +189,309 @@ def _bind_ref(seg: dict, material_id: str) -> None:
         refs.append(material_id)
 
 
-def _inject_hook_into(draft: dict, title: str | None, tag: str) -> tuple[list[str], dict]:
+def _hook_identity(candidate: dict[str, Any]) -> dict[str, Any]:
+    return make_identity(
+        KIND_OPENING_HOOK_EFFECT,
+        candidate.get("effect_id"),
+        candidate.get("resource_id"),
+        candidate.get("md5"),
+        candidate.get("name"),
+    )
+
+
+def _available_hook_effects() -> list[dict[str, Any]]:
+    """钩子特效候选可用性检查(本机缓存必须可用);不含未下载候选。"""
+    out: list[dict[str, Any]] = []
+    for cand in HOOK_EFFECT_CANDIDATES:
+        if not isinstance(cand, dict):
+            continue
+        if not cand.get("effect_id") or not cand.get("resource_id") or not cand.get("md5"):
+            continue
+        if not text_animation_cache_available(cand, _config_module.JIANYING_CACHE_ROOT):
+            continue
+        out.append(cand)
+    return out
+
+
+def _select_hook_effect(
+    job_id: str,
+    ctx: Any,
+) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+    """开场钩子特效选取(rotate/fixed;支持排除集与显式降级)。"""
+    mode = str(
+        getattr(_config_module, "OPENING_HOOK_ROTATION_MODE", "rotate") or "rotate"
+    ).strip().lower()
+    available = _available_hook_effects()
+    excluded = (
+        ctx.excluded_keys(KIND_OPENING_HOOK_EFFECT)
+        if ctx is not None and getattr(ctx, "enabled", False)
+        else set()
+    )
+    audit: dict[str, Any] = {
+        "mode": mode,
+        "pool_size": len(HOOK_EFFECT_CANDIDATES),
+        "available_count": len(available),
+        "available_effects": [str(c.get("name") or "") for c in available],
+        "excluded_count": len(excluded),
+        "remaining_count": 0,
+        "rotation_status": "disabled",
+        "collision_avoided": False,
+        "reused_previous": False,
+        "degraded_reason": None,
+        "selected": None,
+    }
+    if not available:
+        audit["rotation_status"] = "no_alternative"
+        audit["degraded_reason"] = "no_available_hook_effect"
+        return None, audit
+    if mode == "fixed":
+        chosen = available[0]
+        audit["rotation_status"] = "fixed_exempt"
+        audit["selected"] = _hook_identity(chosen)
+        return chosen, audit
+    remaining = [
+        c for c in available if identity_key(_hook_identity(c)) not in excluded
+    ]
+    audit["remaining_count"] = len(remaining)
+    if not remaining:
+        if effect_rotation.rotation_strict():
+            audit["rotation_status"] = "no_alternative"
+            audit["degraded_reason"] = "no_alternative_after_exclusion"
+            return None, audit
+        audit["rotation_status"] = "no_alternative_reused_previous"
+        audit["degraded_reason"] = "no_alternative_reused_previous"
+        audit["reused_previous"] = True
+        chosen = available[0]
+        audit["selected"] = _hook_identity(chosen)
+        return chosen, audit
+    seed = int(
+        hashlib.sha256(f"{job_id}|opening_hook_pool".encode("utf-8")).hexdigest()[:8],
+        16,
+    )
+    chosen = remaining[seed % len(remaining)]
+    if ctx is not None and getattr(ctx, "enabled", False):
+        if excluded:
+            audit["rotation_status"] = "rotated"
+            audit["collision_avoided"] = True
+        elif not getattr(ctx, "previous_known", False):
+            audit["rotation_status"] = "previous_unknown"
+        else:
+            audit["rotation_status"] = "rotated"
+    else:
+        audit["rotation_status"] = "disabled"
+    audit["selected"] = _hook_identity(chosen)
+    return chosen, audit
+
+
+def _setup_rotation(
+    state: WorkflowState,
+    config: Optional[RunnableConfig],
+) -> tuple[Any, Path | None, str | None, dict | None]:
+    """初始化轮换上下文与任务快照;不持有快照锁跨越草稿处理。"""
+    if not effect_rotation.rotation_enabled():
+        return None, None, None, None
+    snapshot_dir = (
+        Path(state["draft_path"]).parent if state.get("draft_path") else None
+    )
+    if snapshot_dir is None:
+        return None, None, None, None
+    try:
+        job_id = resolve_job_id(state, config)
+    except ValueError:
+        return None, snapshot_dir, None, None
+    with effect_rotation.snapshot_lock(snapshot_dir):
+        snapshot = effect_rotation.load_snapshot(snapshot_dir)
+        if snapshot is not None and snapshot.get("job_id") != job_id:
+            snapshot = None
+        if snapshot is None:
+            ctx = effect_rotation.begin_rotation(job_id, state)
+            snapshot = effect_rotation.new_snapshot(job_id, ctx)
+            effect_rotation.save_snapshot(snapshot_dir, snapshot)
+        else:
+            ctx = (
+                effect_rotation.build_ctx_from_snapshot(snapshot, job_id)
+                or effect_rotation.begin_rotation(job_id, state)
+            )
+    return ctx, snapshot_dir, job_id, snapshot
+
+
+def _resolve_hook_choice(
+    *,
+    job_id: str | None,
+    ctx: Any,
+    snapshot_dir: Path | None,
+    snapshot: dict | None,
+    status_log: list[str],
+    error_log: list[str],
+) -> tuple[dict[str, Any] | None, bool]:
+    """确定本轮钩子特效(优先复用快照已有选择,保证重放/双语一致)。"""
+    if not effect_rotation.rotation_enabled() or ctx is None or snapshot_dir is None:
+        return HOOK_EFFECT_CANDIDATES[0], True
+    existing = None
+    if isinstance(snapshot, dict):
+        entry = (snapshot.get("selections") or {}).get("opening_hook_effect")
+        if isinstance(entry, dict) and "selected" in entry:
+            existing = entry
+    if existing is not None:
+        selected = existing.get("selected")
+        meta = selected if isinstance(selected, dict) and selected.get("effect_id") else None
+        return meta, meta is not None
+
+    chosen, audit = _select_hook_effect(job_id or "", ctx)
+    rotation_status = audit.get("rotation_status")
+    if rotation_status == "no_alternative":
+        status_log.append("node_09b_inject_opening_hook_hook_effect_no_alternative")
+        error_log.append(
+            "[node_09b] 开场钩子特效排除上一份效果后无可用候选"
+            "(no_alternative_after_exclusion),本轮不写钩子特效"
+        )
+    elif rotation_status == "no_alternative_reused_previous":
+        status_log.append("node_09b_inject_opening_hook_hook_effect_reused_previous")
+        error_log.append(
+            "[node_09b] 开场钩子特效候选不足,显式复用上一份效果"
+            "(no_alternative_reused_previous)"
+        )
+    elif rotation_status == "fixed_exempt":
+        status_log.append("node_09b_inject_opening_hook_hook_effect_fixed_exempt")
+    if chosen is not None and audit.get("selected"):
+        effect_rotation.record_rotation_selection(
+            ctx, {KIND_OPENING_HOOK_EFFECT: audit["selected"]}
+        )
+    if snapshot_dir is not None:
+        with effect_rotation.snapshot_lock(snapshot_dir):
+            latest = effect_rotation.load_snapshot(snapshot_dir) or effect_rotation.new_snapshot(
+                job_id or "", ctx
+            )
+            latest.setdefault("selections", {})["opening_hook_effect"] = {
+                "status": (
+                    "selected"
+                    if chosen is not None
+                    else ("no_alternative" if rotation_status == "no_alternative" else "none")
+                ),
+                "selected": audit.get("selected"),
+                "rotation_status": rotation_status,
+                "collision_avoided": bool(audit.get("collision_avoided")),
+                "reused_previous": bool(audit.get("reused_previous")),
+                "degraded_reason": audit.get("degraded_reason"),
+                "candidate_pool": {
+                    "pool_size": audit.get("pool_size"),
+                    "available_count": audit.get("available_count"),
+                    "available_effects": audit.get("available_effects"),
+                    "excluded_count": audit.get("excluded_count"),
+                    "remaining_count": audit.get("remaining_count"),
+                    "mode": audit.get("mode"),
+                    "rotation_status": rotation_status,
+                },
+            }
+            snap_audit = latest.setdefault("audit", {})
+            degraded = list(snap_audit.get("degraded_categories") or [])
+            if rotation_status in (
+                "no_alternative",
+                "no_alternative_reused_previous",
+            ) and "opening_hook_effect" not in degraded:
+                degraded.append("opening_hook_effect")
+            snap_audit["degraded_categories"] = degraded
+            snap_audit.setdefault("candidate_pool", {})["opening_hook_effect"] = (
+                latest["selections"]["opening_hook_effect"]["candidate_pool"]
+            )
+            if getattr(ctx, "state_store", "") == "unavailable":
+                snap_audit["rotation_status"] = "state_store_unavailable"
+            elif rotation_status == "no_alternative":
+                snap_audit["rotation_status"] = "no_alternative"
+            elif rotation_status == "fixed_exempt":
+                snap_audit["rotation_status"] = "fixed_exempt"
+            elif snap_audit.get("rotation_status") in (None, "disabled"):
+                snap_audit["rotation_status"] = (
+                    "rotated" if getattr(ctx, "previous_known", False) else "previous_unknown"
+                )
+            latest["updated_at"] = effect_rotation._now_iso()
+            effect_rotation.save_snapshot(snapshot_dir, latest)
+    return chosen, chosen is not None
+
+
+def _finalize_rotation(
+    state: WorkflowState,
+    *,
+    ctx: Any,
+    snapshot_dir: Path | None,
+    job_id: str | None,
+    status_log: list[str],
+    release_only: bool = False,
+) -> None:
+    """编译+钩子落盘后提交轮换状态,写 metadata_json.effect_selection。"""
+    if ctx is None or snapshot_dir is None or job_id is None:
+        return
+    if release_only:
+        effect_rotation.release_rotation(ctx, reason="no_targets")
+        return
+    snapshot = effect_rotation.load_snapshot(snapshot_dir) or {}
+    zh_file = Path(state["draft_path"]) if state.get("draft_path") else None
+    en_dir = state.get("draft_dir_en_branch")
+    en_file = Path(en_dir) / "draft_content.json" if en_dir else None
+    final_draft = effect_rotation.build_final_draft_fingerprints(zh_file, en_file)
+    try:
+        from nodes._draft_build_spec import spec_path_of
+
+        zh_dir = zh_file.parent if zh_file else snapshot_dir
+        zh_spec = spec_path_of(zh_dir)
+        en_spec = spec_path_of(Path(en_dir)) if en_dir else None
+        hook_entry = (
+            (snapshot.get("selections") or {}).get("opening_hook_effect") or {}
+        )
+        hook_identity = hook_entry.get("selected") if isinstance(hook_entry, dict) else None
+        generated = effect_rotation.extract_generated_from_specs(
+            zh_spec,
+            en_spec,
+            opening_hook_identity=(
+                hook_identity if isinstance(hook_identity, dict) else None
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - 生成指纹失败不阻塞提交
+        generated = {}
+        status_log.append(
+            f"node_09b_effect_rotation_generated_fp_failed:{type(exc).__name__}"
+        )
+    audit = dict(snapshot.get("audit") or {})
+    result = effect_rotation.commit_rotation(
+        ctx,
+        generated=generated,
+        final_draft=final_draft,
+        audit=audit,
+    )
+    with effect_rotation.snapshot_lock(snapshot_dir):
+        latest = effect_rotation.load_snapshot(snapshot_dir) or snapshot
+        latest["finalized"] = bool(result.get("committed"))
+        latest["commit_status"] = result.get("status")
+        latest["commit_already"] = bool(result.get("already_committed"))
+        latest["final_draft"] = final_draft
+        latest["generated"] = generated
+        latest["effective_source"] = result.get("effective_source")
+        latest["committed_at"] = (
+            effect_rotation._now_iso() if result.get("committed") else None
+        )
+        latest["updated_at"] = effect_rotation._now_iso()
+        effect_rotation.save_snapshot(snapshot_dir, latest)
+    status = result.get("status")
+    if status == "committed":
+        status_log.append(
+            "node_09b_effect_rotation_already_committed"
+            if result.get("already_committed")
+            else "node_09b_effect_rotation_committed"
+        )
+    elif status == "state_store_unavailable":
+        status_log.append("node_09b_effect_rotation_state_store_unavailable")
+    elif status == "commit_failed":
+        status_log.append("node_09b_effect_rotation_commit_failed")
+
+
+def _inject_hook_into(
+    draft: dict,
+    title: str | None,
+    tag: str,
+    *,
+    hook_effect_meta: dict[str, Any] | None = None,
+    write_hook_effect: bool = True,
+) -> tuple[list[str], dict]:
     """把开场特效(+ 标题/动画,仅中文)注入**一份**草稿(就地改 ``draft``)。
 
     Returns:
@@ -186,6 +501,7 @@ def _inject_hook_into(draft: dict, title: str | None, tag: str) -> tuple[list[st
     warnings: list[str] = []
     summary: dict[str, Any] = {
         "effect_written": 0,
+        "effect_status": "written" if write_hook_effect else "skipped_no_alternative",
         "title_written": 0,
         "animation_written": 0,
         "animation_restored": 0,
@@ -215,15 +531,18 @@ def _inject_hook_into(draft: dict, title: str | None, tag: str) -> tuple[list[st
     materials = draft.setdefault("materials", {})
 
     # ---- 开场特效:hook-effect-1 绑视频轨 segments[0](不建 effect 轨)----
-    # 特效跟随片段本身(原生 video_effect 无独立时长),3 秒窗口只约束标题时长
-    effect_material = build_native_video_effect_material(
-        material_id="hook-effect-1",
-        meta=HOOK_EFFECT_CANDIDATES[0],
-        value=1.0,
-    )
-    upsert_by_id(materials.setdefault("video_effects", []), effect_material)
-    _bind_ref(segments[0], "hook-effect-1")
-    summary["effect_written"] = 1
+    # 特效跟随片段本身(原生 video_effect 无独立时长),3 秒窗口只约束标题时长。
+    # 第18期:严格轮换无候选时 write_hook_effect=False,不写特效(不静默复用)。
+    if write_hook_effect:
+        effect_material = build_native_video_effect_material(
+            material_id="hook-effect-1",
+            meta=hook_effect_meta or HOOK_EFFECT_CANDIDATES[0],
+            value=1.0,
+        )
+        upsert_by_id(materials.setdefault("video_effects", []), effect_material)
+        _bind_ref(segments[0], "hook-effect-1")
+        summary["effect_written"] = 1
+        summary["effect_status"] = "written"
 
     # ---- 大字标题 + 入场动画(仅中文;title=None 时特效仍保留)----
     if title:
@@ -258,7 +577,7 @@ def _inject_hook_into(draft: dict, title: str | None, tag: str) -> tuple[list[st
                 cand
                 for cand in HOOK_ANIMATION_CANDIDATES
                 if cand.get("verified")
-                and text_animation_cache_available(cand, config.JIANYING_CACHE_ROOT)
+                and text_animation_cache_available(cand, _config_module.JIANYING_CACHE_ROOT)
             ),
             None,
         )
@@ -317,7 +636,7 @@ def replay_hook_for_draft(draft_file: Path, state: WorkflowState, *, lang: str) 
     - en:只特效(主链口径,英文不做标题);
     - ``OPENING_HOOK_ENABLED=false`` → noop(空增量,不为关闭的 hook 写产物)。
     """
-    if not config.OPENING_HOOK_ENABLED:
+    if not _config_module.OPENING_HOOK_ENABLED:
         return {
             "status_log": [f"node_09b_hook_replay_{lang}_noop:disabled"],
             "error_log": [],
@@ -330,7 +649,17 @@ def replay_hook_for_draft(draft_file: Path, state: WorkflowState, *, lang: str) 
         title = pick_hook_title(state, _first_subtitle_text(draft, draft_file.parent))
         if title is None:
             status_log.append(f"node_09b_hook_replay_{lang}_noop:no_title")
-    warnings, _summary = _inject_hook_into(draft, title, f"node_09b_replay_{lang}")
+    snapshot_dir = (
+        Path(state["draft_path"]).parent if state.get("draft_path") else draft_file.parent
+    )
+    hook_meta, write_effect = _hook_selection_for_replay(snapshot_dir)
+    warnings, _summary = _inject_hook_into(
+        draft,
+        title,
+        f"node_09b_replay_{lang}",
+        hook_effect_meta=hook_meta,
+        write_hook_effect=write_effect,
+    )
     error_log.extend(warnings)
     status_log.extend(
         apply_and_write(
@@ -343,17 +672,44 @@ def replay_hook_for_draft(draft_file: Path, state: WorkflowState, *, lang: str) 
     return {"status_log": status_log, "error_log": error_log}
 
 
-def inject_opening_hook(state: WorkflowState) -> dict:
+def _hook_selection_for_replay(
+    snapshot_dir: Path | None,
+) -> tuple[dict[str, Any] | None, bool]:
+    """重放时沿用任务快照里已选钩子特效;无快照时回落默认候选(旧行为)。"""
+    snapshot = effect_rotation.load_snapshot(snapshot_dir)
+    if isinstance(snapshot, dict):
+        entry = (snapshot.get("selections") or {}).get("opening_hook_effect")
+        if isinstance(entry, dict) and "selected" in entry:
+            selected = entry.get("selected")
+            if isinstance(selected, dict) and selected.get("effect_id"):
+                return selected, True
+            return None, False
+    return HOOK_EFFECT_CANDIDATES[0], True
+
+
+def inject_opening_hook(
+    state: WorkflowState, config: Optional[RunnableConfig] = None
+) -> dict:
     """读取草稿 → 清旧产物 → 注入开场特效/标题/动画 → 原子写回。
 
     K2=B:对**中文主草稿 + 英文分支草稿**各处理一次(见 ``nodes/_dual_draft.py``);
     中文做特效 + 标题 + 动画,英文只做特效(不做英文标题)。
+    第18期:编译+钩子落盘后提交跨任务效果轮换指纹(metadata_json.effect_selection)。
     """
     status_log = list(state.get("status_log", []) or [])
     error_log = list(state.get("error_log", []) or [])
 
-    if not config.OPENING_HOOK_ENABLED:
+    rotation_ctx, snapshot_dir, job_id, snapshot = _setup_rotation(state, config)
+
+    if not _config_module.OPENING_HOOK_ENABLED:
         status_log.append("node_09b_inject_opening_hook_noop:disabled")
+        _finalize_rotation(
+            state,
+            ctx=rotation_ctx,
+            snapshot_dir=snapshot_dir,
+            job_id=job_id,
+            status_log=status_log,
+        )
         return {**state, "status_log": status_log, "error_log": error_log}
 
     targets = dual_draft_targets(state)
@@ -362,7 +718,24 @@ def inject_opening_hook(state: WorkflowState) -> dict:
         # FileNotFoundError 把整个 worker 带走。
         error_log.append("[node_09b] state.draft_path 缺失,跳过开场钩子(降级通过)")
         status_log.append("node_09b_inject_opening_hook_skipped")
+        _finalize_rotation(
+            state,
+            ctx=rotation_ctx,
+            snapshot_dir=snapshot_dir,
+            job_id=job_id,
+            status_log=status_log,
+            release_only=True,
+        )
         return {**state, "status_log": status_log, "error_log": error_log}
+
+    hook_meta, write_hook_effect = _resolve_hook_choice(
+        job_id=job_id,
+        ctx=rotation_ctx,
+        snapshot_dir=snapshot_dir,
+        snapshot=snapshot,
+        status_log=status_log,
+        error_log=error_log,
+    )
 
     for tag, draft_file in targets:
         draft = load_draft(draft_file)
@@ -371,7 +744,13 @@ def inject_opening_hook(state: WorkflowState) -> dict:
             title = pick_hook_title(state, _first_subtitle_text(draft, draft_file.parent))
             if title is None:
                 status_log.append("node_09b_inject_opening_hook_noop:no_title")
-        warnings, _summary = _inject_hook_into(draft, title, f"node_09b_{tag}")
+        warnings, _summary = _inject_hook_into(
+            draft,
+            title,
+            f"node_09b_{tag}",
+            hook_effect_meta=hook_meta,
+            write_hook_effect=write_hook_effect,
+        )
         error_log.extend(warnings)
         # Week 5:参数从 draft_path 提升为 draft_path.parent,safe_write_draft 双写
         status_log.extend(
@@ -389,5 +768,13 @@ def inject_opening_hook(state: WorkflowState) -> dict:
 
     if len(targets) == 1 and state.get("draft_dir_en_branch"):
         error_log.append(missing_en_note(state))
+
+    _finalize_rotation(
+        state,
+        ctx=rotation_ctx,
+        snapshot_dir=snapshot_dir,
+        job_id=job_id,
+        status_log=status_log,
+    )
 
     return {**state, "status_log": status_log, "error_log": error_log}

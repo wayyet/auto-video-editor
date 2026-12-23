@@ -39,6 +39,12 @@ from typing import Any, Optional, Sequence
 import config as _config_module
 
 from draft_ops.draft_integrity import resolve_required_features
+from jy_common import effect_rotation
+from jy_common.effect_identity import (
+    KIND_VIDEO_EFFECTS,
+    identity_key,
+    make_identity,
+)
 from jy_common.job_identity import resolve_job_id
 from jy_common.native_fx import is_19_digit_resource_id
 from jy_common.template_library import TemplateLibrary, load_resource_libraries
@@ -362,6 +368,12 @@ def _plan_fx_into(
     required_transitions: bool,
     opening_boost: bool = False,
     ai_flags: Sequence[bool] | None = None,
+    *,
+    exclude_video_effect_identities: set[tuple[str, str, str, str]] | None = None,
+    rotation_active: bool = False,
+    rotation_strict: bool = True,
+    rotation_seed_extra: str = "",
+    previous_known: bool | None = None,
 ) -> tuple[list[dict], list[dict], list[str], dict]:
     """计算一份草稿的转场 + 视频特效构建计划(**纯计算,不改草稿**)。
 
@@ -402,6 +414,19 @@ def _plan_fx_into(
         "video_effects_written": 0,
         "video_effects_failed": 0,
         "video_effects_empty_whitelist": False,
+        "video_effects_rotation_status": (
+            "disabled" if not rotation_active else "previous_unknown"
+        ),
+        "video_effects_candidates_resolved": 0,
+        "video_effects_excluded": 0,
+        "video_effects_remaining": 0,
+        "video_effects_mounts_requested": 0,
+        "video_effects_mounts_written": 0,
+        "video_effects_mounts_limited_by_rotation": False,
+        "video_effects_collision_avoided": False,
+        "video_effects_reused_previous": False,
+        "video_effects_degraded_reason": None,
+        "video_effects_selected_identities": [],
         "not_applicable": n_boundaries == 0,
         # 第八期阶段3:开场加强诊断(资源名/池只进 summary/产物,不进监控事件)
         "opening_boost_requested": bool(opening_boost),
@@ -515,20 +540,110 @@ def _plan_fx_into(
     # G1:特效只挂非 AI 主镜头 —— 先在非 AI 段下标上套固定公式,再映射回原下标
     main_idx = [k for k, f in enumerate(flags) if not f]
     effect_positions = {main_idx[p] for p in _effect_segment_positions(len(main_idx)) if p < len(main_idx)}
+    position_list = [k for k in range(len(segments)) if k in effect_positions]
+
+    candidates_with_identity = [
+        (
+            meta,
+            value,
+            make_identity(
+                KIND_VIDEO_EFFECTS,
+                meta.get("effect_id"),
+                meta.get("resource_id"),
+                meta.get("md5"),
+                meta.get("name"),
+            ),
+        )
+        for meta, value in candidates
+    ]
+    excluded_keys = {
+        k
+        for k in (exclude_video_effect_identities or set())
+        if k and k[0] == KIND_VIDEO_EFFECTS
+    }
+    remaining = [
+        item
+        for item in candidates_with_identity
+        if identity_key(item[2]) not in excluded_keys
+    ]
+    summary["video_effects_candidates_resolved"] = len(candidates_with_identity)
+    summary["video_effects_excluded"] = len(candidates_with_identity) - len(remaining)
+    summary["video_effects_remaining"] = len(remaining)
+    summary["video_effects_mounts_requested"] = len(position_list)
+
+    rotation_pool: list[tuple[dict, float, dict]] = []
+    if candidates_with_identity:
+        if rotation_active and excluded_keys and not remaining:
+            if rotation_strict:
+                summary["video_effects_rotation_status"] = "no_alternative"
+                summary["video_effects_degraded_reason"] = (
+                    "no_alternative_after_exclusion"
+                )
+                warnings.append(
+                    "视频特效排除上一份效果后无可用候选"
+                    "(no_alternative_after_exclusion),本轮不挂载视频特效"
+                )
+                return transitions_plan, video_effects_plan, warnings, summary
+            summary["video_effects_rotation_status"] = "no_alternative_reused_previous"
+            summary["video_effects_degraded_reason"] = "no_alternative_reused_previous"
+            summary["video_effects_reused_previous"] = True
+            warnings.append(
+                "视频特效候选不足,显式复用上一份效果"
+                "(no_alternative_reused_previous)"
+            )
+            rotation_pool = candidates_with_identity
+        elif rotation_active:
+            rotation_pool = remaining
+            if len(position_list) > len(rotation_pool):
+                summary["video_effects_mounts_limited_by_rotation"] = True
+                warnings.append(
+                    f"视频特效轮换候选仅 {len(rotation_pool)} 个,"
+                    f"挂载位由 {len(position_list)} 缩减为 {len(rotation_pool)}"
+                    "(不绕过排除集循环回已排除效果)"
+                )
+            if excluded_keys and remaining:
+                summary["video_effects_collision_avoided"] = True
+                summary["video_effects_rotation_status"] = "rotated"
+            elif not previous_known:
+                summary["video_effects_rotation_status"] = "previous_unknown"
+            else:
+                summary["video_effects_rotation_status"] = "rotated"
+        else:
+            rotation_pool = candidates_with_identity
+
+    if rotation_active and rotation_pool:
+        effective_positions = position_list[: len(rotation_pool)]
+    else:
+        effective_positions = position_list
+
     mount_seq = 0
-    for k, seg in enumerate(segments):  # k 为 0-based 段索引
-        if k not in effect_positions or not candidates:
-            continue
-        meta, value = candidates[mount_seq % len(candidates)]
+    rotation_seed = 0
+    if rotation_active:
+        seed_input = f"{job_id}|{rotation_seed_extra}|video_effect_pool"
+        rotation_seed = int(
+            hashlib.sha256(seed_input.encode("utf-8")).hexdigest()[:8], 16
+        )
+    for k in effective_positions:
+        if not rotation_pool:
+            break
+        if rotation_active:
+            meta, value, ident = rotation_pool[
+                (rotation_seed + mount_seq) % len(rotation_pool)
+            ]
+        else:
+            meta, value, ident = candidates_with_identity[mount_seq % len(candidates_with_identity)]
         mount_seq += 1
         video_effects_plan.append({
             "segment_index": k,
             "effect_id": str(meta.get("effect_id") or ""),
             "resource_id": str(meta.get("resource_id") or ""),
             "name": str(meta.get("name") or ""),
+            "md5": str(meta.get("md5") or ""),
             "value": float(value),
         })
         summary["video_effects_written"] += 1
+        summary["video_effects_mounts_written"] += 1
+        summary["video_effects_selected_identities"].append(ident)
 
     return transitions_plan, video_effects_plan, warnings, summary
 
@@ -582,6 +697,7 @@ def _emit_fx_spec(
             resource_id=item["resource_id"],
             name=item["name"],
             intensity=float(item["value"]) * 100.0,  # 0-1 → SDK 口径 0-100
+            md5=str(item.get("md5") or ""),
         )
         for item in video_effects_plan
     ]
@@ -667,6 +783,36 @@ def inject_fx(state: WorkflowState, config: Optional[RunnableConfig] = None) -> 
     # G1(D1=A):FX_SKIP_AI_ADJACENT=false 时关闭跳过(恢复现状)
     skip_ai_adjacent = bool(getattr(_config_module, "FX_SKIP_AI_ADJACENT", True))
 
+    # 第18期:跨任务效果轮换 —— 从任务效果决策快照读取排除集(与 node_10/10b
+    # 同一份快照);快照缺失时在此创建并开启预留。
+    rotation_ctx = None
+    snapshot_dir = (
+        Path(state["draft_path"]).parent if state.get("draft_path") else None
+    )
+    if effect_rotation.rotation_enabled() and snapshot_dir is not None:
+        with effect_rotation.snapshot_lock(snapshot_dir):
+            snapshot = effect_rotation.load_snapshot(snapshot_dir)
+            if snapshot is not None and snapshot.get("job_id") != job_id:
+                snapshot = None
+            if snapshot is None:
+                rotation_ctx = effect_rotation.begin_rotation(job_id, state)
+                snapshot = effect_rotation.new_snapshot(job_id, rotation_ctx)
+                effect_rotation.save_snapshot(snapshot_dir, snapshot)
+            else:
+                rotation_ctx = (
+                    effect_rotation.build_ctx_from_snapshot(snapshot, job_id)
+                    or effect_rotation.begin_rotation(job_id, state)
+                )
+    rotation_active = bool(
+        rotation_ctx is not None and getattr(rotation_ctx, "enabled", False)
+    )
+    excluded_video_keys = (
+        rotation_ctx.excluded_keys(KIND_VIDEO_EFFECTS) if rotation_active else set()
+    )
+    rotation_strict = effect_rotation.rotation_strict()
+    collected_video_identities: list[dict[str, Any]] = []
+    last_video_summary: dict[str, Any] = {}
+
     for tag, draft_file in targets:
         draft = load_draft(draft_file)
         ai_flags = (
@@ -681,7 +827,18 @@ def inject_fx(state: WorkflowState, config: Optional[RunnableConfig] = None) -> 
             required_transitions,
             opening_boost=opening_boost,
             ai_flags=ai_flags,
+            exclude_video_effect_identities=excluded_video_keys,
+            rotation_active=rotation_active,
+            rotation_strict=rotation_strict,
+            rotation_seed_extra=str(rotation_ctx.scope_version) if rotation_active else "",
+            previous_known=rotation_ctx.previous_known if rotation_active else None,
         )
+        last_video_summary = summary
+        for ident in summary.get("video_effects_selected_identities") or []:
+            if isinstance(ident, dict) and identity_key(ident) not in {
+                identity_key(x) for x in collected_video_identities
+            }:
+                collected_video_identities.append(dict(ident))
         # 阶段5 G3b:视频入场动画计划(池内无 verified 条目 → 空,不发射)
         segments = _sorted_video_segments(find_video_track(draft))
         group_first = _group_first_segment_indices(segments, draft, state)
@@ -711,6 +868,15 @@ def inject_fx(state: WorkflowState, config: Optional[RunnableConfig] = None) -> 
             status_log.append(f"node_09_fx_opening_boost_skipped_ai")
         if summary.get("video_effects_empty_whitelist"):
             status_log.append(f"node_09_inject_fx_{tag}_vfx_whitelist_empty")
+        vfx_rotation_status = summary.get("video_effects_rotation_status")
+        if vfx_rotation_status in ("no_alternative", "no_alternative_reused_previous"):
+            status_log.append(f"node_09_inject_fx_{tag}_vfx_no_alternative")
+        if summary.get("video_effects_mounts_limited_by_rotation"):
+            status_log.append(
+                f"node_09_inject_fx_{tag}_vfx_mounts_limited:"
+                f"{summary.get('video_effects_mounts_written', 0)}/"
+                f"{summary.get('video_effects_mounts_requested', 0)}"
+            )
         # 第八期阶段3:开场加强结果标签(三态,§6.3 —— requested 已在上方记过)
         if summary.get("opening_boost_applied"):
             status_log.append(f"node_09_inject_fx_{tag}_opening_boost_applied")
@@ -724,5 +890,70 @@ def inject_fx(state: WorkflowState, config: Optional[RunnableConfig] = None) -> 
 
     if len(targets) == 1 and en_file is not None:
         error_log.append(missing_en_note(state))
+
+    if rotation_active and snapshot_dir is not None and rotation_ctx is not None:
+        vfx_status = str(
+            last_video_summary.get("video_effects_rotation_status") or "previous_unknown"
+        )
+        degraded = bool(
+            vfx_status in ("no_alternative", "no_alternative_reused_previous")
+        )
+        with effect_rotation.snapshot_lock(snapshot_dir):
+            snapshot = effect_rotation.load_snapshot(snapshot_dir) or effect_rotation.new_snapshot(
+                job_id, rotation_ctx
+            )
+            pool_audit = {
+                "pool_size": last_video_summary.get("video_effects_candidates_resolved", 0),
+                "excluded_count": last_video_summary.get("video_effects_excluded", 0),
+                "remaining_count": last_video_summary.get("video_effects_remaining", 0),
+                "mounts_requested": last_video_summary.get("video_effects_mounts_requested", 0),
+                "mounts_written": last_video_summary.get("video_effects_mounts_written", 0),
+                "limited_by_rotation": bool(
+                    last_video_summary.get("video_effects_mounts_limited_by_rotation")
+                ),
+                "rotation_status": vfx_status,
+            }
+            selections = snapshot.setdefault("selections", {})
+            selections["video_effects"] = {
+                "status": "selected" if collected_video_identities else (
+                    "no_alternative" if vfx_status == "no_alternative" else "none"
+                ),
+                "selected": [dict(i) for i in collected_video_identities],
+                "rotation_status": vfx_status,
+                "collision_avoided": bool(
+                    last_video_summary.get("video_effects_collision_avoided")
+                ),
+                "reused_previous": bool(
+                    last_video_summary.get("video_effects_reused_previous")
+                ),
+                "degraded_reason": last_video_summary.get(
+                    "video_effects_degraded_reason"
+                ),
+                "candidate_pool": pool_audit,
+            }
+            audit = snapshot.setdefault("audit", {})
+            degraded_categories = list(audit.get("degraded_categories") or [])
+            if degraded and "video_effects" not in degraded_categories:
+                degraded_categories.append("video_effects")
+            audit["degraded_categories"] = degraded_categories
+            audit.setdefault("candidate_pool", {})["video_effects"] = pool_audit
+            audit["video_effects_rotation_status"] = vfx_status
+            audit["video_effects_collision_avoided"] = bool(
+                last_video_summary.get("video_effects_collision_avoided")
+            )
+            if rotation_ctx.state_store == "unavailable":
+                audit["rotation_status"] = "state_store_unavailable"
+            elif degraded:
+                audit["rotation_status"] = "no_alternative"
+            elif audit.get("rotation_status") in (None, "disabled"):
+                audit["rotation_status"] = (
+                    "rotated" if rotation_ctx.previous_known else "previous_unknown"
+                )
+            snapshot["updated_at"] = effect_rotation._now_iso()
+            effect_rotation.save_snapshot(snapshot_dir, snapshot)
+        if collected_video_identities:
+            effect_rotation.record_rotation_selection(
+                rotation_ctx, {"video_effects": collected_video_identities}
+            )
 
     return {**state, "status_log": status_log, "error_log": error_log}

@@ -54,12 +54,22 @@ from typing import Any
 from draft_ops.draft_content_audit import orphan_ids
 from draft_ops.draft_integrity import (
     CATEGORY_KEYS,
+    CAT_NOT_APPLICABLE,
+    CAT_PASSED,
     DEEP_CHECK_CATEGORY,
     SEV_ERROR,
     build_join_qa_report,
     build_qa_categories,
     issue_text,
     resolve_required_features,
+)
+from jy_common import effect_rotation
+from jy_common.effect_identity import (
+    ROTATION_KINDS,
+    collect_identities,
+    extract_final_draft_fingerprint,
+    identity_key,
+    merge_identity_sets,
 )
 from nodes._dual_draft import dual_draft_targets, en_draft_file_missing_path
 from nodes.node_13_adjust_volume import is_voiceover_track
@@ -307,6 +317,191 @@ def _categories_digest(categories: dict[str, dict[str, Any]]) -> dict[str, dict[
     return digest
 
 
+_ROTATION_KIND_LABELS = {
+    "text_flower": "花字",
+    "text_animation_intro": "字幕入场动画",
+    "text_animation_outro": "字幕出场动画",
+    "video_effects": "视频特效",
+    "opening_hook_effect": "开场钩子特效",
+}
+
+
+def _text_flower_applied_count(draft: dict[str, Any] | None) -> int:
+    """统计有花字引用的字幕段数量(排除开场钩子标题段)。"""
+    if not isinstance(draft, dict):
+        return 0
+    materials = draft.get("materials") or {}
+    flower_ids = {
+        str(m.get("id"))
+        for m in (materials.get("effects") or [])
+        if isinstance(m, dict)
+        and (
+            str(m.get("type") or "") == "text_effect"
+            or str(m.get("category_id") or "") == "panel-text-flower"
+        )
+    }
+    if not flower_ids:
+        return 0
+    count = 0
+    for track in draft.get("tracks") or []:
+        if not isinstance(track, dict) or track.get("type") != "text":
+            continue
+        for seg in track.get("segments") or []:
+            if not isinstance(seg, dict):
+                continue
+            if str(seg.get("material_id") or "").startswith("hook-title-"):
+                continue
+            if any(str(r) in flower_ids for r in seg.get("extra_material_refs") or []):
+                count += 1
+    return count
+
+
+def _evaluate_effect_rotation(
+    state: dict[str, Any],
+    zh_dict: dict[str, Any] | None,
+    en_dict: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """跨任务效果碰撞检查(第18期;非必需类别,不阻断导出)。"""
+    enabled = effect_rotation.rotation_enabled()
+    snapshot_dir = (
+        Path(state["draft_path"]).parent if state.get("draft_path") else None
+    )
+    snapshot = effect_rotation.load_snapshot(snapshot_dir)
+    if not isinstance(snapshot, dict):
+        return {
+            "status": "disabled" if not enabled else "not_applicable",
+            "scope_key": None,
+            "previous_thread_id": None,
+            "previous_known": False,
+            "degraded_categories": [],
+            "metrics": {},
+            "issues": [],
+        }
+    zh_fp = extract_final_draft_fingerprint(zh_dict) if zh_dict else {}
+    en_fp = extract_final_draft_fingerprint(en_dict) if en_dict else {}
+    current = merge_identity_sets(zh_fp, en_fp)
+    previous_effective = effect_rotation.previous_effective_fingerprint(
+        snapshot.get("previous_fingerprint")
+    )
+    previous = merge_identity_sets(previous_effective)
+    previous_known = bool(snapshot.get("previous_known"))
+    collisions: dict[str, int] = {}
+    collision_keys: set[tuple[str, str, str, str]] = set()
+    for kind in ROTATION_KINDS:
+        common = (current.get(kind, set()) & previous.get(kind, set())) if previous_known else set()
+        collisions[kind] = len(common)
+        collision_keys |= common
+    collision_identities = [
+        identity
+        for identity in collect_identities(zh_fp) + collect_identities(en_fp)
+        if identity_key(identity) in collision_keys
+    ]
+    # 去重碰撞身份
+    dedup_collisions: list[dict[str, Any]] = []
+    seen_collision: set[tuple[str, str, str, str]] = set()
+    for ident in collision_identities:
+        key = identity_key(ident)
+        if key is not None and key not in seen_collision:
+            seen_collision.add(key)
+            dedup_collisions.append(ident)
+
+    snapshot_audit = snapshot.get("audit") or {}
+    degraded = list(snapshot_audit.get("degraded_categories") or [])
+    category_statuses: dict[str, Any] = {}
+    for kind in ROTATION_KINDS:
+        entry = (snapshot.get("selections") or {}).get(kind)
+        if isinstance(entry, dict):
+            category_statuses[kind] = {
+                "status": entry.get("status"),
+                "rotation_status": entry.get("rotation_status"),
+                "degraded_reason": entry.get("degraded_reason"),
+                "reused_previous": bool(entry.get("reused_previous")),
+            }
+    commit_status = snapshot.get("commit_status")
+    state_store = snapshot.get("state_store")
+    audit_status = snapshot_audit.get("rotation_status")
+    if not snapshot.get("rotation_enabled", enabled):
+        status = "disabled"
+    elif state_store == "unavailable" or commit_status == "state_store_unavailable":
+        status = "state_store_unavailable"
+    elif commit_status == "commit_failed":
+        status = "commit_failed"
+    elif audit_status in ("conflict", "no_alternative", "fixed_exempt", "rotated"):
+        status = str(audit_status)
+    elif not previous_known:
+        status = "previous_unknown"
+    else:
+        status = "rotated"
+
+    issue_details: list[str] = []
+    if status == "state_store_unavailable":
+        issue_details.append("效果轮换状态库不可用(state_store_unavailable),本轮未能校验跨任务去重")
+    elif status == "commit_failed":
+        issue_details.append("效果轮换状态提交失败(commit_failed),下一轮可能无法排除本轮效果")
+    elif status == "conflict":
+        issue_details.append("效果轮换固定模式与上一份效果冲突(fixed_conflict)")
+    if degraded:
+        parts: list[str] = []
+        for cat in degraded:
+            entry = category_statuses.get(cat) or {}
+            reason = entry.get("degraded_reason") or "no_alternative_after_exclusion"
+            parts.append(f"{_ROTATION_KIND_LABELS.get(cat, cat)}={reason}")
+        issue_details.append(
+            "效果轮换未通过(严格不复用,候选不足): " + ", ".join(parts)
+        )
+    if collision_keys:
+        parts = [
+            f"{_ROTATION_KIND_LABELS.get(kind, kind)} {count} 项"
+            for kind, count in collisions.items()
+            if count
+        ]
+        issue_details.append(
+            f"跨任务效果重复(与上一份 {snapshot.get('previous_thread_id') or 'unknown'}): "
+            + ", ".join(parts)
+        )
+    metrics = {
+        "text_flower_applied_count": _text_flower_applied_count(zh_dict)
+        + _text_flower_applied_count(en_dict),
+        "text_flower_unique_identity_count": len(current.get("text_flower", set())),
+        "text_animation_intro_unique_identity_count": len(current.get("text_animation_intro", set())),
+        "text_animation_outro_unique_identity_count": len(current.get("text_animation_outro", set())),
+        "video_effect_unique_identity_count": len(current.get("video_effects", set())),
+        "opening_hook_unique_identity_count": len(current.get("opening_hook_effect", set())),
+        "previous_flower_collision": collisions.get("text_flower", 0),
+        "previous_intro_collision": collisions.get("text_animation_intro", 0),
+        "previous_outro_collision": collisions.get("text_animation_outro", 0),
+        "previous_opening_hook_collision": collisions.get("opening_hook_effect", 0),
+        "video_effect_collision_count": collisions.get("video_effects", 0),
+    }
+    return {
+        "status": status,
+        "scope_key": snapshot.get("scope_key"),
+        "previous_thread_id": snapshot.get("previous_thread_id"),
+        "previous_known": previous_known,
+        "state_store": state_store,
+        "commit_status": commit_status,
+        "effective_source": snapshot.get("effective_source"),
+        "degraded_categories": degraded,
+        "category_statuses": category_statuses,
+        "metrics": metrics,
+        "collisions": collisions,
+        "collision_identities": dedup_collisions,
+        "issues": issue_details,
+    }
+
+
+def _rotation_digest(report: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "status": report.get("status"),
+        "scope_key": report.get("scope_key"),
+        "previous_thread_id": report.get("previous_thread_id"),
+        "previous_known": report.get("previous_known"),
+        "degraded_categories": report.get("degraded_categories") or [],
+        "metrics": report.get("metrics") or {},
+        "issue_count": len(report.get("issues") or []),
+    }
+
+
 def join_before_delivery(state: WorkflowState) -> dict:
     """LangGraph 节点(交付前 QA 闸门):检查中英两份草稿的交付物是否齐全。
 
@@ -401,11 +596,44 @@ def join_before_delivery(state: WorkflowState) -> dict:
             issues.append(issue_text(it))
             structured.append(it)
 
+    # ---- 第18期:跨任务效果轮换 QA(非必需类别,不阻断导出)----
+    rotation_report = _evaluate_effect_rotation(state, zh_dict, en_dict)
+    for detail in rotation_report.get("issues") or []:
+        _add("效果轮换", detail, category="effect_rotation")
+
     # ---- 阶段 6:逐类判定 + required-feature gate ----
     categories, new_issues, gate_failed = build_qa_categories(state, zh_dict, en_dict, structured)
     for it in new_issues:
         if it.get("severity") == SEV_ERROR:
             issues.append(it["detail"])
+
+    rotation_category = categories.get("effect_rotation")
+    if rotation_category is not None:
+        rotation_status = rotation_report.get("status")
+        rotation_category["counts"] = {
+            **(rotation_report.get("metrics") or {}),
+            "status": rotation_status,
+        }
+        if rotation_status in ("disabled", "not_applicable", "previous_unknown"):
+            rotation_category["status"] = CAT_NOT_APPLICABLE
+            rotation_category["note"] = (
+                "轮换关闭"
+                if rotation_status == "disabled"
+                else (
+                    "无效果轮换快照"
+                    if rotation_status == "not_applicable"
+                    else "首次运行或上一份指纹未知,不判失败"
+                )
+            )
+        elif rotation_status in ("rotated", "fixed_exempt"):
+            if rotation_category.get("status") == CAT_PASSED:
+                rotation_category["note"] = (
+                    "已避开上一份效果"
+                    if rotation_status == "rotated"
+                    else "开场钩子固定豁免"
+                )
+        else:
+            rotation_category["note"] = f"轮换状态: {rotation_status}"
 
     # 报告汇总:passed = 无任何 error(交付物 + 深度 QA + 类别判定);
     # gate_failed 只看 required 类别(未 required 的类别 failed 仅展示不阻断)。
@@ -418,6 +646,7 @@ def join_before_delivery(state: WorkflowState) -> dict:
         "categories": categories,
         "required_features": resolve_required_features(state),
         "gate_failed": gate_failed,
+        "effect_rotation": rotation_report,
     }
 
     event = "delivery.qa_passed" if report_out["passed"] else "delivery.qa_issues"
@@ -430,6 +659,7 @@ def join_before_delivery(state: WorkflowState) -> dict:
             "issue_count": len(issues),
             "issues": structured[:_EVENT_ISSUE_CAP],
             "categories": _categories_digest(categories),
+            "effect_rotation": _rotation_digest(rotation_report),
             "sha256": qa_report.get("sha256") or {},
             "zh_draft_dir": str(Path(state["draft_path"]).parent) if state.get("draft_path") else None,
             "en_draft_dir": state.get("draft_dir_en_branch"),

@@ -449,14 +449,17 @@ def test_source_inside_archive_root_rejected(env):
     assert "source_invalid" in {i["code"] for i in r["issues"]}
 
 
-def test_unsupported_resource_kind_rejected(env):
+@pytest.mark.parametrize(
+    "kind", ["sticker", "text_bubble", "transition", "video_effect", "filter", "audio_effect"]
+)
+def test_unsupported_resource_kind_rejected(env, kind):
     """第18期仍只归档 flower/animation;其他资源类型须走后续扩展流程。"""
     _write_cache(env["flower_cache"])
     r = archive_resources(
         [
             _candidate(
-                key=f"sticker:{EID}:{MD5}",
-                kind="sticker",
+                key=f"{kind}:{EID}:{MD5}",
+                kind=kind,
             )
         ],
         resource_root=env["resource"],

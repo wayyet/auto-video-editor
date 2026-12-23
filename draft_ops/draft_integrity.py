@@ -859,6 +859,7 @@ REQUIRED_FEATURE_KEYS: tuple[str, ...] = (
 #: 但 v2 分支下在 gate 判定中无条件视为必需(结构不变量,不受配置关闭)。
 CATEGORY_KEYS: tuple[str, ...] = REQUIRED_FEATURE_KEYS + (
     "video_effects",
+    "effect_rotation",
     "covers",
     "srt",
     "draft_integrity",
@@ -878,6 +879,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "stickers": "贴纸",
     "volume_fades": "音量淡入淡出",
     "video_effects": "视频特效",
+    "effect_rotation": "效果轮换",
     "covers": "封面",
     "srt": "英文字幕文件",
     "draft_integrity": "草稿结构",

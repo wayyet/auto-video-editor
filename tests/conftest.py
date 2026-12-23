@@ -120,6 +120,9 @@ def _hermetic_anim_cache(tmp_path_factory: pytest.TempPathFactory, monkeypatch: 
     resource_root = tmp_path_factory.mktemp("jy-resource-archive")
     monkeypatch.setattr("config.AUTO_VIDEO_RESOURCE_ROOT", str(resource_root))
     monkeypatch.setattr("config.AUTO_VIDEO_ARCHIVE_POOL_READY_ANIMATIONS", False, raising=False)
+    # 第18期:跨任务效果轮换默认关闭,避免既有单测访问真实 PostgreSQL 轮换状态表;
+    # 轮换专项用例自行开启并注入 InMemoryEffectRotationStore / 隔离库。
+    monkeypatch.setattr("config.EFFECT_ROTATION_ENABLED", False, raising=False)
     return cache_root
 
 

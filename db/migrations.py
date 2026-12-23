@@ -478,6 +478,43 @@ ALTER TABLE workflow_history_import_batches
 """
 
 # ---------------------------------------------------------------------------
+# 008 — 跨任务效果轮换状态与预留(第18期,2026-12-24)
+# ---------------------------------------------------------------------------
+# state 表记录每个 selection_scope_key 最近一次已提交任务的有效效果指纹与
+# 递增 version;reservations 表记录执行中/已提交/已释放/已过期的预留,
+# 用于并发任务之间互相排除,防止两个并行任务同时选中同一效果。
+_EFFECT_ROTATION_STATE_SQL = """
+CREATE TABLE IF NOT EXISTS workflow_effect_rotation_state (
+    scope_key TEXT PRIMARY KEY,
+    last_committed_thread_id TEXT,
+    last_committed_fingerprint JSONB NOT NULL DEFAULT '{}'::jsonb,
+    version INTEGER NOT NULL DEFAULT 0,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+"""
+
+_EFFECT_ROTATION_RESERVATIONS_SQL = """
+CREATE TABLE IF NOT EXISTS workflow_effect_rotation_reservations (
+    scope_key TEXT NOT NULL
+               REFERENCES workflow_effect_rotation_state(scope_key),
+    thread_id TEXT NOT NULL,
+    reservation_status TEXT NOT NULL DEFAULT 'reserved'
+        CHECK (reservation_status IN ('reserved','committed','released','expired')),
+    reserved_fingerprint JSONB NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    expires_at TIMESTAMPTZ NOT NULL,
+    PRIMARY KEY (scope_key, thread_id)
+);
+"""
+
+_EFFECT_ROTATION_RESERVATIONS_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_effect_rotation_reservations_expires
+    ON workflow_effect_rotation_reservations
+       (scope_key, reservation_status, expires_at);
+"""
+
+# ---------------------------------------------------------------------------
 # 迁移清单
 # ---------------------------------------------------------------------------
 MIGRATIONS: tuple[Migration, ...] = (
@@ -543,6 +580,15 @@ MIGRATIONS: tuple[Migration, ...] = (
         version=7,
         name="add_import_batch_fingerprint",
         statements=(_HISTORY_BATCH_FINGERPRINT_SQL,),
+    ),
+    Migration(
+        version=8,
+        name="create_effect_rotation_tables",
+        statements=(
+            _EFFECT_ROTATION_STATE_SQL,
+            _EFFECT_ROTATION_RESERVATIONS_SQL,
+            _EFFECT_ROTATION_RESERVATIONS_INDEX_SQL,
+        ),
     ),
 )
 

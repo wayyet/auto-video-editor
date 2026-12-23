@@ -73,6 +73,8 @@ class VideoEffectSpec(BaseModel):
     resource_id: str
     name: str = ""
     intensity: float = 50.0
+    #: 第18期:资源版本 md5,用于跨任务轮换身份四元组(旧 spec 可缺省为空)。
+    md5: str = ""
 
 
 class VideoAnimationSpec(BaseModel):
