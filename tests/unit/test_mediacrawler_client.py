@@ -57,9 +57,9 @@ def test_normalize_query_replaces_ascii_commas_and_collapses() -> None:
     assert mc.normalize_query("海上清真寺,旅游攻略") == "海上清真寺 旅游攻略"
     assert mc.normalize_query("a, b ,c") == "a b c"
     assert mc.normalize_query("  多   空格  ") == "多 空格"
-    # 中文逗号(全角)不是 MC 的多关键词分隔符,保留(用转义防源码歧义)
+    # 第19期规范:中文全角逗号同样转成空格分隔(用转义防源码歧义)
     full_width = "夏季\uFF0C防晒"
-    assert mc.normalize_query(full_width) == full_width
+    assert mc.normalize_query(full_width) == "夏季 防晒"
     assert mc.normalize_query(None) == ""  # type: ignore[arg-type]
 
 

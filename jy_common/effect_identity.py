@@ -192,6 +192,25 @@ def extract_generated_fingerprint(spec: Any) -> dict[str, Any]:
     return fp
 
 
+def _referenced_material_ids(draft: Mapping[str, Any]) -> set[str]:
+    """全轨实际引用的 material id 集合(segment.material_id + extra_material_refs)。"""
+    refs: set[str] = set()
+    for track in draft.get("tracks") or []:
+        if not isinstance(track, Mapping):
+            continue
+        for seg in track.get("segments") or []:
+            if not isinstance(seg, Mapping):
+                continue
+            material_id = _norm(seg.get("material_id"))
+            if material_id:
+                refs.add(material_id)
+            for ref in seg.get("extra_material_refs") or []:
+                norm_ref = _norm(ref)
+                if norm_ref:
+                    refs.add(norm_ref)
+    return refs
+
+
 def _text_segment_material_ids(draft: Mapping[str, Any]) -> set[str]:
     """文本轨(排除开场钩子标题)引用的 material id 集合。"""
     refs: set[str] = set()
@@ -217,11 +236,15 @@ def extract_final_draft_fingerprint(draft: Mapping[str, Any] | None) -> dict[str
     materials = draft.get("materials") or {}
     if not isinstance(materials, Mapping):
         return fp
+    referenced_ids = _referenced_material_ids(draft)
 
     # 花字:materials.effects(type=text_effect) 或 category_id=panel-text-flower
+    # 只统计被 segment 实际引用的素材,排除残留 orphan material。
     flowers: list[dict[str, Any]] = []
     for effect in materials.get("effects") or []:
         if not isinstance(effect, Mapping):
+            continue
+        if _norm(effect.get("id")) not in referenced_ids:
             continue
         if str(effect.get("type") or "") != "text_effect" and str(
             effect.get("category_id") or ""
@@ -247,7 +270,7 @@ def extract_final_draft_fingerprint(draft: Mapping[str, Any] | None) -> dict[str
         if not isinstance(group, Mapping):
             continue
         group_id = _norm(group.get("id"))
-        if text_refs and group_id and group_id not in text_refs:
+        if group_id not in text_refs:
             continue
         nested = group.get("animations")
         items: list[Mapping[str, Any]]
@@ -287,6 +310,8 @@ def extract_final_draft_fingerprint(draft: Mapping[str, Any] | None) -> dict[str
         if not isinstance(effect, Mapping):
             continue
         material_id = _norm(effect.get("id"))
+        if material_id not in referenced_ids:
+            continue
         path_eid, path_md5 = _md5_from_path(effect.get("path"), "effect")
         effect_id = _norm(effect.get("effect_id")) or path_eid
         is_hook = material_id.startswith("hook-effect-") or effect_id in _HOOK_EFFECT_IDS

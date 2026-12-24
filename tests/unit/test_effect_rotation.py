@@ -171,6 +171,12 @@ def test_fingerprint_extraction_from_spec_and_draft() -> None:
         },
         "tracks": [
             {
+                "type": "video",
+                "segments": [
+                    {"material_id": "clip-1", "extra_material_refs": ["vfx-0", "hook-effect-1"]},
+                ],
+            },
+            {
                 "type": "text",
                 "segments": [
                     {"material_id": "text-zh-1", "extra_material_refs": ["anim-group-1", "fx-1"]},
@@ -185,15 +191,41 @@ def test_fingerprint_extraction_from_spec_and_draft() -> None:
     }
     final = extract_final_draft_fingerprint(draft)
     assert final[KIND_TEXT_FLOWER][0]["md5"] == "a" * 32
-    assert len(final[KIND_TEXT_FLOWER]) == 2  # 最终草稿口径包含孤儿素材,轮换排除更保守
+    # 只解析有效引用:未被 segment 引用的孤儿花字不计入
+    assert len(final[KIND_TEXT_FLOWER]) == 1
+    assert final[KIND_TEXT_FLOWER][0]["effect_id"] == "7000000000000000001"
     assert final[KIND_TEXT_ANIMATION_INTRO][0]["md5"] == "b" * 32
     assert final[KIND_TEXT_ANIMATION_OUTRO][0]["md5"] == "c" * 32
     # 贴纸动画不被计入文字动画
     assert len(final[KIND_TEXT_ANIMATION_INTRO]) == 1
     assert final[KIND_VIDEO_EFFECTS][0]["md5"] == "d" * 32
     assert final[KIND_OPENING_HOOK_EFFECT][0]["effect_id"] == "4007303"
-    # 空 path 的孤儿花字 md5 缺失显式标记
-    assert final[KIND_TEXT_FLOWER][1]["md5_missing"] is True
+    # 未被引用的孤儿 video_effect 不计入(此处仅 hook 被引用,正常 vfx 已引用)
+    assert len(final[KIND_VIDEO_EFFECTS]) == 1
+    # 缺失 md5 的显式标记
+    no_md5 = extract_final_draft_fingerprint(
+        {
+            "materials": {
+                "effects": [
+                    {
+                        "id": "fx-1",
+                        "type": "text_effect",
+                        "effect_id": "7000000000000000002",
+                        "resource_id": "7000000000000000002",
+                        "name": "无md5花字",
+                        "path": "",
+                    }
+                ]
+            },
+            "tracks": [
+                {
+                    "type": "text",
+                    "segments": [{"material_id": "t1", "extra_material_refs": ["fx-1"]}],
+                }
+            ],
+        }
+    )
+    assert no_md5[KIND_TEXT_FLOWER][0]["md5_missing"] is True
 
 
 # ---------------------------------------------------------------------------
@@ -783,7 +815,7 @@ def test_join_rotation_report_detects_collision_and_degradation(tmp_path: Path) 
     }
     state = {"draft_path": str(tmp_path / "draft_content.json")}
     report = _evaluate_effect_rotation(state, draft, None)
-    assert report["status"] == "no_alternative"
+    assert report["status"] == "collision"
     assert report["metrics"]["text_flower_applied_count"] == 1
     assert report["metrics"]["text_flower_unique_identity_count"] == 1
     assert report["metrics"]["previous_flower_collision"] == 1

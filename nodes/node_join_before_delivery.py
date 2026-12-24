@@ -432,6 +432,9 @@ def _evaluate_effect_rotation(
         status = "previous_unknown"
     else:
         status = "rotated"
+    # 与上一份有效草稿存在重复引用时,状态明确标为 collision(监控可区分)
+    if collision_keys and status not in ("state_store_unavailable", "commit_failed"):
+        status = "collision"
 
     issue_details: list[str] = []
     if status == "state_store_unavailable":
@@ -673,6 +676,9 @@ def join_before_delivery(state: WorkflowState) -> dict:
     ]
     if gate_failed:
         status_tags.append("delivery_qa_gate_failed")
+    rotation_status = rotation_report.get("status")
+    if rotation_status and rotation_status not in ("disabled", "not_applicable"):
+        status_tags.append(f"delivery_qa_effect_rotation:{rotation_status}")
     return {
         "join_qa_report": report_out,
         "error_log": new_errors,

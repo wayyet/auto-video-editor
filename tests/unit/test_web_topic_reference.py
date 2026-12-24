@@ -247,8 +247,8 @@ def test_build_query_manual_only_returns_it_verbatim() -> None:
 
 def test_build_query_uses_overall_first_sentence(tmp_path: Path) -> None:
     state = _understanding_state("夏季户外徒步，强日照。人物长时间运动。", tmp_path)
-    # 2026-11-19 真机事故修订:句尾句号不进入检索词
-    assert build_web_topic_query(state) == "夏季户外徒步，强日照"
+    # 第19期规范:关键词空格分隔,禁逗号/顿号/句号
+    assert build_web_topic_query(state) == "夏季户外徒步 强日照"
 
 
 def test_build_query_falls_back_to_head_without_sentence_end(tmp_path: Path) -> None:
@@ -258,7 +258,7 @@ def test_build_query_falls_back_to_head_without_sentence_end(tmp_path: Path) -> 
 
 def test_build_query_uses_group_themes(tmp_path: Path) -> None:
     state = _groups_state("户外防晒", "补水", tmp_path=tmp_path)
-    assert build_web_topic_query(state) == "户外防晒、补水"
+    assert build_web_topic_query(state) == "户外防晒 补水"
 
 
 def test_build_query_combines_manual_overall_themes_in_order(tmp_path: Path) -> None:
@@ -268,7 +268,7 @@ def test_build_query_combines_manual_overall_themes_in_order(tmp_path: Path) -> 
         **_understanding_state("夏季户外徒步，强日照。", tmp_path),
         **_groups_state("补水", tmp_path=tmp_path),
     }
-    assert build_web_topic_query(state) == "夏季防晒、夏季户外徒步，强日照。、补水"
+    assert build_web_topic_query(state) == "夏季防晒 夏季户外徒步 强日照 补水"
 
 
 def test_build_query_deduplicates_identical_parts(tmp_path: Path) -> None:
@@ -276,7 +276,7 @@ def test_build_query_deduplicates_identical_parts(tmp_path: Path) -> None:
         "storyline_targets": {"query": "户外防晒"},
         **_groups_state("户外防晒", "补水", tmp_path=tmp_path),
     }
-    assert build_web_topic_query(state) == "户外防晒、补水"
+    assert build_web_topic_query(state) == "户外防晒 补水"
 
 
 def test_build_query_survives_garbage_inputs(tmp_path: Path) -> None:
@@ -302,18 +302,21 @@ def test_build_query_skips_non_dict_group_entries(tmp_path: Path) -> None:
 
 
 def test_build_query_truncates_long_parts_and_total(tmp_path: Path) -> None:
+    import config
+
     state = {
         "storyline_targets": {"query": "长" * 500},
         **_understanding_state("概" * 500, tmp_path),
         **_groups_state("主" * 500, "乙" * 200, "丙" * 200, tmp_path=tmp_path),
     }
     query = build_web_topic_query(state)
-    assert len(query) == WEB_TOPIC_QUERY_TOTAL_MAX_CHARS
+    assert len(query) == config.STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS
+    assert len(query) <= WEB_TOPIC_QUERY_TOTAL_MAX_CHARS
     assert query.startswith("长" * WEB_TOPIC_QUERY_PART_MAX_CHARS)
 
 
 def test_build_query_theme_limit_is_capped(tmp_path: Path) -> None:
     state = _groups_state(*[f"主题{i}" for i in range(10)], tmp_path=tmp_path)
-    assert build_web_topic_query(state) == "、".join(
+    assert build_web_topic_query(state) == " ".join(
         f"主题{i}" for i in range(WEB_TOPIC_QUERY_THEME_LIMIT)
     )

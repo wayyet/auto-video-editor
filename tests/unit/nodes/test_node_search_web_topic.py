@@ -112,7 +112,7 @@ def test_node_builds_query_from_artifacts_when_manual_query_missing(
         )
     )
 
-    assert captured["query"] == "夏季户外徒步，强日照。、户外防晒"
+    assert captured["query"] == "夏季户外徒步 强日照 户外防晒"
     assert captured["max_results"] == 10
     # 审查修订版 §8.2-1/2/3:provider/proxy/debug 均来自配置(不再写死 DDG)
     assert captured["provider"] == "google_html"
@@ -245,7 +245,7 @@ def test_node_query_manual_query_still_beats_directives(
             },
         )
     )
-    assert captured["query"] == "手动检索词、海上清真寺旅游攻略"
+    assert captured["query"] == "手动检索词 海上清真寺旅游攻略"
 
 
 # ---------------------------------------------------------------------------
@@ -664,7 +664,7 @@ def test_node_query_strips_trailing_period_from_overall_sentence(
         _state(tmp_path, storyline_understanding_artifact=str(understanding))
     )
 
-    assert captured["query"] == "素材记录了一次阴天参访清真寺的过程"
+    assert captured["query"] == "阴天参访清真寺"
 
 
 # ---------------------------------------------------------------------------

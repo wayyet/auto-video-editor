@@ -460,9 +460,15 @@ _ZH_FULL = (
     "马来西亚马六甲海上清真寺旅游攻略、开放时间、参观注意事项、适合拍摄亮点、"
     "这段素材记录了一次阴天里对海畔白色清真寺的探访过程。、海上景观"
 )
-_ZH_CONVERGED = "马来西亚马六甲海上清真寺旅游攻略、开放时间、参观注意事项"
+_ZH_CONVERGED = (
+    "马来西亚马六甲海上清真寺旅游攻略 开放时间 参观注意事项 适合拍摄亮点 "
+    "阴天里对海畔白色清真寺的探访 海上景观"
+)
 _ZH_CORE = "马来西亚马六甲海上清真寺旅游攻略"
-_EN_CONVERGED = "Malacca Floating Mosque travel guide, opening hours, visiting notes"
+_EN_CONVERGED = (
+    "Malacca Floating Mosque travel guide opening hours visiting notes "
+    "scenic highlights cloudy visit mosque sea views"
+)
 _EN_CORE = "Malacca Floating Mosque travel guide"
 
 
@@ -526,17 +532,19 @@ def test_converge_keeps_simple_query_and_never_returns_empty_for_nonempty() -> N
     assert converge_query_zh("夏季防晒") == "夏季防晒"
     assert converge_query_zh("portable power station review") == "portable power station review"
     assert converge_query_zh("") == ""
-    # 全部是描述段:退回原词截断,不得返回空串(否则节点会误判为无可检索输入)
+    # 描述段提取真实主题词,不整段保留长句、也不返回空串
     only_desc = "这段素材记录了一次探访"
-    assert converge_query_zh(only_desc) == only_desc
-    assert core_query_zh(only_desc) == ""
+    assert converge_query_zh(only_desc) == "探访"
+    assert core_query_zh(only_desc) == "探访"
 
 
 def test_converge_total_length_capped() -> None:
+    import config
+
     long_seg = "甲" * 50
     out = converge_query_zh(f"{long_seg}、{long_seg}、{long_seg}")
-    assert out == long_seg, "第二段会让总长超过上限,应只保留第一段"
-    assert len(converge_query_zh("乙" * 200)) == 60
+    assert len(out) == 50 + 1 + 50, "90 字仍在关键词预算内,保留前两段"
+    assert len(converge_query_zh("乙" * 200)) == config.STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS
 
 
 def test_node_en_translates_converged_query_not_full_sentence(tmp_path, monkeypatch) -> None:
@@ -556,7 +564,7 @@ def test_node_en_translates_converged_query_not_full_sentence(tmp_path, monkeypa
     assert [c["query"] for c in calls] == [_EN_CONVERGED]
     doc = _read_artifact(tmp_path)
     assert doc["status"] == "ok"
-    assert doc["query_translation"]["query_zh"] == _ZH_FULL, "审计保留原始中文词"
+    assert doc["query_translation"]["query_zh"] == _ZH_CONVERGED, "审计保留规范提炼后的中文词"
     assert doc["query_translation"]["query_zh_converged"] == _ZH_CONVERGED
 
 

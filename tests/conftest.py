@@ -24,6 +24,11 @@ os.environ.setdefault("JY_DRAFT_PUBLISH_ENABLED", "0")
 # ``config.HISTORY_CATALOG_ENABLED = True``。
 os.environ.setdefault("HISTORY_CATALOG_ENABLED", "0")
 
+# 第18期:跨任务效果轮换在测试进程及其子进程中默认关闭 —— 否则子进程用例
+# (如跨 PYTHONHASHSEED 稳定性)会按 config 默认值访问真实 PostgreSQL 轮换表。
+# 轮换专项用例显式 monkeypatch config.EFFECT_ROTATION_ENABLED=True。
+os.environ.setdefault("EFFECT_ROTATION_ENABLED", "0")
+
 # 第十四期:登录人工关卡生产默认 required(计划 §6),但测试进程绝不能启动
 # 真实 supervisor / 拉起浏览器握手 —— 任何走全图的回归用例都会在 login_gate
 # 节点卡死。测试统一隔离为 off(等价于第13期旧路径:节点 no-op、搜索节点自预检)。

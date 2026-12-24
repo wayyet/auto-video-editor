@@ -234,7 +234,11 @@ def _pick_text_animation_pool(
             audit["selected_index"] = (start + offset) % len(rows)
             audit["fallback_offset"] = offset
             if rotation_active:
-                audit["rotation_status"] = "rotated"
+                audit["rotation_status"] = (
+                    "rotated"
+                    if (excluded or previous_known is not False)
+                    else "previous_unknown"
+                )
                 audit["collision_avoided"] = bool(excluded)
             return candidate, audit
         if rotation_active and excluded:
@@ -1165,8 +1169,8 @@ def inject_text_fx(state: WorkflowState, config: Optional[RunnableConfig] = None
             "error_log": [f"[node_10] {exc},跳过字幕动画注入"],
             "status_log": status_log,
         }
+    rotation_context = None
     try:
-        rotation_context = None
         snapshot_dir = Path(raw_draft_path).parent
         if effect_rotation.rotation_enabled():
             rotation_context = effect_rotation.begin_rotation(job_id, state)
@@ -1181,6 +1185,10 @@ def inject_text_fx(state: WorkflowState, config: Optional[RunnableConfig] = None
             snapshot_dir=snapshot_dir if rotation_context is not None else None,
         )
     except BuildSpecLoadError as exc:
+        if rotation_context is not None:
+            effect_rotation.release_rotation(
+                rotation_context, reason=f"node_10_failed:{exc.status}"
+            )
         status_log = list(state.get("status_log", []) or [])
         status_log.append(f"node_10_inject_text_fx_failed:{exc.status}")
         return {
@@ -1189,6 +1197,10 @@ def inject_text_fx(state: WorkflowState, config: Optional[RunnableConfig] = None
                 f"[node_10] 文本装饰计划未写入({exc.status}): {exc.detail or exc}"
             ],
         }
+    except Exception:
+        if rotation_context is not None:
+            effect_rotation.release_rotation(rotation_context, reason="node_10_exception")
+        raise
     return {"status_log": log}
 
 
@@ -1233,8 +1245,8 @@ def inject_text_fx_en(state: WorkflowState, config: Optional[RunnableConfig] = N
             "job_id_unresolved",
             f"[node_10b] {exc},跳过英文字幕动画注入(降级,不伪装成功)",
         )
+    rotation_context = None
     try:
-        rotation_context = None
         snapshot_dir = None
         if effect_rotation.rotation_enabled():
             rotation_context = effect_rotation.begin_rotation(job_id, state)
@@ -1253,10 +1265,18 @@ def inject_text_fx_en(state: WorkflowState, config: Optional[RunnableConfig] = N
             snapshot_dir=snapshot_dir,
         )
     except BuildSpecLoadError as exc:
+        if rotation_context is not None:
+            effect_rotation.release_rotation(
+                rotation_context, reason=f"node_10b_failed:{exc.status}"
+            )
         return _en_skipped_delta(
             exc.status,
             f"[node_10b] 文本装饰计划未写入({exc.status}): {exc.detail or exc}",
         )
+    except Exception:
+        if rotation_context is not None:
+            effect_rotation.release_rotation(rotation_context, reason="node_10b_exception")
+        raise
     return {
         "status_log": [
             *log,

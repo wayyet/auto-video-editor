@@ -34,17 +34,39 @@ from jy_common.cache_manifest import (
     build_cache_manifest_safe,
     validate_cache_identity,
 )
+from jy_common.jianying_resource_specs import (
+    ENABLED_RESOURCE_KINDS,
+    RESOURCE_SPECS,
+    ResourceSpecError,
+    get_resource_spec,
+)
 
+# 第19期:journal 仍沿用 1.0(恢复逻辑不依赖 schema_version);registry 升级到 2.0
+# (保留 v1 读取兼容 + 类型化 identity/archive/verification 字段)。
 SCHEMA_VERSION = "1.0"
-KIND_SUBDIRS: dict[str, str] = {"flower": "artistEffect", "animation": "effect"}
+JOURNAL_SCHEMA_VERSION = "1.0"
+LEGACY_REGISTRY_SCHEMA_VERSION = "1.0"
+REGISTRY_SCHEMA_VERSION = "2.0"
+SUPPORTED_REGISTRY_SCHEMA_VERSIONS = (
+    LEGACY_REGISTRY_SCHEMA_VERSION,
+    REGISTRY_SCHEMA_VERSION,
+)
+# 兼容旧导出:仅包含已启用且有实证的 kind(当前 flower/animation)
+KIND_SUBDIRS: dict[str, str] = {
+    kind: RESOURCE_SPECS[kind].archive_subdir
+    for kind in ENABLED_RESOURCE_KINDS
+    if RESOURCE_SPECS[kind].archive_subdir
+}
 REGISTRY_FILENAME = "resource_registry.json"
 MARKDOWN_FILENAME = "resource_registry.md"
 STAGING_DIRNAME = ".staging"
 TRANSACTIONS_DIRNAME = ".transactions"
+MIGRATIONS_DIRNAME = ".migrations"
 LOCK_FILENAME = ".sync.lock"
 
 PROJECT_RELATIVE_PREFIX = "resource"
 _REGISTRY_KEY_RE = re.compile(r"^(flower|animation):[A-Za-z0-9_-]+:[0-9a-f]{32}$")
+_GENERIC_KEY_RE = re.compile(r"^[a-z_]+:[A-Za-z0-9_.:-]+$")
 _SAFE_RELATIVE_RE = re.compile(r"^[A-Za-z0-9_./-]+$")
 _FORBIDDEN_KEYS = frozenset(
     {"source_cache_path", "subtitle_texts", "text_preview", "cache_root_abs"}
@@ -98,6 +120,10 @@ _ISSUE_MESSAGES: dict[str, str] = {
     "archive_target_unregistered_adopted": (
         "项目归档目录已存在且与客户端缓存摘要一致，已补登记注册表"
     ),
+    "resource_kind_not_enabled": "资源类型尚未通过实机证据验证，未启用归档",
+    "resource_kind_unknown": "资源类型未注册，已拒绝归档",
+    "registry_migration_failed": "资源注册表迁移失败，已恢复原注册表",
+    "registry_migration_blocked": "存在未完成的归档事务或不可迁移状态，已中止注册表迁移",
 }
 
 # 第18期阶段3:所有 issue code 的结构化分类(severity / blocks_completion / source_scope)。
@@ -315,6 +341,26 @@ _ISSUE_METADATA: dict[str, dict[str, Any]] = {
         "blocks_completion": False,
         "source_scope": "resource",
     },
+    "resource_kind_not_enabled": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "resource_kind_unknown": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "resource",
+    },
+    "registry_migration_failed": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "transaction",
+    },
+    "registry_migration_blocked": {
+        "severity": "error",
+        "blocks_completion": True,
+        "source_scope": "transaction",
+    },
 }
 
 
@@ -381,6 +427,44 @@ def _sha256_file(path: Path) -> str:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+class _KindCounts(dict):
+    """归档计数包装:在原有汇总计数的同时按 kind 累积 ``by_kind`` 明细。"""
+
+    def __init__(self, initial: dict[str, int]) -> None:
+        super().__init__(initial)
+        self.active_kind: str = ""
+        self.by_kind: dict[str, dict[str, int]] = {}
+
+    def _bucket(self, kind: str) -> dict[str, int]:
+        return self.by_kind.setdefault(
+            kind, {k: 0 for k in ("candidate", *self.keys())}
+        )
+
+    def track_candidate(self, kind: str) -> None:
+        self.active_kind = str(kind or "")
+        self._bucket(self.active_kind)["candidate"] += 1
+
+    def focus_kind(self, kind: str) -> None:
+        self.active_kind = str(kind or "")
+        self._bucket(self.active_kind)
+
+    def clear_focus(self) -> None:
+        self.active_kind = ""
+
+    def __setitem__(self, key: str, value: Any) -> None:
+        old = dict.get(self, key, 0)
+        super().__setitem__(key, value)
+        if not self.active_kind:
+            return
+        try:
+            delta = int(value) - int(old)
+        except (TypeError, ValueError):
+            return
+        if delta:
+            bucket = self._bucket(self.active_kind)
+            bucket[key] = int(bucket.get(key, 0)) + delta
 
 
 def _issue(code: str, *, kind: str = "", effect_id: str = "", md5: str = "") -> dict[str, Any]:
@@ -634,11 +718,117 @@ def _validate_forbidden_fields(value: Any, path: str = "$") -> None:
             _validate_forbidden_fields(child, f"{path}[{idx}]")
 
 
+def _registry_subdir_for(kind: str) -> str | None:
+    spec = get_resource_spec(kind)
+    if spec is None or not spec.enabled or not spec.archive_subdir:
+        return None
+    return spec.archive_subdir
+
+
+def _valid_registry_key(kind: str, key: Any) -> bool:
+    if not isinstance(key, str) or not key:
+        return False
+    if kind in KIND_SUBDIRS:
+        return bool(_REGISTRY_KEY_RE.fullmatch(key))
+    spec = get_resource_spec(kind)
+    if spec is None or not spec.enabled:
+        return False
+    return bool(
+        key.startswith(f"{kind}:")
+        and len(key) > len(kind) + 1
+        and _GENERIC_KEY_RE.fullmatch(key)
+    )
+
+
+def _upgrade_entry_to_v2(entry: dict[str, Any]) -> dict[str, Any]:
+    """为条目补齐 v2 类型化字段(identity/archive/verification/client_version)。
+
+    对已启用的旧 kind(flower/animation)始终以顶层兼容字段为准同步类型化视图,
+    保证既有 v1 消费者改写顶层字段后写回仍保持一致。
+    """
+    out = copy.deepcopy(entry)
+    kind = str(out.get("kind") or "")
+    subdir = _registry_subdir_for(kind)
+    if kind in KIND_SUBDIRS and subdir:
+        out["identity"] = {
+            "scheme": "effect_id_resource_id_md5",
+            "effect_id": str(out.get("effect_id") or ""),
+            "resource_id": str(out.get("resource_id") or ""),
+            "md5": str(out.get("md5") or "").lower(),
+        }
+        out["archive"] = {
+            "path": str(out.get("path") or ""),
+            "manifest_sha256": str(out.get("cache_manifest_sha256") or ""),
+            "file_count": int(out.get("file_count") or 0),
+            "total_size": int(out.get("total_size") or 0),
+        }
+        gui_status = str(out.get("gui_verified") or "unknown")
+        out["verification"] = {
+            "structure": "verified",
+            "cache": "verified",
+            "license": "unknown",
+            "gui": gui_status,
+        }
+    else:
+        if not isinstance(out.get("identity"), dict):
+            out["identity"] = {}
+        if not isinstance(out.get("archive"), dict):
+            out["archive"] = {}
+        if not isinstance(out.get("verification"), dict):
+            out["verification"] = {}
+    out.setdefault("client_version", "unknown")
+    return out
+
+
+def _validate_typed_entry_fields(entry: dict[str, Any], kind: str) -> None:
+    subdir = _registry_subdir_for(kind)
+    if subdir is None:
+        raise RegistryCorruptError("注册表资源 kind 非法")
+    identity = entry.get("identity")
+    archive_meta = entry.get("archive")
+    verification = entry.get("verification")
+    if not isinstance(identity, dict) or not identity:
+        raise RegistryCorruptError("注册表资源 identity 必须是非空对象")
+    if not isinstance(archive_meta, dict):
+        raise RegistryCorruptError("注册表资源 archive 必须为对象")
+    if not isinstance(verification, dict):
+        raise RegistryCorruptError("注册表资源 verification 必须为对象")
+    for status_key in ("structure", "cache", "license", "gui"):
+        if verification.get(status_key) not in (
+            "verified",
+            "pending",
+            "unknown",
+            "rejected",
+            "unsupported",
+        ):
+            raise RegistryCorruptError(f"注册表资源 verification.{status_key} 非法")
+    path = archive_meta.get("path")
+    if not isinstance(path, str) or not path.startswith(
+        f"{PROJECT_RELATIVE_PREFIX}/{subdir}/"
+    ):
+        raise RegistryCorruptError("注册表资源 archive.path 非项目相对规范路径")
+    if not _SAFE_RELATIVE_RE.fullmatch(path) or ".." in Path(path).parts:
+        raise RegistryCorruptError("注册表资源 archive.path 非安全相对路径")
+    sha = archive_meta.get("manifest_sha256")
+    if not isinstance(sha, str) or not re.fullmatch(r"[0-9a-f]{64}", sha):
+        raise RegistryCorruptError("注册表资源 archive.manifest_sha256 非法")
+    file_count = archive_meta.get("file_count")
+    if not isinstance(file_count, int) or isinstance(file_count, bool) or file_count < 0:
+        raise RegistryCorruptError("注册表资源 archive.file_count 非法")
+    assoc = entry.get("associations")
+    if not isinstance(assoc, dict):
+        raise RegistryCorruptError("注册表 associations 必须为对象")
+    for field in ("tasks", "drafts", "material_ids", "subtitle_ids"):
+        if not isinstance(assoc.get(field, []), list):
+            raise RegistryCorruptError("注册表 associations 字段必须为数组")
+
+
 def validate_registry_document(doc: Any) -> dict[str, Any]:
     if not isinstance(doc, dict):
         raise RegistryCorruptError("注册表根必须为 JSON 对象")
     _validate_forbidden_fields(doc)
-    if doc.get("schema_version") != SCHEMA_VERSION:
+    schema_version = doc.get("schema_version")
+    if schema_version not in SUPPORTED_REGISTRY_SCHEMA_VERSIONS:
         raise RegistryCorruptError("注册表 schema_version 不受支持")
     resources = doc.get("resources")
     if not isinstance(resources, list):
@@ -648,14 +838,45 @@ def validate_registry_document(doc: Any) -> dict[str, Any]:
         if not isinstance(entry, dict):
             raise RegistryCorruptError("注册表资源条目必须为对象")
         key = entry.get("key")
-        if not isinstance(key, str) or not _REGISTRY_KEY_RE.fullmatch(key):
+        kind = entry.get("kind")
+        if not isinstance(kind, str) or not kind:
+            raise RegistryCorruptError("注册表资源 kind 非法")
+        if _registry_subdir_for(kind) is None:
+            raise RegistryCorruptError("注册表资源 kind 非法")
+        if not _valid_registry_key(kind, key):
             raise RegistryCorruptError("注册表资源 key 非法")
         if key in seen_keys:
             raise RegistryCorruptError("注册表存在重复 key")
         seen_keys.add(key)
-        kind = entry.get("kind")
-        if kind not in KIND_SUBDIRS:
-            raise RegistryCorruptError("注册表资源 kind 非法")
+        if schema_version == REGISTRY_SCHEMA_VERSION:
+            _validate_typed_entry_fields(entry, kind)
+            # 旧 kind 兼容字段仍必须存在且与类型化字段一致
+            if kind in KIND_SUBDIRS:
+                for field in ("effect_id", "md5", "resource_id", "cache_manifest_sha256", "path"):
+                    if not isinstance(entry.get(field), str) or not entry[field]:
+                        raise RegistryCorruptError(f"注册表资源缺字段: {field}")
+                identity = validate_cache_identity(entry.get("effect_id"), entry.get("md5"))
+                if identity is None:
+                    raise RegistryCorruptError("注册表资源 effect_id/md5 非法")
+                expected_prefix = (
+                    f"{PROJECT_RELATIVE_PREFIX}/{_registry_subdir_for(kind)}/"
+                    f"{identity[0]}/{identity[1]}"
+                )
+                if entry.get("path") != expected_prefix:
+                    raise RegistryCorruptError("注册表资源 path 非项目相对规范路径")
+                archive_meta = entry.get("archive") or {}
+                if archive_meta.get("path") != entry.get("path"):
+                    raise RegistryCorruptError("注册表资源 archive.path 与 path 不一致")
+                if archive_meta.get("manifest_sha256") != entry.get("cache_manifest_sha256"):
+                    raise RegistryCorruptError("注册表资源 archive.manifest_sha256 不一致")
+                if entry.get("gui_verified") not in ("unknown", "verified", "rejected"):
+                    raise RegistryCorruptError("注册表 gui_verified 非法")
+                if (entry.get("verification") or {}).get("gui") != entry.get("gui_verified"):
+                    raise RegistryCorruptError("注册表资源 verification.gui 不一致")
+            continue
+        # schema v1:旧格式严格校验
+        if not isinstance(key, str) or not _REGISTRY_KEY_RE.fullmatch(key):
+            raise RegistryCorruptError("注册表资源 key 非法")
         for field in ("effect_id", "md5", "resource_id", "cache_manifest_sha256", "path"):
             if not isinstance(entry.get(field), str) or not entry[field]:
                 raise RegistryCorruptError(f"注册表资源缺字段: {field}")
@@ -663,7 +884,8 @@ def validate_registry_document(doc: Any) -> dict[str, Any]:
         if identity is None:
             raise RegistryCorruptError("注册表资源 effect_id/md5 非法")
         expected_prefix = (
-            f"{PROJECT_RELATIVE_PREFIX}/{KIND_SUBDIRS[kind]}/{identity[0]}/{identity[1]}"
+            f"{PROJECT_RELATIVE_PREFIX}/{_registry_subdir_for(kind)}/"
+            f"{identity[0]}/{identity[1]}"
         )
         if entry.get("path") != expected_prefix:
             raise RegistryCorruptError("注册表资源 path 非项目相对规范路径")
@@ -678,8 +900,25 @@ def validate_registry_document(doc: Any) -> dict[str, Any]:
     return doc
 
 
+def _normalize_registry_document(doc: dict[str, Any]) -> dict[str, Any]:
+    """统一为内存 v2 视图(resources 保留旧字段,并补齐类型化字段)。"""
+    resources = [
+        _upgrade_entry_to_v2(entry)
+        for entry in (doc.get("resources") or [])
+        if isinstance(entry, dict)
+    ]
+    return {
+        "schema_version": REGISTRY_SCHEMA_VERSION,
+        "updated_at": str(doc.get("updated_at") or _now_iso()),
+        "resources": resources,
+    }
+
+
 def load_registry(resource_root: str | Path | None = None) -> tuple[dict[str, Any], bool]:
     """读取并校验注册表;损坏/不可解析 fail-closed(不覆盖旧文件)。
+
+    同时兼容 v1 / v2 磁盘格式,返回统一的内存 v2 视图(``resources`` 字段保留
+    全部既有兼容字段,便于现有读取方无感迁移)。
 
     Returns:
         ``(registry_doc, file_exists)``;文件缺失返回空注册表(允许首次初始化)。
@@ -688,7 +927,7 @@ def load_registry(resource_root: str | Path | None = None) -> tuple[dict[str, An
     path = _registry_file(root)
     if not path.exists():
         return {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": REGISTRY_SCHEMA_VERSION,
             "updated_at": _now_iso(),
             "resources": [],
         }, False
@@ -697,16 +936,20 @@ def load_registry(resource_root: str | Path | None = None) -> tuple[dict[str, An
         doc = json.loads(raw)
     except (OSError, ValueError, RecursionError) as exc:
         raise RegistryCorruptError() from exc
-    return validate_registry_document(doc), True
+    validated = validate_registry_document(doc)
+    return _normalize_registry_document(validated), True
 
 
 def registry_bytes(doc: dict[str, Any]) -> bytes:
+    resources = [
+        _upgrade_entry_to_v2(entry)
+        for entry in (doc.get("resources") or [])
+        if isinstance(entry, dict)
+    ]
     ordered = {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": REGISTRY_SCHEMA_VERSION,
         "updated_at": str(doc.get("updated_at") or _now_iso()),
-        "resources": sorted(
-            list(doc.get("resources") or []), key=lambda r: str(r.get("key") or "")
-        ),
+        "resources": sorted(resources, key=lambda r: str(r.get("key") or "")),
     }
     return (json.dumps(ordered, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
 
@@ -811,16 +1054,20 @@ def _merge_associations(
 
 
 def _project_relative_path(kind: str, effect_id: str, md5: str) -> str:
-    return f"{PROJECT_RELATIVE_PREFIX}/{KIND_SUBDIRS[kind]}/{effect_id}/{md5}"
+    subdir = _registry_subdir_for(kind)
+    if subdir is None:
+        raise ResourceSpecError("resource_kind_not_enabled", "资源类型未启用归档")
+    return f"{PROJECT_RELATIVE_PREFIX}/{subdir}/{effect_id}/{md5}"
 
 
 def _manifest_at_target(root: Path, entry: dict[str, Any]) -> dict[str, Any] | None:
     kind = str(entry.get("kind") or "")
-    if kind not in KIND_SUBDIRS:
+    subdir = _registry_subdir_for(kind)
+    if subdir is None:
         return None
     try:
         return build_cache_manifest_safe(
-            root / KIND_SUBDIRS[kind],
+            root / subdir,
             str(entry.get("effect_id") or ""),
             str(entry.get("md5") or ""),
             verify_stable=False,
@@ -875,11 +1122,12 @@ def _build_entry_from_candidate(
             "source_evidence": evidence,
             "association_status": assoc_status,
             "gui_verified": "unknown",
+            "client_version": "unknown",
             "created_at": now,
             "updated_at": now,
             "last_seen_at": now,
         }
-        return entry
+        return _upgrade_entry_to_v2(entry)
     entry = copy.deepcopy(existing)
     old_names = {str(entry.get("name") or "")} | {
         str(n) for n in entry.get("name_aliases") or []
@@ -905,7 +1153,7 @@ def _build_entry_from_candidate(
     entry["association_status"] = assoc_status
     entry["gui_verified"] = str(entry.get("gui_verified") or "unknown")
     entry["last_seen_at"] = now
-    return entry
+    return _upgrade_entry_to_v2(entry)
 
 
 def _entry_meta_changed(existing: dict[str, Any], updated: dict[str, Any]) -> bool:
@@ -1226,9 +1474,12 @@ def _inspect_archive_target(
     ``problem`` 为空字符串表示目标目录存在且 manifest 可读;``"missing"`` 表示
     目标目录不存在或为空;其余为安全扫描错误码(链接/重解析点/越界等)。
     """
+    subdir = _registry_subdir_for(kind)
+    if subdir is None:
+        return None, "archive_target_corrupt"
     try:
         manifest = build_cache_manifest_safe(
-            root / KIND_SUBDIRS[kind], effect_id, md5, verify_stable=False, strict_md5=True
+            root / subdir, effect_id, md5, verify_stable=False, strict_md5=True
         )
     except CacheManifestSecurityError as exc:
         return None, (
@@ -1335,20 +1586,22 @@ def archive_resources(
         changed_keys: set[str] = set()
 
         issues: list[dict[str, Any]] = list(extra_issues)
-        counts = {
-            "added": 0,
-            "updated": 0,
-            "unchanged": 0,
-            "skipped": 0,
-            "failed": 0,
-            "source_ready": 0,
-            "source_missing": 0,
-            "invalid_identity": 0,
-            "identity_conflict": 0,
-            "copy_failed": 0,
-            "archive_only": 0,
-            "repaired": 0,
-        }
+        counts = _KindCounts(
+            {
+                "added": 0,
+                "updated": 0,
+                "unchanged": 0,
+                "skipped": 0,
+                "failed": 0,
+                "source_ready": 0,
+                "source_missing": 0,
+                "invalid_identity": 0,
+                "identity_conflict": 0,
+                "copy_failed": 0,
+                "archive_only": 0,
+                "repaired": 0,
+            }
+        )
 
         def _result_payload(registry_sha: str, proj_status: str) -> dict[str, Any]:
             deduped_issues = _dedupe_issues(issues)
@@ -1391,6 +1644,10 @@ def archive_resources(
                     "repaired": counts["repaired"],
                 },
                 **counts,
+                "by_kind": {
+                    kind: dict(bucket)
+                    for kind, bucket in sorted(counts.by_kind.items())
+                },
                 "issues": deduped_issues,
                 "registry_version": registry_sha,
                 "projection_status": proj_status,
@@ -1412,23 +1669,54 @@ def archive_resources(
         pending_outcome: list[tuple[str, str]] = []  # (entry key, action)
         _progress("prepare", 30)
 
-        flower_cache = (
-            flower_cache_root
-            if flower_cache_root is not None
-            else str(getattr(config, "JIANYING_ARTIST_EFFECT_CACHE_ROOT", "") or "")
-        )
-        animation_cache = (
-            animation_cache_root
-            if animation_cache_root is not None
-            else str(getattr(config, "JIANYING_CACHE_ROOT", "") or "")
-        )
+        # 第19期:按 ResourceSpec 显式构建客户端缓存根映射,不存在跨 kind 默认回退。
+        cache_root_overrides: dict[str, str | Path | None] = {
+            "flower": flower_cache_root,
+            "animation": animation_cache_root,
+        }
+        cache_roots: dict[str, str] = {}
+        for enabled_kind in ENABLED_RESOURCE_KINDS:
+            spec = RESOURCE_SPECS[enabled_kind]
+            override = cache_root_overrides.get(enabled_kind)
+            if override is not None:
+                cache_roots[enabled_kind] = str(override)
+            elif spec.legacy_cache_config_attr:
+                cache_roots[enabled_kind] = str(
+                    getattr(config, spec.legacy_cache_config_attr, "") or ""
+                )
 
         for cand in ordered_candidates:
             kind = str(cand.get("kind") or "")
+            counts.track_candidate(kind)
             effect_id = str(cand.get("effect_id") or "")
             md5 = str(cand.get("md5") or "").lower()
             key = str(cand.get("key") or "")
             resource_id = str(cand.get("resource_id") or "")
+            spec = get_resource_spec(kind)
+            if spec is None:
+                # 未注册 kind:保留 invalid_identity 兼容契约,并记录明确 code
+                counts["invalid_identity"] += 1
+                counts["failed"] += 1
+                issues.append(
+                    _issue("invalid_identity", kind=kind, effect_id=effect_id, md5=md5)
+                )
+                issues.append(
+                    _issue("resource_kind_unknown", kind=kind, effect_id=effect_id, md5=md5)
+                )
+                continue
+            if not spec.enabled or not spec.archive_subdir:
+                # 未完成实机证据验证的 kind 失败关闭,不得写入任何归档目录
+                counts["invalid_identity"] += 1
+                counts["failed"] += 1
+                issues.append(
+                    _issue("invalid_identity", kind=kind, effect_id=effect_id, md5=md5)
+                )
+                issues.append(
+                    _issue(
+                        "resource_kind_not_enabled", kind=kind, effect_id=effect_id, md5=md5
+                    )
+                )
+                continue
             identity = validate_cache_identity(effect_id, md5)
             status_value = str(cand.get("association_status") or "")
             if (
@@ -1461,13 +1749,9 @@ def archive_resources(
                 counts["failed"] += 1
                 issues.append(_issue(code, kind=kind, effect_id=effect_id, md5=md5))
                 continue
-            if kind not in KIND_SUBDIRS:
-                counts["invalid_identity"] += 1
-                counts["failed"] += 1
-                issues.append(_issue("invalid_identity", kind=kind, effect_id=effect_id, md5=md5))
-                continue
-            legacy_base = flower_cache if kind == "flower" else animation_cache
-            target_rel = f"{KIND_SUBDIRS[kind]}/{effect_id}/{md5}"
+            subdir = spec.archive_subdir
+            legacy_base = cache_roots.get(kind, "")
+            target_rel = f"{subdir}/{effect_id}/{md5}"
             target_manifest, target_problem = _inspect_archive_target(
                 root, kind, effect_id, md5
             )
@@ -1789,7 +2073,7 @@ def archive_resources(
             new_sha = str(manifest["manifest_sha256"])
             if not action:
                 action = "add" if existing is None else "update"
-            staging_root = staging_base / KIND_SUBDIRS[kind]
+            staging_root = staging_base / subdir
             stage_leaf = staging_root / effect_id / md5
             try:
                 _copy_files_to_staging(
@@ -1849,7 +2133,7 @@ def archive_resources(
                 "needs_install": True,
                 "target_rel": target_rel,
                 "backup_rel": backup_rel,
-                "staged_rel": f"{STAGING_DIRNAME}/{txid}/{KIND_SUBDIRS[kind]}/{effect_id}/{md5}",
+                "staged_rel": f"{STAGING_DIRNAME}/{txid}/{subdir}/{effect_id}/{md5}",
                 "had_previous": False,
                 "previous_manifest_sha256": str(
                     (existing or {}).get("cache_manifest_sha256") or ""
@@ -1864,12 +2148,13 @@ def archive_resources(
             _write_journal(root, journal)
 
         journal["entries"] = entries
+        counts.clear_focus()
         if not entries:
             # 没有任何可写项:若注册表缺失则初始化空注册表,再派生 Markdown
             projection_status = "updated"
             if not registry_existed:
                 doc = {
-                    "schema_version": SCHEMA_VERSION,
+                    "schema_version": REGISTRY_SCHEMA_VERSION,
                     "updated_at": now,
                     "resources": [],
                 }
@@ -1914,9 +2199,11 @@ def archive_resources(
                 failed_entry_keys.add(str(entry["key"]))
                 entry["status"] = "failed"
                 entry["error_code"] = exc.code
+                counts.focus_kind(str(entry.get("kind") or ""))
                 counts["failed"] += 1
                 if exc.code in ("copy_failed", "target_locked"):
                     counts["copy_failed"] += 1
+                counts.clear_focus()
                 issues.append(
                     _issue(
                         exc.code if exc.code in _ISSUE_MESSAGES else "copy_failed",
@@ -1930,8 +2217,10 @@ def archive_resources(
                 failed_entry_keys.add(str(entry["key"]))
                 entry["status"] = "failed"
                 entry["error_code"] = "copy_failed"
+                counts.focus_kind(str(entry.get("kind") or ""))
                 counts["failed"] += 1
                 counts["copy_failed"] += 1
+                counts.clear_focus()
                 issues.append(
                     _issue(
                         "copy_failed",
@@ -1955,7 +2244,7 @@ def archive_resources(
             if failed_key in existing_by_key:
                 final_entries[failed_key] = existing_by_key[failed_key]
         new_doc = {
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": REGISTRY_SCHEMA_VERSION,
             "updated_at": now,
             "resources": sorted(final_entries.values(), key=lambda r: str(r.get("key") or "")),
         }
@@ -2006,6 +2295,7 @@ def archive_resources(
         for entry in entries:
             if entry.get("status") == "failed":
                 continue
+            counts.focus_kind(str(entry.get("kind") or ""))
             action = str(entry.get("action") or "")
             if action == "add":
                 counts["added"] += 1
@@ -2024,10 +2314,203 @@ def archive_resources(
                         md5=str(entry.get("md5") or ""),
                     )
                 )
+            counts.clear_focus()
         _progress("done", 100)
         return _result_payload(after_sha, projection_status)
     finally:
         lock.release()
+
+
+# ---------------------------------------------------------------------------
+# 第19期:registry schema v1 -> v2 迁移(dry-run / 备份 / 正式迁移 / 回滚)
+# ---------------------------------------------------------------------------
+_BACKUP_ID_RE = re.compile(r"^[0-9A-Za-z_-]{1,80}$")
+
+
+def migrate_registry_v1_to_v2(
+    resource_root: str | Path | None = None,
+    *,
+    dry_run: bool = True,
+    lock_timeout: float = 5.0,
+) -> dict[str, Any]:
+    """将 registry v1 迁移到 v2(补齐类型化 identity/archive/verification)。
+
+    - 全程持有统一归档写锁,并先恢复未完成事务;
+    - ``dry_run=True`` 只校验并统计,不写任何文件;
+    - 正式迁移先写备份到 ``resource/.migrations/<backup_id>/``,再原子替换;
+      任意失败恢复原注册表并抛 ``registry_migration_failed``。
+    """
+    root = default_resource_root(resource_root)
+    root.mkdir(parents=True, exist_ok=True)
+    lock = ResourceArchiveLock(
+        root / LOCK_FILENAME, owner="registry-migration", timeout=lock_timeout
+    )
+    lock.acquire()
+    try:
+        recovery = _recover_transactions_locked(root)
+        path = _registry_file(root)
+        if not path.is_file():
+            return {
+                "status": "missing",
+                "dry_run": bool(dry_run),
+                "changed": 0,
+                "resource_count": 0,
+                "target_schema_version": REGISTRY_SCHEMA_VERSION,
+                "recovery": recovery,
+            }
+        try:
+            raw_bytes = path.read_bytes()
+            doc = json.loads(raw_bytes.decode("utf-8"))
+        except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+            raise RegistryCorruptError() from exc
+        validated = validate_registry_document(doc)
+        current_schema = str(validated.get("schema_version") or "")
+        resources = validated.get("resources") or []
+        resource_count = len(resources)
+        if current_schema == REGISTRY_SCHEMA_VERSION:
+            return {
+                "status": "already_v2",
+                "dry_run": bool(dry_run),
+                "changed": 0,
+                "resource_count": resource_count,
+                "target_schema_version": REGISTRY_SCHEMA_VERSION,
+                "recovery": recovery,
+            }
+        now = _now_iso()
+        target_doc = _normalize_registry_document(validated)
+        target_doc["updated_at"] = now
+        validate_registry_document(target_doc)
+        target_bytes = registry_bytes(target_doc)
+        kinds = sorted(
+            {str(r.get("kind") or "") for r in resources if isinstance(r, dict)}
+        )
+        if dry_run:
+            return {
+                "status": "dry_run",
+                "dry_run": True,
+                "changed": resource_count,
+                "resource_count": resource_count,
+                "from_schema_version": current_schema,
+                "target_schema_version": REGISTRY_SCHEMA_VERSION,
+                "kinds": kinds,
+                "recovery": recovery,
+            }
+        backup_id = (
+            datetime.now().astimezone().strftime("%Y%m%d%H%M%S")
+            + "-"
+            + uuid.uuid4().hex[:8]
+        )
+        backup_dir = root / MIGRATIONS_DIRNAME / backup_id
+        backup_dir.mkdir(parents=True, exist_ok=False)
+        md_path = _markdown_file(root)
+        md_bytes = md_path.read_bytes() if md_path.is_file() else None
+        meta = {
+            "backup_id": backup_id,
+            "from_schema_version": current_schema,
+            "to_schema_version": REGISTRY_SCHEMA_VERSION,
+            "resource_count": resource_count,
+            "kinds": kinds,
+            "client_version": "unknown",
+            "commit": "unknown",
+            "created_at": now,
+        }
+        try:
+            (backup_dir / REGISTRY_FILENAME).write_bytes(raw_bytes)
+            if md_bytes is not None:
+                (backup_dir / MARKDOWN_FILENAME).write_bytes(md_bytes)
+            _write_json_atomic(backup_dir / "migration_meta.json", meta)
+            _write_bytes_atomic(path, target_bytes)
+            projection = _project_markdown(root, target_doc)
+        except Exception as exc:
+            try:
+                _write_bytes_atomic(path, raw_bytes)
+            except Exception:  # noqa: BLE001 - 恢复失败仍抛出固定错误
+                pass
+            raise ResourceArchiveError("registry_migration_failed") from exc
+        return {
+            "status": "migrated",
+            "dry_run": False,
+            "changed": resource_count,
+            "resource_count": resource_count,
+            "from_schema_version": current_schema,
+            "target_schema_version": REGISTRY_SCHEMA_VERSION,
+            "kinds": kinds,
+            "backup_id": backup_id,
+            "projection_status": projection,
+            "recovery": recovery,
+        }
+    finally:
+        lock.release()
+
+
+def rollback_registry_migration(
+    resource_root: str | Path | None,
+    backup_id: str,
+    *,
+    lock_timeout: float = 5.0,
+) -> dict[str, Any]:
+    """从迁移备份恢复注册表(v1 原始字节)与 Markdown 视图。"""
+    bid = str(backup_id or "")
+    if not _BACKUP_ID_RE.fullmatch(bid):
+        raise ResourceArchiveError(
+            "registry_migration_failed", "迁移备份标识非法", status_code=400
+        )
+    root = default_resource_root(resource_root)
+    backup_dir = root / MIGRATIONS_DIRNAME / bid
+    backup_file = backup_dir / REGISTRY_FILENAME
+    if not backup_file.is_file():
+        raise ResourceArchiveError(
+            "registry_migration_failed", "迁移备份不存在", status_code=404
+        )
+    try:
+        raw_bytes = backup_file.read_bytes()
+        doc = json.loads(raw_bytes.decode("utf-8"))
+        validate_registry_document(doc)
+    except (OSError, ValueError, UnicodeError, RecursionError) as exc:
+        raise ResourceArchiveError("registry_migration_failed") from exc
+    lock = ResourceArchiveLock(
+        root / LOCK_FILENAME, owner="registry-rollback", timeout=lock_timeout
+    )
+    lock.acquire()
+    try:
+        _recover_transactions_locked(root)
+        _write_bytes_atomic(_registry_file(root), raw_bytes)
+        md_backup = backup_dir / MARKDOWN_FILENAME
+        if md_backup.is_file():
+            _write_bytes_atomic(_markdown_file(root), md_backup.read_bytes())
+        else:
+            _project_markdown(root, _normalize_registry_document(doc))
+        return {
+            "status": "rolled_back",
+            "backup_id": bid,
+            "schema_version": str(doc.get("schema_version") or LEGACY_REGISTRY_SCHEMA_VERSION),
+        }
+    finally:
+        lock.release()
+
+
+def list_registry_migrations(
+    resource_root: str | Path | None = None,
+) -> list[dict[str, Any]]:
+    """列出迁移备份元数据(只读,不含本机绝对路径)。"""
+    root = default_resource_root(resource_root)
+    base = root / MIGRATIONS_DIRNAME
+    if not base.is_dir():
+        return []
+    out: list[dict[str, Any]] = []
+    for child in sorted(base.iterdir(), key=lambda p: p.name):
+        if not child.is_dir() or _is_link_like(child):
+            continue
+        meta_path = child / "migration_meta.json"
+        if not meta_path.is_file():
+            continue
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, RecursionError):
+            continue
+        if isinstance(meta, dict):
+            out.append(meta)
+    return out
 
 
 __all__ = [
@@ -2038,6 +2521,9 @@ __all__ = [
     "TransactionRecoveryRequired",
     "archive_resources",
     "cleanup_old_transactions",
+    "list_registry_migrations",
+    "migrate_registry_v1_to_v2",
+    "rollback_registry_migration",
     "default_resource_root",
     "get_issue_metadata",
     "load_registry",

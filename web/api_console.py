@@ -61,6 +61,13 @@ from web import (
     jianying_content_service,
     jianying_resource_archive_jobs,
     jianying_resource_archive_service,
+    jianying_resource_group_jobs,
+    jianying_resource_group_service,
+)
+from jy_common.jianying_resource_specs import (
+    get_group_spec,
+    group_blocking_reasons,
+    group_enabled,
 )
 from web.console_service import (
     CONSOLE_GATE_AGENTS,
@@ -1236,6 +1243,116 @@ def get_jianying_resource_archive(request: Request, job_id: str) -> JSONResponse
     job = jianying_resource_archive_jobs.get_job(job_id)
     if job is None:
         raise HTTPException(status_code=404, detail="归档任务不存在或已过期")
+    return JSONResponse(status_code=200, content={**job, "ok": True})
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-24 第19期:通用资源分组更新入口(仅本地缓存同步/归档,未验证分组禁用)
+# ---------------------------------------------------------------------------
+class JianyingResourceGroupArchiveRequest(BaseModel):
+    """``POST /api/console/jianying-resources/archive`` 请求体。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    thread_id: str
+    group_key: str
+
+
+async def _parse_resource_group_archive_body(request: Request) -> tuple[str, str]:
+    raw_body = await request.body()
+    if raw_body.strip():
+        try:
+            body = json.loads(raw_body)
+        except ValueError as e:
+            raise _bad_request("请求体不是合法 JSON") from e
+    else:
+        body = {}
+    if not isinstance(body, dict):
+        raise _bad_request("请求体必须为 JSON 对象")
+    if "thread_id" not in body:
+        raise _bad_request("缺少 thread_id")
+    if "group_key" not in body:
+        raise _bad_request("缺少 group_key")
+    try:
+        payload = JianyingResourceGroupArchiveRequest.model_validate(body)
+    except ValidationError as e:
+        raise _bad_request("请求体仅允许 thread_id 与 group_key 字符串字段") from e
+    tid = payload.thread_id.strip()
+    if not tid:
+        raise _bad_request("thread_id 不能为空")
+    try:
+        tid = validate_thread_id(tid)
+    except ConsoleUploadError as e:
+        raise _bad_request("thread_id 形状非法") from e
+    group_key = payload.group_key.strip()
+    if not group_key:
+        raise _bad_request("group_key 不能为空")
+    if get_group_spec(group_key) is None:
+        raise _bad_request("未知资源分组")
+    return tid, group_key
+
+
+@router.get("/jianying-resources/groups")
+def get_jianying_resource_groups(request: Request) -> JSONResponse:
+    """返回 7 个资源更新分组的启用状态、阻塞原因与冻结语义(只读)。"""
+    _verify_same_origin(request)
+    try:
+        snapshot = jianying_resource_group_service.build_groups_snapshot()
+    except Exception as e:  # noqa: BLE001 - 不泄露内部堆栈/路径
+        raise HTTPException(status_code=500, detail="读取资源分组状态失败:内部错误") from e
+    return JSONResponse(status_code=200, content={"ok": True, **snapshot})
+
+
+@router.post("/jianying-resources/archive")
+async def start_jianying_resource_group_archive(request: Request) -> JSONResponse:
+    """按资源分组启动归档作业(只同步/归档本地客户端缓存,不主动下载)。
+
+    - 同源 + CSRF 门禁;请求体仅允许 ``thread_id`` 与已在服务端 allowlist 的
+      ``group_key``,不接受任何目录/缓存根/注册表路径参数;
+    - 分组下没有通过实机证据验证的 kind 时返回 409(结构化禁用原因);
+    - 任务不存在 404;其它任务/分组运行中 409;同一任务+分组幂等接管。
+    """
+    _verify_same_origin(request)
+    _enforce_csrf(request)
+    tid, group_key = await _parse_resource_group_archive_body(request)
+    if not group_enabled(group_key):
+        reasons = group_blocking_reasons(group_key)
+        raise HTTPException(
+            status_code=409,
+            detail="资源分组尚未启用：" + "；".join(reasons),
+        )
+    try:
+        await run_in_threadpool(jianying_content_service.read_task_context, tid)
+    except ConsoleUploadError as e:
+        raise _upload_error(e) from e
+    except ConsoleLaunchError as e:
+        raise _launch_error(e) from e
+    except Exception as e:  # noqa: BLE001 - 不泄露内部堆栈/路径
+        raise HTTPException(status_code=500, detail="资源更新失败:内部错误") from e
+    try:
+        job = jianying_resource_group_jobs.start_or_attach(tid, group_key)
+    except jianying_resource_group_jobs.GroupJobBusyError as e:
+        raise HTTPException(status_code=409, detail=e.message) from e
+    return JSONResponse(status_code=202, content={**job, "ok": True})
+
+
+@router.get("/jianying-resources/archive/latest")
+def latest_jianying_resource_group_archive(request: Request) -> JSONResponse:
+    """返回最近一次资源分组更新作业(页面初始化恢复;无作业时 job=null)。"""
+    _verify_same_origin(request)
+    return JSONResponse(
+        status_code=200,
+        content={"ok": True, "job": jianying_resource_group_jobs.latest_job()},
+    )
+
+
+@router.get("/jianying-resources/archive/{job_id}")
+def get_jianying_resource_group_archive(request: Request, job_id: str) -> JSONResponse:
+    """轮询资源分组更新作业进度/终态;未知或已淘汰 job_id 返回 404。"""
+    _verify_same_origin(request)
+    job = jianying_resource_group_jobs.get_job(job_id)
+    if job is None:
+        raise HTTPException(status_code=404, detail="资源更新任务不存在或已过期")
     return JSONResponse(status_code=200, content={**job, "ok": True})
 
 

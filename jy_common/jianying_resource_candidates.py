@@ -15,10 +15,86 @@ import re
 from typing import Any
 
 from jy_common.jianying_resource_archive import get_issue_metadata
+from jy_common.jianying_resource_specs import (
+    RESOURCE_SPECS,
+    ResourceSpecError,
+    candidate_parser_supported,
+    get_resource_spec,
+)
 
 KIND_FLOWER = "flower"
 KIND_ANIMATION = "animation"
 _MD5_RE = re.compile(r"^[0-9a-fA-F]{32}$")
+
+
+def parser_supported_kinds() -> tuple[str, ...]:
+    """当前已具备草稿候选解析器(且规格已启用)的 kind 列表。"""
+    return tuple(sorted(k for k in RESOURCE_SPECS if candidate_parser_supported(k)))
+
+
+def ensure_kind_parseable(kind: str) -> None:
+    """按 ResourceSpec 分派前校验:未知或未启用 kind 一律失败关闭。"""
+    key = str(kind or "")
+    if candidate_parser_supported(key):
+        return
+    spec = get_resource_spec(key)
+    if spec is None:
+        raise ResourceSpecError("unknown_resource_kind", "未知资源类型", status_code=400)
+    raise ResourceSpecError(
+        "resource_kind_not_enabled",
+        spec.blocking_reason or "该资源类型尚未完成实机证据验证",
+        status_code=409,
+    )
+
+
+def parse_candidates_for_kinds(
+    payload: Any,
+    kinds: list[str] | tuple[str, ...],
+    *,
+    language: str = "zh",
+    task_id: str = "",
+    draft_rel_path: str = "",
+) -> dict[str, Any]:
+    """按指定 kind 列表解析草稿候选(第19期通用分组服务入口)。
+
+    - 先逐个校验 kind:未注册 400 / 未启用 409,不猜测未验证资源 schema;
+    - 解析器本身仍只处理已实证的 flower/animation,输出按 kinds 过滤。
+    """
+    requested: list[str] = []
+    for kind in kinds:
+        ensure_kind_parseable(kind)
+        if str(kind) not in requested:
+            requested.append(str(kind))
+    result = parse_draft_resource_candidates(
+        payload, language=language, task_id=task_id, draft_rel_path=draft_rel_path
+    )
+    allowed = set(requested)
+    if allowed == set(parser_supported_kinds()):
+        return result
+    filtered = dict(result)
+    filtered["candidates"] = [
+        c for c in result.get("candidates") or [] if c.get("kind") in allowed
+    ]
+    filtered["orphans"] = [
+        o for o in result.get("orphans") or [] if o.get("kind") in allowed
+    ]
+    filtered["issues"] = [
+        i
+        for i in result.get("issues") or []
+        if not i.get("kind") or i.get("kind") in allowed
+    ]
+    summary = dict(result.get("summary") or {})
+    summary["candidate_count"] = len(filtered["candidates"])
+    summary["archivable_count"] = sum(
+        1 for c in filtered["candidates"] if c.get("archivable")
+    )
+    summary["confirmed_count"] = sum(
+        1 for c in filtered["candidates"] if c.get("association_status") == "confirmed"
+    )
+    summary["orphan_count"] = len(filtered["orphans"])
+    summary["issue_count"] = len(filtered["issues"])
+    filtered["summary"] = summary
+    return filtered
 
 
 def _empty_association_stats() -> dict[str, int]:
@@ -1110,4 +1186,10 @@ def merge_draft_candidate_results(results: list[dict[str, Any]]) -> dict[str, An
     }
 
 
-__all__ = ["merge_draft_candidate_results", "parse_draft_resource_candidates"]
+__all__ = [
+    "ensure_kind_parseable",
+    "merge_draft_candidate_results",
+    "parse_candidates_for_kinds",
+    "parse_draft_resource_candidates",
+    "parser_supported_kinds",
+]

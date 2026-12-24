@@ -33,6 +33,12 @@ from typing import Any
 from config import DEFAULT_TARGET_DURATION_MS
 from jy_common.user_directives import parse_user_directives
 from storyline_capabilities.search_web_topic import strip_instruction_parentheticals
+from storyline_capabilities.web_topic_query import (
+    RefinedQuery,
+    deterministic_refine_zh,
+    refine_query_zh,
+    validate_query,
+)
 from state import WorkflowState
 
 
@@ -654,15 +660,32 @@ def build_web_topic_query(state: WorkflowState) -> str:
         if theme:
             parts.append(theme)
             theme_count += 1
-    # 2026-11-19 真机事故修订:指令括号段先按段剥离(剥离后为空的段丢弃),
-    # 截断后再兜底剥一次(防截断产生残缺括号),最后清掉句尾句号与悬挂分隔符。
+    # 2026-11-19 真机事故修订:指令括号段先按段剥离(剥离后为空的段丢弃);
+    # 第19期检索词规范:统一走确定性语义提炼,关键词空格分隔、去描述句/结构词/
+    # 连接词/重复词,保证 01 与 01b 同一规范、同一顺序。
     cleaned = [strip_instruction_parentheticals(p).strip() for p in parts]
-    joined = "、".join(dict.fromkeys(p for p in cleaned if p))
-    joined = strip_instruction_parentheticals(
-        joined[:WEB_TOPIC_QUERY_TOTAL_MAX_CHARS]
-    )
-    joined = re.sub(r"、{2,}", "、", joined).strip("、").rstrip("。.")
-    return joined.strip()
+    raw = "、".join(dict.fromkeys(p for p in cleaned if p))
+    joined = deterministic_refine_zh(raw[:WEB_TOPIC_QUERY_TOTAL_MAX_CHARS])
+    ok, _ = validate_query(joined, lang="zh")
+    return joined if ok else ""
+
+
+def build_refined_web_topic_query(state: WorkflowState) -> RefinedQuery:
+    """01 / 01b 共用的最终中文检索词入口（确定性提炼 + 可选 LLM 语义增强）。
+
+    先由纯函数 :func:`build_web_topic_query` 得到规范化的确定性基线，再按配置
+    尝试 LLM 语义提炼；无论走哪条路径，返回值都保证通过 ``validate_query(..., lang="zh")``。
+    LLM 不可用时回退确定性基线，不阻断检索，审计字段保留 ``mode``/``reason``。
+    """
+    base = build_web_topic_query(state)
+    if not base:
+        return RefinedQuery("", "deterministic")
+    result = refine_query_zh(base)
+    ok, reason = validate_query(result.text, lang="zh")
+    if not ok or not result.text:
+        ok_base, _ = validate_query(base, lang="zh")
+        return RefinedQuery(base if ok_base else "", "deterministic", reason)
+    return result
 
 
 __all__ = [
@@ -685,6 +708,7 @@ __all__ = [
     "format_web_topic_reference",
     "extract_web_topic_references",
     "build_web_topic_query",
+    "build_refined_web_topic_query",
     "WEB_TOPIC_MAX_ITEMS",
     "WEB_TOPIC_MAX_TITLE_LEN",
     "WEB_TOPIC_SNIPPET_MAX_CHARS",

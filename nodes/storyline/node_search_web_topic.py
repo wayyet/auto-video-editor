@@ -34,6 +34,11 @@ from storyline_capabilities.mediacrawler_client import (
     detect_revision,
     normalize_query,
 )
+from storyline_capabilities.web_topic_query import (
+    RefinedQuery,
+    refine_query_zh,
+    validate_query,
+)
 # 2026-11-20 第九期:合并此前的重复 import(审查文档阶段 D 第 10 项清理项)
 from storyline_capabilities.search_web_topic import (
     build_request_hash,
@@ -358,12 +363,18 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
                 ),
             }
 
-    raw_query = build_web_topic_query(state)
+    # 第19期:01 中文检索词统一走「提炼 + 校验」入口,与 01b 同规范同顺序
+    base_query = build_web_topic_query(state)
+    refined = refine_query_zh(base_query) if base_query else RefinedQuery("", "deterministic")
+    raw_query = refined.text
     if engine == "mediacrawler":
-        # 规整英文逗号后定形实际检索词(审查 P2-05)
+        # 规整连接符后定形实际检索词(审查 P2-05 + 第19期空格分隔规范)
         query = normalize_query(raw_query) if raw_query else ""
     else:
         query = raw_query
+    query_ok, query_err = validate_query(query, lang="zh") if query else (True, "")
+    if not query_ok:
+        query = ""
 
     # query_hash 在检索词最终定形之后计算(与能力层同文本)。MC 规整后为空时
     # 仍用空串算 hash —— 预检发生在软跳过之前,空 query 不能成为跳过预检的借口。
@@ -477,6 +488,11 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         if cached is not None:
             cached = dict(cached)
             cached["status"] = "cache_hit"
+            cached.setdefault(
+                "query_refine",
+                {"lang": "zh", "mode": refined.mode, "reason": refined.reason,
+                 "query_base": base_query},
+            )
             if engine == "mediacrawler" and mc_preflight is not None:
                 cached.setdefault("diagnostics", {})
                 cached["diagnostics"]["login_preflight"] = mc_preflight
@@ -544,6 +560,15 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
     # 保证 QA 回路缓存命中判断成立(§4.5;旧桩返回体兼容)。
     if isinstance(result, dict):
         result.setdefault("request_hash", request_hash)
+        result.setdefault(
+            "query_refine",
+            {
+                "lang": "zh",
+                "mode": refined.mode,
+                "reason": refined.reason,
+                "query_base": base_query,
+            },
+        )
         # 登录闸门结果观测事件(第10期审查修订版 §4.4):等待扫码事件由
         # notify 实时转发;此处补发闸门终局,便于监控页对账
         gate_preflight = (result.get("diagnostics") or {}).get("login_preflight")

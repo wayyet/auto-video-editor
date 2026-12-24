@@ -377,7 +377,11 @@ def _pick_flower(
             audit["selected_index"] = (start + offset) % len(rows)
             audit["fallback_offset"] = offset
             if rotation_active:
-                audit["rotation_status"] = "rotated"
+                audit["rotation_status"] = (
+                    "rotated"
+                    if (excluded or previous_known is not False)
+                    else "previous_unknown"
+                )
                 audit["collision_avoided"] = bool(excluded)
             return candidate, audit
         if rotation_active and excluded:

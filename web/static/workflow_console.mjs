@@ -58,6 +58,11 @@ export const CONSOLE_API_PATHS = Object.freeze({
   archiveJianyingResources: "/api/console/jianying-content/archive",
   archiveJianyingResourcesLatest: "/api/console/jianying-content/archive/latest",
   archiveJianyingResourcesStatus: (jobId) => `/api/console/jianying-content/archive/${encodeURIComponent(jobId)}`,
+  // 2026-12-24(第19期):通用资源分组更新入口(仅本地缓存同步/归档,未验证分组禁用)
+  jianyingResourceGroups: "/api/console/jianying-resources/groups",
+  archiveJianyingResourceGroup: "/api/console/jianying-resources/archive",
+  archiveJianyingResourceGroupLatest: "/api/console/jianying-resources/archive/latest",
+  archiveJianyingResourceGroupStatus: (jobId) => `/api/console/jianying-resources/archive/${encodeURIComponent(jobId)}`,
   // 2026-12-21(第17期):背景音乐收割作业(启动/轮询/最近一次,只读剪映草稿与缓存)
   harvestBgm: "/api/console/bgm/harvest",
   harvestBgmLatest: "/api/console/bgm/harvest/latest",

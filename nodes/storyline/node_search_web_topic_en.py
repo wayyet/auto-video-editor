@@ -34,6 +34,12 @@ from storyline_capabilities.search_web_topic import (
     build_request_hash,
     search_web_topic as cap_topic,
 )
+from storyline_capabilities.web_topic_query import (
+    deterministic_refine_zh,
+    refine_query_en,
+    refine_query_zh,
+    validate_query,
+)
 from jy_common.translate_client import get_default_client, translate_segments
 from nodes.storyline._common import (
     _read_json_artifact,
@@ -191,7 +197,12 @@ def _translate_query_en(query_zh: str) -> tuple[str, str | None]:
         return "", "QUERY_TRANSLATION_STUB"
     if query_en == query_zh:
         return "", "QUERY_TRANSLATION_ECHO"
-    return query_en, None
+    # 第19期:英文检索词同样受空格分隔/禁连接符/去重规范约束
+    refined = refine_query_en(query_en, query_zh=query_zh)
+    ok, reason = validate_query(refined.text, lang="en")
+    if not ok or not refined.text:
+        return "", f"QUERY_TRANSLATION_INVALID:{reason}"
+    return refined.text, None
 
 
 # ---------------------------------------------------------------------------
@@ -208,12 +219,13 @@ def _translate_query_en(query_zh: str) -> tuple[str, str | None]:
 #   2) 重试:首次检索为 NO_RESULTS 时,用第一段(地点+主题)的短词再查一次;
 #      重试只在 NO_RESULTS(正常无命中)上触发,失败类错误不重试。
 # ---------------------------------------------------------------------------
-EN_QUERY_MAX_SEGMENTS: int = 3
+# 第19期:关键词数与总长上限改由 config.STORYLINE_WEB_TOPIC_QUERY_* 统一控制,
+# 本常量仅作 converge 异常兜底长度。
 EN_QUERY_MAX_ZH_CHARS: int = 60
 EN_QUERY_CORE_MAX_ZH_CHARS: int = 40
 
-# 段分隔:项目内部用「、」拼接各来源;句号/问号等一并作为分隔。
-_QUERY_SEGMENT_SPLIT = re.compile(r"[、。！？!?；;\n]+")
+# 段分隔:第19期规范用空格分隔关键词,兼容旧「、」/句号/分号等标点。
+_QUERY_SEGMENT_SPLIT = re.compile(r"[、。！？!?；;\s]+")
 # 命中任一标记的段视为「素材描述」,不属于检索关键词。
 _DESCRIPTION_MARKERS: tuple[str, ...] = (
     "素材", "这段", "这组", "这条", "这批", "本段", "该段", "记录了", "镜头",
@@ -230,37 +242,23 @@ def _is_description_segment(segment: str) -> bool:
 
 
 def converge_query_zh(query_zh: str) -> str:
-    """中文检索词 → 收敛后的短检索词(纯函数)。
+    """中文检索词 → 第19期规范下的短检索词(纯函数,空格分隔)。
 
-    丢弃素材描述段,保留前 ``EN_QUERY_MAX_SEGMENTS`` 段且总长不超过
-    ``EN_QUERY_MAX_ZH_CHARS``。全部段都被判为描述时退回原词截断(不返回空串,
-    否则节点会把本该检索的输入当成"无可检索输入"而 skipped)。
+    以 :func:`deterministic_refine_zh` 为唯一收敛实现:剥离素材描述句并提取真实
+    主题词、删除结构词/连接词/重复词,关键词数受
+    ``config.STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS`` 约束。非空输入必有非空输出,
+    避免节点把本该检索的输入误判为「无可检索输入」。
     """
-    original = " ".join(str(query_zh or "").split())
-    if not original:
-        return ""
-    kept: list[str] = []
-    total = 0
-    for segment in _query_segments(original):
-        if _is_description_segment(segment):
-            continue
-        if len(kept) >= EN_QUERY_MAX_SEGMENTS:
-            break
-        extra = len(segment) + (1 if kept else 0)
-        if kept and total + extra > EN_QUERY_MAX_ZH_CHARS:
-            break
-        kept.append(segment)
-        total += extra
-    if not kept:
-        return original[:EN_QUERY_MAX_ZH_CHARS].strip()
-    return "、".join(kept)[:EN_QUERY_MAX_ZH_CHARS].strip()
+    return deterministic_refine_zh(query_zh) or " ".join(str(query_zh or "").split())[
+        :EN_QUERY_MAX_ZH_CHARS
+    ].strip()
 
 
 def core_query_zh(query_zh: str) -> str:
-    """重试用的核心短词:第一个非描述段(通常是「地点+主题」);没有则返回空串。"""
-    for segment in _query_segments(query_zh):
-        if not _is_description_segment(segment):
-            return segment[:EN_QUERY_CORE_MAX_ZH_CHARS].strip()
+    """重试用的核心短词:第一个非描述关键词;没有则返回空串。"""
+    for token in _query_segments(converge_query_zh(query_zh)):
+        if not _is_description_segment(token):
+            return token[:EN_QUERY_CORE_MAX_ZH_CHARS].strip()
     return ""
 
 
@@ -404,8 +402,9 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
         return _finish(SKIPPED_STATUS_TAG, doc)
 
     # ---- 2) 英文检索词(守卫失败 → skipped 产物) ----
-    # 收敛:丢弃素材描述段后再翻译(英文检索词 = 收敛后的短词,不是整句)
-    query_zh_converged = converge_query_zh(query_zh)
+    # 第19期:与 01 共用同一「中文语义提炼」入口,保证中英关键词同源同序
+    refined_zh = refine_query_zh(query_zh)
+    query_zh_converged = converge_query_zh(refined_zh.text)
     query_en, translate_error = _translate_query_en(query_zh_converged)
     if translate_error:
         if translate_error.startswith("QUERY_TRANSLATION_FAILED"):
@@ -507,6 +506,8 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
                 "query_zh": query_zh,
                 "query_zh_converged": query_zh_converged,
                 "translator": type(get_default_client()).__name__,
+                "refine_mode": refined_zh.mode,
+                "refine_reason": refined_zh.reason,
             },
         )
 

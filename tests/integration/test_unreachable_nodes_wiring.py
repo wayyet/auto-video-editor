@@ -1153,7 +1153,7 @@ def test_web_topic_reference_reaches_script_prompt_and_is_sanitized(
     )
     # 前置化阶段3:检索词 = 手动 query + overall 首句 + 分组主题(§4.1 去重拼接,
     # 手动 query 排最前);qa 重试期间分组未变 → query_hash 缓存命中只搜 1 次
-    assert run.web_queries == ["夏季防晒、整体概述、主题1、主题2"]
+    assert run.web_queries == ["夏季防晒 整体概述 主题1 主题2"]
     # 前置化阶段4:overall 恢复纯视频概述语义,网页资料改走独立 web_research 参数
     assert run.seen_overall, "generate_script 应被调用"
     assert all(o == "整体概述" for o in run.seen_overall)
@@ -1176,7 +1176,7 @@ def test_web_topic_runs_on_auto_query_without_manual_query(
     """前置化阶段3:手动 query 为空时,由 overall + 分组主题自动构造检索词仍运行(§4.1)。"""
     run = run_auto(monkeypatch, tmp_path, query="", web_titles=["自动检索"])
     assert "storyline_search_web_topic" in run.names()
-    assert run.web_queries == ["整体概述、主题1、主题2"]
+    assert run.web_queries == ["整体概述 主题1 主题2"]
     # 阶段4:自动检索结果同样以独立 web_research 进入文案
     assert any("自动检索" in r for r in run.seen_web_research)
 
@@ -1232,7 +1232,7 @@ def test_web_topic_runs_on_theme_only_auto_query(
     """前置化阶段3:overall 为空、仅分组主题有内容 → 仍能自动构造检索词并运行(§5.9)。"""
     run = run_auto(monkeypatch, tmp_path, query="", web_titles=["主题检索"], no_overall=True)
     assert "storyline_search_web_topic" in run.names()
-    assert run.web_queries == ["主题1、主题2"]
+    assert run.web_queries == ["主题1 主题2"]
 
 
 def test_web_topic_success_artifact_contract(

@@ -22,11 +22,24 @@ from jy_common.cache_manifest import (
     build_cache_manifest_safe,
     validate_cache_identity,
 )
+from jy_common.jianying_resource_specs import (
+    RESOURCE_SPECS,
+    archive_subdir_for,
+    legacy_cache_config_attr_for,
+)
 
-ARCHIVE_SUBDIRS: dict[str, str] = {"flower": "artistEffect", "animation": "effect"}
+# 第19期:归档子目录/客户端缓存根配置一律来自 ResourceSpec 注册表;
+# 仅已启用且有实证的 kind(当前 flower/animation)存在映射,未知或未启用 kind
+# 由 archive_subdir_for/legacy_cache_config_attr_for 失败关闭,禁止默认回退。
+ARCHIVE_SUBDIRS: dict[str, str] = {
+    kind: spec.archive_subdir
+    for kind, spec in RESOURCE_SPECS.items()
+    if spec.enabled and spec.archive_subdir
+}
 _LEGACY_CONFIG_ATTR: dict[str, str] = {
-    "flower": "JIANYING_ARTIST_EFFECT_CACHE_ROOT",
-    "animation": "JIANYING_CACHE_ROOT",
+    kind: spec.legacy_cache_config_attr
+    for kind, spec in RESOURCE_SPECS.items()
+    if spec.enabled and spec.legacy_cache_config_attr
 }
 
 
@@ -51,9 +64,7 @@ def default_resource_root() -> Path:
 
 
 def archive_cache_root(kind: str, *, resource_root: str | Path | None = None) -> Path:
-    sub = ARCHIVE_SUBDIRS.get(kind)
-    if sub is None:
-        raise ValueError(f"unknown resource kind: {kind}")
+    sub = archive_subdir_for(kind)
     base = Path(resource_root) if resource_root is not None else default_resource_root()
     return base / sub
 
@@ -61,12 +72,10 @@ def archive_cache_root(kind: str, *, resource_root: str | Path | None = None) ->
 def legacy_cache_root(
     kind: str, *, legacy_root: str | Path | None = None
 ) -> Path | None:
+    attr = legacy_cache_config_attr_for(kind)
     if legacy_root is not None:
         text = str(legacy_root).strip()
         return Path(text) if text else None
-    attr = _LEGACY_CONFIG_ATTR.get(kind)
-    if attr is None:
-        raise ValueError(f"unknown resource kind: {kind}")
     raw = str(getattr(config, attr, "") or "").strip()
     return Path(raw) if raw else None
 
