@@ -668,8 +668,10 @@ def _env_float(name: str, default: float) -> float:
 # 第19期:网页话题检索词规范(01 / 01b 统一入口)
 # 依据:docs/第19期开发/第19期_01与01b检索词语义提炼_20261224.md
 # - 关键词空格分隔,禁逗号/顿号/其他连接符;去描述句、结构词、重复词;
-# - LLM 语义提炼失败一律回退确定性提炼,但输出必过 validate_query 校验;
-# - 三项均为进程启动时读取的模块常量,修改后须重启工作流进程。
+# - LLM 基线关键词优选失败一律回退确定性提炼,输出必过 validate_query 校验;
+# - MAX_KEYWORDS 仅限制中文关键词数量;MAX_CHARS 是中文线(01)字符预算;
+# - EN_MAX_CHARS 是英文线(01b)独立字符预算,默认 160 覆盖 144 字符完整黄金目标;
+# - 四项均为进程启动时读取的模块常量,修改后须重启工作流进程。
 # ---------------------------------------------------------------------------
 STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE: bool = (
     os.environ.get("STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE", "true").lower().strip()
@@ -680,6 +682,9 @@ STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS: int = max(
 )
 STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS: int = max(
     20, min(_env_int("STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 120), 300)
+)
+STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS: int = max(
+    20, min(_env_int("STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 160), 300)
 )
 
 TEXT_STYLE_BODY_SIZE_MIN: int = _env_int("TEXT_STYLE_BODY_SIZE_MIN", 18)

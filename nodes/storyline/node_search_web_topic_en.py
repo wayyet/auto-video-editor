@@ -197,7 +197,8 @@ def _translate_query_en(query_zh: str) -> tuple[str, str | None]:
         return "", "QUERY_TRANSLATION_STUB"
     if query_en == query_zh:
         return "", "QUERY_TRANSLATION_ECHO"
-    # 第19期:英文检索词同样受空格分隔/禁连接符/去重规范约束。
+    # 第19期:英文检索词同样受空格分隔/禁连接符/去重规范约束,并按英文独立预算
+    # (STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS)做整词截断,在最终校验与 Hash 前生效。
     # 注意:refine_query_en 只负责**格式与语言**校验;「译文是否忠实于中文」属于
     # 语义验收维度,由节点写入 query_translation 审计并用中英黄金样例测试覆盖,
     # 不在这里伪造一个无法兑现的运行时语义门禁。
@@ -412,7 +413,7 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
 
         字段与既有 ``query_translation`` 契约向后兼容:保留 ``query_zh`` /
         ``translator`` / ``refine_mode`` / ``refine_reason``,新增
-        ``query_zh_refined`` 与 ``query_zh_converged`` 供对账。
+        ``query_zh_refined`` / ``query_zh_converged`` 与 ``en_max_chars`` 供对账。
         """
         return {
             "query_zh": query_zh,
@@ -422,6 +423,9 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
             "translator": type(get_default_client()).__name__,
             "refine_mode": refine_mode,
             "refine_reason": refine_reason,
+            "en_max_chars": int(
+                getattr(config, "STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 160)
+            ),
         }
 
     # ---- 1) 开关关:每轮写 skipped 产物 + 清旧引用(P0-05) ----

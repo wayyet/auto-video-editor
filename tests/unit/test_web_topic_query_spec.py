@@ -16,6 +16,7 @@ import nodes.storyline.node_search_web_topic as zh_node
 import nodes.storyline.node_search_web_topic_en as en_node
 from nodes.storyline._common import build_refined_web_topic_query, build_web_topic_query
 from storyline_capabilities.web_topic_query import (
+    EN_CONNECTOR_TOKENS,
     QUERY_FORBIDDEN_CHARS,
     RefinedQuery,
     deterministic_refine_en,
@@ -199,7 +200,7 @@ def test_length_budget_accepts_exact_limit_then_stops(monkeypatch) -> None:
 
 def test_en_first_token_longer_than_budget_is_skipped(monkeypatch) -> None:
     """英文首个 token 超长不再绕过总长限制。"""
-    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 20)
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 20)
     out = deterministic_refine_en("A" * 30 + " christmas market")
     assert out == "christmas market"
     assert len(out) <= 20
@@ -283,6 +284,29 @@ def test_llm_accepts_multi_source_indices_in_order(monkeypatch) -> None:
     assert out.text == "圣诞节习俗活动"
 
 
+def test_llm_accepts_non_adjacent_multi_source_indices(monkeypatch) -> None:
+    """产品决策 C05:允许多个来源索引按基线顺序无分隔拼接。"""
+    _patch_llm(
+        monkeypatch,
+        {"keywords": [{"text": "圣诞节习俗节日氛围布置", "source_indices": [0, 2]}]},
+    )
+    out = refine_query_zh(ZH_RAW)
+    assert out.mode == "llm"
+    assert out.text == "圣诞节习俗节日氛围布置"
+
+
+def test_llm_rejects_bool_string_negative_source_indices(monkeypatch) -> None:
+    for indices in ([True], ["0"], [-1], "0"):
+        _patch_llm(
+            monkeypatch,
+            {"keywords": [{"text": "圣诞节习俗", "source_indices": indices}]},
+        )
+        out = refine_query_zh(ZH_RAW)
+        assert out.mode == "deterministic_fallback"
+        assert out.reason == "off_topic_keyword"
+        assert out.text == ZH_EXPECTED
+
+
 def test_nodes_use_shared_refinement_entry() -> None:
     """两个节点都必须调用同一公共入口,不再各自编排。"""
     assert zh_node.build_refined_web_topic_query is en_node.build_refined_web_topic_query
@@ -343,6 +367,92 @@ def test_llm_too_many_keywords_falls_back(monkeypatch) -> None:
     assert out.text == ZH_EXPECTED
 
 
+def _capture_prompt_llm(monkeypatch, payload: dict, captured: dict) -> None:
+    import storyline_capabilities.web_topic_query as spec
+
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE", True)
+    monkeypatch.setattr(spec, "_real_llm_client", lambda: object())
+    monkeypatch.setattr(spec, "_llm_cache", {})
+
+    def fake(**kw):
+        captured["system_prompt"] = kw.get("system_prompt", "")
+        return payload, {"ok": True}
+
+    monkeypatch.setattr("storyline_capabilities.vlm_client.chat_json_with_trace", fake)
+
+
+def _cjk_baseline(count: int = 32) -> tuple[str, list[str]]:
+    chars = [chr(0x4E00 + i) for i in range(count)]
+    return " ".join(chars), chars
+
+
+@pytest.mark.parametrize("limit", [12, 13, 32])
+def test_llm_prompt_keyword_limit_follows_config(monkeypatch, limit) -> None:
+    """Prompt 的关键词上限必须读取当前配置,与 validator 使用同一口径。"""
+    import storyline_capabilities.web_topic_query as spec
+
+    baseline, chars = _cjk_baseline()
+    monkeypatch.setattr(spec, "deterministic_refine_zh", lambda _raw: baseline)
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS", limit)
+    payload = {
+        "keywords": [
+            {"text": ch, "source_indices": [idx]}
+            for idx, ch in enumerate(chars[:limit])
+        ]
+    }
+    captured: dict = {}
+    _capture_prompt_llm(monkeypatch, payload, captured)
+    out = refine_query_zh("任意输入")
+    assert f"关键词总数不超过 {limit} 个" in captured["system_prompt"]
+    assert out.mode == "llm"
+    assert out.text == " ".join(chars[:limit])
+
+
+def test_llm_keyword_limit_validator_matches_prompt(monkeypatch) -> None:
+    """配置为 12 时返回 13 个合法基线词必须整体回退,与 Prompt 上限一致。"""
+    import storyline_capabilities.web_topic_query as spec
+
+    baseline, chars = _cjk_baseline()
+    monkeypatch.setattr(spec, "deterministic_refine_zh", lambda _raw: baseline)
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS", 12)
+    payload = {
+        "keywords": [
+            {"text": ch, "source_indices": [idx]} for idx, ch in enumerate(chars[:13])
+        ]
+    }
+    captured: dict = {}
+    _capture_prompt_llm(monkeypatch, payload, captured)
+    out = refine_query_zh("任意输入")
+    assert "关键词总数不超过 12 个" in captured["system_prompt"]
+    assert out.mode == "deterministic_fallback"
+    assert out.reason == "too_many_keywords"
+    assert out.text == baseline
+
+
+def test_llm_candidate_exceeding_max_chars_falls_back(monkeypatch) -> None:
+    """LLM 候选整体超过中文字符预算时整体回退,不做局部删词后冒充模型结果。"""
+    import storyline_capabilities.web_topic_query as spec
+
+    monkeypatch.setattr(spec, "deterministic_refine_zh", lambda _raw: ZH_EXPECTED)
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 20)
+    _patch_llm(
+        monkeypatch,
+        {
+            "keywords": [
+                {"text": "圣诞节习俗", "source_indices": [0]},
+                {"text": "活动", "source_indices": [1]},
+                {"text": "节日氛围布置", "source_indices": [2]},
+                {"text": "应景食物", "source_indices": [3]},
+                {"text": "夜晚商场", "source_indices": [4]},
+            ]
+        },
+    )
+    out = refine_query_zh(ZH_RAW)
+    assert out.mode == "deterministic_fallback"
+    assert out.reason == "length_exceeded"
+    assert out.text == ZH_EXPECTED
+
+
 def test_refine_query_en_format_only_without_query_zh() -> None:
     """英文最终提炼只做格式/语言校验,不再接收 query_zh 语义参数。"""
     from storyline_capabilities.web_topic_query import refine_query_en
@@ -391,9 +501,9 @@ def test_zh_refine_skips_middle_oversized_token_without_cutting(monkeypatch) -> 
 
 
 def test_en_refine_strips_connectors_but_keeps_shared_phrase_words() -> None:
-    assert deterministic_refine_en("Christmas traditions of the market a night") == (
-        "Christmas traditions market night"
-    )
+    assert deterministic_refine_en(
+        "Christmas and traditions or market plus lights with food"
+    ) == "Christmas traditions market lights food"
     # 多词短语共享 Christmas 不是全局重复,必须保留
     assert deterministic_refine_en("Christmas traditions Christmas market") == (
         "Christmas traditions Christmas market"
@@ -402,8 +512,58 @@ def test_en_refine_strips_connectors_but_keeps_shared_phrase_words() -> None:
     assert deterministic_refine_en("Christmas Christmas market") == "Christmas market"
 
 
-def test_en_refine_skips_middle_oversized_token(monkeypatch) -> None:
+def test_en_refine_keeps_of_the_a_an_to_protect_proper_nouns() -> None:
+    """产品决策 C06:保留 of/the/a/an,避免拆散专有名词。"""
+    assert {"of", "the", "a", "an"}.isdisjoint(EN_CONNECTOR_TOKENS)
+    assert deterministic_refine_en("University of Oxford") == "University of Oxford"
+    assert deterministic_refine_en("The Hague") == "The Hague"
+    assert deterministic_refine_en("The Christmas Market") == "The Christmas Market"
+
+
+def test_en_ampersand_is_handled_by_char_whitelist_not_connector_set() -> None:
+    """``&`` 由统一字符规整转为空格,不再作为冗余项留在连接词集合。"""
+    assert "&" not in EN_CONNECTOR_TOKENS
+    assert normalize_query_text("Christmas & market", lang="en") == "Christmas market"
+    assert deterministic_refine_en("Christmas & market") == "Christmas market"
+
+
+def test_en_refine_default_budget_covers_full_golden_target() -> None:
+    """默认英文独立预算(160)必须覆盖 144 字符完整黄金目标,不依赖测试临时放宽。"""
+    assert config.STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS == 160
+    assert len(EN_FULL_EXPECTED) == 144
+    assert deterministic_refine_en(EN_FULL_EXPECTED) == EN_FULL_EXPECTED
+    assert validate_query(EN_FULL_EXPECTED, lang="en") == (True, "")
+
+
+def test_en_refine_exact_limit_then_stops(monkeypatch) -> None:
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 34)
+    exact = "Christmas traditions seasonal food"  # 恰好 34 字符
+    assert len(exact) == 34
+    assert deterministic_refine_en(exact) == exact
+    # 再加一个完整词就会超限 → 停止追加,不切断已有词
+    out = deterministic_refine_en(exact + " night")
+    assert out == exact
+    assert len(out) <= 34
+
+
+def test_en_refine_budget_insufficient_stops_at_whole_word(monkeypatch) -> None:
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 20)
+    out = deterministic_refine_en("christmas market outdoor plaza lights")
+    assert out == "christmas market"
+    assert len(out) <= 20
+
+
+def test_zh_and_en_budgets_are_independent(monkeypatch) -> None:
+    """英文独立预算只作用于 01b,不得改变中文 01 的默认预算与输出。"""
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 20)
+    assert deterministic_refine_zh(ZH_RAW) == ZH_EXPECTED
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 160)
     monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 20)
+    assert deterministic_refine_en(EN_FULL_EXPECTED) == EN_FULL_EXPECTED
+
+
+def test_en_refine_skips_middle_oversized_token(monkeypatch) -> None:
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 20)
     out = deterministic_refine_en("christmas " + "A" * 30 + " market")
     assert out == "christmas market"
 

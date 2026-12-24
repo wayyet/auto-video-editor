@@ -839,19 +839,18 @@ EN_GOLDEN = (
 def test_bilingual_golden_sample_end_to_end(tmp_path, monkeypatch) -> None:
     """ZH 黄金样例 → 受控翻译桩 → EN 黄金样例,且该串真正传给 cap_topic。
 
-    EN_GOLDEN 共 144 字符,超过默认 120 上限;本用例验证的是「翻译映射与审计」,
-    因此把预算放宽到配置允许的上限(300)。默认预算下的整词截断行为由
-    test_web_topic_query_spec 的长度预算用例单独锁定。
+    EN_GOLDEN 共 144 字符,由英文独立预算(默认 160)覆盖,不临时放宽配置;
+    默认中文预算 120 不参与英文线。本用例验证翻译映射、审计、Hash 与实参一致。
     """
     captured: dict = {}
     monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(EN_GOLDEN))
     monkeypatch.setattr(node_mod, "cap_topic", _fake_cap(captured, _ok_cap_result(EN_GOLDEN)))
     _patch_en_config(monkeypatch)
     monkeypatch.setattr(node_mod.config, "STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE", False)
-    monkeypatch.setattr(node_mod.config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 300)
 
     storyline_search_web_topic_en_node(_state(tmp_path, storyline_targets={"query": ZH_GOLDEN}))
 
+    assert len(EN_GOLDEN) == 144
     assert captured["query"] == EN_GOLDEN
     doc = _read_artifact(tmp_path)
     assert doc["query"] == EN_GOLDEN
@@ -862,6 +861,39 @@ def test_bilingual_golden_sample_end_to_end(tmp_path, monkeypatch) -> None:
     assert audit["query_en"] == EN_GOLDEN
     assert audit["refine_mode"] == "deterministic"
     assert audit["translator"]
+    assert audit["en_max_chars"] == node_mod.config.STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS
+    assert audit["en_max_chars"] >= len(EN_GOLDEN)
+
+
+def test_en_budget_applies_before_hash_and_search(tmp_path, monkeypatch) -> None:
+    """英文预算在翻译后、Hash 与 cap_topic 之前生效;产物 query/Hash/实参一致。"""
+    long_en = (
+        "Christmas traditions activities festive decorations seasonal food "
+        "night mall Christmas market outdoor plaza lights dome decorations market crowd"
+    )
+    expected = "Christmas traditions activities festive"
+    assert len(expected) == 39 and len(long_en) > 40
+    captured: dict = {}
+    monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(long_en))
+    monkeypatch.setattr(
+        node_mod, "cap_topic", _fake_cap(captured, _ok_cap_result(expected))
+    )
+    _patch_en_config(monkeypatch)
+    monkeypatch.setattr(node_mod.config, "STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE", False)
+    monkeypatch.setattr(node_mod.config, "STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 40)
+
+    storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_targets={"query": "圣诞市集 外广场灯光"})
+    )
+
+    assert captured["query"] == expected
+    doc = _read_artifact(tmp_path)
+    assert doc["query"] == expected
+    assert doc["query_hash"] == hashlib.sha256(expected.encode("utf-8")).hexdigest()
+    assert doc["request_hash"] == _hash_of(expected)
+    audit = doc["query_translation"]
+    assert audit["query_en"] == expected
+    assert audit["en_max_chars"] == 40
 
 
 def test_translation_unavailable_writes_audit(tmp_path, monkeypatch) -> None:
@@ -882,8 +914,9 @@ def test_translation_unavailable_writes_audit(tmp_path, monkeypatch) -> None:
     assert audit["refine_reason"] == "real_llm_unavailable"
     assert set(audit) >= {
         "query_zh", "query_zh_refined", "query_zh_converged", "query_en",
-        "translator", "refine_mode", "refine_reason",
+        "translator", "refine_mode", "refine_reason", "en_max_chars",
     }
+    assert audit["en_max_chars"] == node_mod.config.STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS
 
 
 def test_feature_disabled_writes_audit(tmp_path, monkeypatch) -> None:

@@ -675,10 +675,10 @@ def build_web_topic_query(state: WorkflowState) -> str:
 def build_refined_web_topic_query(
     state: WorkflowState, *, use_llm: bool | None = None
 ) -> RefinedQuery:
-    """01 / 01b 共用的最终中文检索词入口（确定性提炼 + 可选 LLM 语义增强）。
+    """01 / 01b 共用的最终中文检索词入口（确定性提炼 + 可选 LLM 基线关键词优选）。
 
     先由纯函数 :func:`build_web_topic_query` 得到规范化的确定性基线，再按配置
-    尝试 LLM 语义提炼；无论走哪条路径，返回值都保证通过 ``validate_query(..., lang="zh")``。
+    尝试 LLM 基线关键词优选（只按来源索引选词，不允许改写）；无论走哪条路径，返回值都保证通过 ``validate_query(..., lang="zh")``。
     LLM 不可用时回退确定性基线，不阻断检索，审计字段保留 ``mode``/``reason``/
     ``query_base``（确定性基线）与 ``text``（最终提交文本）。
 

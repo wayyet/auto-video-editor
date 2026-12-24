@@ -7,8 +7,9 @@
 3. 保留原有核心含义与主题范围，不新增偏离主题的内容；
 4. 中文输出中文检索词，英文输出英文检索词；英文线由提炼后的中文词翻译而来并再次规整，
    从而保证中英逐项对应；
-5. LLM 语义提炼为可选增强（``config.STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE``），
-   任何失败都回退到确定性提炼，且输出必须过 :func:`validate_query` 校验。
+5. LLM 基线关键词优选为可选增强（``config.STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE``）：
+   只能从确定性基线按来源索引选词，不允许同义改写；任何失败都回退到确定性提炼，
+   且输出必须过 :func:`validate_query` 校验。
 """
 
 from __future__ import annotations
@@ -42,10 +43,11 @@ _DISALLOWED_QUERY_CHARS = re.compile(r"[^\w ]|_", re.UNICODE)
 #: 支持的检索词语言；未知语言值不被静默当作英文处理。
 _QUERY_LANGS: tuple[str, ...] = ("zh", "en")
 
-#: 英文连接词（独立 token 时剥离，不删内容词）
-EN_CONNECTOR_TOKENS: frozenset[str] = frozenset({
-    "and", "or", "plus", "with", "of", "the", "a", "an", "&",
-})
+#: 英文连接词（独立 token 时剥离，不删内容词）。
+#: ``&`` 已由 :func:`normalize_query_text` 的正向字符白名单转为空格，不会进入该集合；
+#: ``of/the/a/an`` 按产品决策保留，避免破坏专有名词（University of Oxford / The Hague /
+#: The Christmas Market）。
+EN_CONNECTOR_TOKENS: frozenset[str] = frozenset({"and", "or", "plus", "with"})
 
 #: 中文结构词/低信息量词：剥离职守词尾，不碰核心主题词（如「活动」「应景食物」）
 ZH_STRUCTURAL_SUFFIXES: tuple[str, ...] = (
@@ -98,23 +100,27 @@ _QUERY_LLM_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-_QUERY_LLM_SYSTEM = (
-    "你是短视频网页话题检索词提炼器。把用户给出的候选检索内容提炼为高质量检索关键词数组。"
-    "硬性规则："
-    "1) 只能使用输入中出现过的完整关键词，保留核心含义、主题范围与原有关键词顺序，"
-    "不新增偏离主题的内容，不过度删减；"
-    "2) 删除素材描述句、连接词、重复词、低信息量词、结构词（开场/核心展示/收尾等）；"
-    "3) 每个元素是一个检索关键词短语，内部不含逗号、顿号、句号、分号及其他连接符；"
-    "4) 只输出中文关键词，不输出解释、标点或英文；"
-    "5) 关键词总数不超过 12 个；"
-    "6) 每个关键词必须给出 source_indices：它对应的输入关键词下标（从 0 开始，可多选），"
-    "text 必须是这些输入关键词按顺序拼接后的原文，不得改写、缩写或新增字词。"
-    "示例：输入「圣诞节习俗 活动 节日氛围布置」"
-    '→ 输出 {"keywords":[{"text":"圣诞节习俗","source_indices":[0]},'
-    '{"text":"节日氛围布置","source_indices":[2]}]}'
-)
+def _build_query_llm_system(max_keywords: int) -> str:
+    """按当前中文关键词数量上限生成 System Prompt，保证 Prompt 与 validator 同口径。"""
+    return (
+        "你是短视频网页话题检索词提炼器。把用户给出的候选检索内容提炼为高质量检索关键词数组。"
+        "硬性规则："
+        "1) 只能使用输入中出现过的完整关键词，保留核心含义、主题范围与原有关键词顺序，"
+        "不新增偏离主题的内容，不过度删减；"
+        "2) 删除素材描述句、连接词、重复词、低信息量词、结构词（开场/核心展示/收尾等）；"
+        "3) 每个元素是一个检索关键词短语，内部不含逗号、顿号、句号、分号及其他连接符；"
+        "4) 只输出中文关键词，不输出解释、标点或英文；"
+        f"5) 关键词总数不超过 {int(max_keywords)} 个；"
+        "6) 每个关键词必须给出 source_indices：它对应的输入关键词下标（从 0 开始，可多选），"
+        "text 必须是这些输入关键词按顺序拼接后的原文，不得改写、缩写或新增字词。"
+        "示例：输入「圣诞节习俗 活动 节日氛围布置」"
+        '→ 输出 {"keywords":[{"text":"圣诞节习俗","source_indices":[0]},'
+        '{"text":"节日氛围布置","source_indices":[2]}]}'
+    )
+
+
 #: Prompt/规则版本：参与 LLM 缓存键，规则升级时旧缓存不再被误用。
-_QUERY_LLM_PROMPT_VERSION = "web-topic-query-refine-v2"
+_QUERY_LLM_PROMPT_VERSION = "web-topic-query-refine-v3"
 _LLM_CACHE_MAX = 64
 _llm_cache: dict[str, str] = {}
 
@@ -281,7 +287,9 @@ def deterministic_refine_en(raw: str) -> str:
     空格词截断或全局去重，故只剥离独立连接词与连续重复词。
 
     第19期修复：长度预算同样以完整单词为单位 —— 首个单词超长时跳过（不再
-    绕过总长限制），预算用尽即停止追加，不做字符串切片。
+    绕过总长限制），预算用尽即停止追加，不做字符串切片。英文线使用独立预算
+    ``config.STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS``，不再与中文线共用
+    ``STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS``。
     """
     text = normalize_query_text(raw, lang="en")
     if not text:
@@ -294,7 +302,7 @@ def deterministic_refine_en(raw: str) -> str:
         if cleaned and cleaned[-1].lower() == token.lower():
             continue
         cleaned.append(token)
-    max_chars = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 120))
+    max_chars = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS", 160))
     out: list[str] = []
     total = 0
     for token in cleaned:
@@ -381,7 +389,12 @@ def _normalize_source_indices(raw: Any) -> Any:
 
 
 def refine_query_zh(raw: str, *, use_llm: bool | None = None) -> RefinedQuery:
-    """中文检索词最终提炼入口（01 与 01b 共用，保证两线同源同序）。"""
+    """中文检索词最终提炼入口（01 与 01b 共用，保证两线同源同序）。
+
+    LLM 分支定位为「基线关键词优选」：只能通过 ``source_indices`` 引用确定性基线
+    的完整关键词（按基线顺序严格递增，允许多索引无分隔拼接），不接受改写或新增；
+    任一候选不合法即整体回退确定性基线。
+    """
     baseline = deterministic_refine_zh(raw)
     if not baseline:
         return RefinedQuery("", "deterministic")
@@ -401,11 +414,13 @@ def refine_query_zh(raw: str, *, use_llm: bool | None = None) -> RefinedQuery:
         return RefinedQuery(
             baseline, "deterministic_fallback", "real_llm_unavailable", query_base=baseline
         )
+    max_chars = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 120))
+    max_keywords = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS", 12))
     try:
         from storyline_capabilities.vlm_client import chat_json_with_trace
 
         obj, trace = chat_json_with_trace(
-            system_prompt=_QUERY_LLM_SYSTEM,
+            system_prompt=_build_query_llm_system(max_keywords),
             user_prompt=baseline,
             schema=_QUERY_LLM_SCHEMA,
             client=llm,
@@ -422,7 +437,6 @@ def refine_query_zh(raw: str, *, use_llm: bool | None = None) -> RefinedQuery:
                 baseline, "deterministic_fallback", "llm_schema_invalid", query_base=baseline
             )
         baseline_tokens = _baseline_tokens(baseline)
-        max_chars = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 120))
         cleaned: list[str] = []
         for item in keywords:
             if isinstance(item, dict):
@@ -471,7 +485,6 @@ def refine_query_zh(raw: str, *, use_llm: bool | None = None) -> RefinedQuery:
                     query_base=baseline,
                 )
             cleaned.append(token)
-        max_keywords = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS", 12))
         if len(cleaned) > max_keywords:
             return RefinedQuery(
                 baseline, "deterministic_fallback", "too_many_keywords",
