@@ -126,6 +126,13 @@ def speech_synthesize(args: dict, ctx: RunContext) -> ToolResult:
         if voice_str:
             voice = voice_str
 
+    lang_value = args.get("lang")
+    lang: str | None = None
+    if lang_value is not None:
+        lang_str = str(lang_value).strip()
+        if lang_str:
+            lang = lang_str
+
     preferred = str(args.get("preferred_provider") or "auto").strip().lower()
     if preferred != "auto" and preferred not in _KNOWN_PROVIDER_ALIASES:
         return ToolResult(
@@ -153,14 +160,18 @@ def speech_synthesize(args: dict, ctx: RunContext) -> ToolResult:
     for attempt in range(retries + 1):
         try:
             if backend == "jianying":
-                result = _get_sami_client().synthesize(
-                    text, voice=voice, speed=speed
-                )
+                kwargs: dict[str, Any] = {"voice": voice, "speed": speed}
+                if lang is not None:
+                    kwargs["lang"] = lang
+                result = _get_sami_client().synthesize(text, **kwargs)
             else:
                 result = call_firered_tts(text, voice=voice, speed=speed)
         except TTSUnavailable as exc:
             last_error_text = f"[ERROR] {backend} TTS failed: {exc}"
-            # 不区分 param_error:本函数入参已全部校验,这里都是 transient
+            # 2026-12-24(§8.2):确定性失败(如未分类 TaskFailed/音色无效)不重试;
+            # 通用 TTSUnavailable 无 retryable 属性时按 transient 处理(旧行为)。
+            if getattr(exc, "retryable", True) is False:
+                break
             if attempt >= retries:
                 break
             time.sleep(float(backoff) * (2 ** attempt))
@@ -179,20 +190,23 @@ def speech_synthesize(args: dict, ctx: RunContext) -> ToolResult:
             data["voice"] = voice
         if speed is not None:
             data["speed"] = speed
+        if lang is not None:
+            data["lang"] = lang
         if backend == "jianying":
-            # 剪映音色解析结果透出(voice=显示名,speaker=speaker_id;
-            # 请求音色未知回落默认时客户端会另记 voice_requested)
+            # 剪映音色解析结果透出(voice=显示名,speaker=speaker_id)
             data["speaker"] = result.get("speaker")
             resolved_voice = result.get("voice")
             if resolved_voice:
                 data["resolved_voice"] = resolved_voice
+            if result.get("attempts") is not None:
+                data["attempts"] = result.get("attempts")
         return ToolResult(
             text=f"{backend} TTS synthesized {len(text)} chars in {data['elapsed_seconds']}s "
             f"({data['retry_attempts'] + 1} attempt(s))",
             data=data,
         )
 
-    # 所有重试耗尽
+    # 所有重试耗尽(或确定性错误提前终止)
     return ToolResult(
         text="[ERROR] all TTS attempts failed: " + last_error_text,
         data={

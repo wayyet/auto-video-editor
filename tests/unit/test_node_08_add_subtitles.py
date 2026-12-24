@@ -924,7 +924,19 @@ def test_zh_voiceover_written_at_group_spans(tmp_path: Path) -> None:
     out = add_subtitles(state)
 
     summary = out["voiceover_summary"]
-    assert summary == {"provider": "firered", "stub_count": 0, "total": 2, "written": 2, "failed": 0}
+    # 2026-12-24:summary 拆分 synthesized/tts_failed/invalid_audio/placement_failed
+    # /not_written;failed 仅作"未写入"兼容别名
+    assert summary["provider"] == "firered"
+    assert summary["stub_count"] == 0
+    assert summary["total"] == 2 and summary["expected"] == 2
+    assert summary["synthesized"] == 2
+    assert summary["tts_failed"] == 0
+    assert summary["invalid_audio"] == 0
+    assert summary["placement_failed"] == 0
+    assert summary["written"] == 2
+    assert summary["not_written"] == 0
+    assert summary["failed"] == 0
+    assert summary["failed_segments"] == []
     draft = json.loads(draft_file.read_text(encoding="utf-8"))
     vo_tracks = [t for t in draft["tracks"] if t["type"] == "audio"]
     assert len(vo_tracks) == 1
@@ -979,7 +991,7 @@ def test_zh_voiceover_clamped_to_draft_duration(tmp_path: Path) -> None:
 
 
 def test_zh_voiceover_bad_wav_counted_failed(tmp_path: Path) -> None:
-    """WAV 缺失的段跳过并计入 failed;有效段照常写入。"""
+    """WAV 缺失的段跳过并计入 invalid_audio;有效段照常写入。"""
     draft_file = _write_draft(tmp_path, _zh_draft())
     entries = _vo_entries(tmp_path)
     entries[1]["path"] = str(tmp_path / "storyline" / "missing.wav")
@@ -987,11 +999,104 @@ def test_zh_voiceover_bad_wav_counted_failed(tmp_path: Path) -> None:
 
     out = add_subtitles(state)
 
-    assert out["voiceover_summary"]["written"] == 1
-    assert out["voiceover_summary"]["failed"] == 1
+    summary = out["voiceover_summary"]
+    assert summary["written"] == 1
+    assert summary["failed"] == 1  # 兼容别名 = not_written
+    assert summary["not_written"] == 1
+    assert summary["invalid_audio"] == 1
+    assert summary["tts_failed"] == 0
+    assert summary["failed_segments"][0]["stage"] == "wav_validation"
+    assert summary["failed_segments"][0]["voiceover_id"] == "voiceover_0002"
     draft = json.loads(draft_file.read_text(encoding="utf-8"))
     vo_tracks = [t for t in draft["tracks"] if t["type"] == "audio"]
     assert len(vo_tracks[0]["segments"]) == 1
+
+
+def test_zh_voiceover_partial_tts_failure_classified(tmp_path: Path) -> None:
+    """一段 TTS 失败(带 error/failure_type) → tts_failed 单列,不冒充 WAV/落盘失败。"""
+    draft_file = _write_draft(tmp_path, _zh_draft())
+    entries = _vo_entries(tmp_path)
+    entries[1].update(
+        {
+            "path": "",
+            "duration": 0,
+            "provider": "jianying",
+            "status": "failed",
+            "failure_type": "provider_task_failed_unclassified",
+            "provider_code": "40402002",
+            "error": "SAMI Error: TTSInvalidText (Code: 40402002)",
+        }
+    )
+    state = _vo_state(draft_file, tmp_path, entries)
+
+    out = add_subtitles(state)
+
+    summary = out["voiceover_summary"]
+    assert summary["expected"] == 2 and summary["total"] == 2
+    assert summary["synthesized"] == 1
+    assert summary["tts_failed"] == 1
+    assert summary["invalid_audio"] == 0
+    assert summary["placement_failed"] == 0
+    assert summary["written"] == 1
+    assert summary["not_written"] == 1
+    seg = summary["failed_segments"][0]
+    assert seg["voiceover_id"] == "voiceover_0002"
+    assert seg["stage"] == "tts_synthesis"
+    assert seg["failure_type"] == "provider_task_failed_unclassified"
+    assert seg["provider_code"] == "40402002"
+
+
+def test_zh_voiceover_expected_from_script_group_count(tmp_path: Path) -> None:
+    """期望段数取中文脚本 group_scripts 段数,不只看 voiceover.json 条目数。"""
+    draft_file = _write_draft(tmp_path, _zh_draft())
+    entries = _vo_entries(tmp_path)
+    entries.pop()  # 只生成 1 段,但脚本有 2 组
+    state = _vo_state(draft_file, tmp_path, entries)
+    script_file = tmp_path / "script.json"
+    script_file.write_text(
+        json.dumps(
+            {
+                "group_scripts": [
+                    {"group_id": "group_0001", "narration": "第一句"},
+                    {"group_id": "group_0002", "narration": "第二句"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    state["storyline_script_artifact"] = str(script_file)
+
+    out = add_subtitles(state)
+
+    summary = out["voiceover_summary"]
+    assert summary["expected"] == 2
+    assert summary["total"] == 2
+    assert summary["written"] == 1
+    assert summary["not_written"] == 1
+    assert summary["failed"] == 1
+
+
+def test_zh_voiceover_placement_failure_classified(tmp_path: Path) -> None:
+    """音频有效但组区间映射不到 → placement_failed(group_mapping),不算 TTS 失败。"""
+    draft_file = _write_draft(tmp_path, _zh_draft())
+    entries = _vo_entries(tmp_path)
+    entries[1]["group_id"] = "group_9999"  # plan 无此组
+    state = _vo_state(draft_file, tmp_path, entries)
+
+    out = add_subtitles(state)
+
+    summary = out["voiceover_summary"]
+    assert summary["synthesized"] == 2
+    assert summary["tts_failed"] == 0
+    assert summary["invalid_audio"] == 0
+    assert summary["placement_failed"] == 1
+    assert summary["written"] == 1
+    assert summary["not_written"] == 1
+    seg = summary["failed_segments"][0]
+    assert seg["voiceover_id"] == "voiceover_0002"
+    assert seg["stage"] == "group_mapping"
+    assert seg["failure_type"] == "group_span_missing"
 
 
 def test_zh_voiceover_preserves_human_music_track(tmp_path: Path) -> None:

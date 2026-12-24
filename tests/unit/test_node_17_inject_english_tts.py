@@ -40,6 +40,21 @@ def _state_with_segments(segments: list[dict]) -> dict:
     }
 
 
+@pytest.fixture(autouse=True)
+def _isolate_voice_state(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """隔离"上一次音色"状态文件。
+
+    2026-12-24 起 ``lang="en"`` 只有一条已验证英文音色;若真实状态文件里
+    恰好是它,``pick_non_repeating_speaker`` 会按 fail-closed 报错。用例间
+    必须互相隔离,不读仓库真实状态。
+    """
+    import jy_common.jianying_tts as jy_tts
+
+    monkeypatch.setattr(
+        jy_tts, "_LAST_VOICE_STATE_PATH", tmp_path / ".last_voice_state.json"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 1. 空字幕段 → 不报错,只返回 None + done 标记
 # ---------------------------------------------------------------------------

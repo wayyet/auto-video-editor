@@ -388,10 +388,15 @@ def test_synthesize_connect_error_raises_after_retries(tmp_path: Path) -> None:
         device_id="d",
         iid="i",
         retries=2,
+        retry_backoff_s=0.0,
     )
     with pytest.raises(TTSUnavailable) as exc_info:
         client.synthesize("x")
-    assert "重试 2 次" in str(exc_info.value)
+    # 2026-12-24:文案明确"最多调用 N 次",不再写易误解的"重试 N 次"
+    assert "最多调用 2 次" in str(exc_info.value)
+    assert exc_info.value.failure_type == "transient_transport"  # type: ignore[attr-defined]
+    assert exc_info.value.retryable is True  # type: ignore[attr-defined]
+    assert exc_info.value.attempts == 2  # type: ignore[attr-defined]
 
 
 def test_synthesize_ffmpeg_failure_raises(tmp_path: Path) -> None:
@@ -465,7 +470,10 @@ def test_synthesize_retry_recovers_on_second_attempt(tmp_path: Path) -> None:
 # ---------------------------------------------------------------------------
 # (i) 音色回退 + voice_requested 留痕
 # ---------------------------------------------------------------------------
-def test_synthesize_unknown_voice_falls_back_to_default(tmp_path: Path) -> None:
+def test_synthesize_unknown_voice_raises_instead_of_falling_back(tmp_path: Path) -> None:
+    """2026-12-24(§8.2):未知音色直接失败,不再静默回落中文默认音色。"""
+    from jy_common.tts_client import TTSUnavailable
+
     factory = _FakeConnect(_happy_frames())
     client = JianYingSamiClient(
         ws_factory=factory,
@@ -474,10 +482,12 @@ def test_synthesize_unknown_voice_falls_back_to_default(tmp_path: Path) -> None:
         iid="i",
         retries=1,
     )
-    out = client.synthesize("x", voice="胡编的音色")
-    assert out["speaker"] == "zh_male_iclvop_xiaolinkepu"  # 默认清亮男声
-    assert out["voice"] == "清亮男声"
-    assert out["voice_requested"] == "胡编的音色"
+    with pytest.raises(TTSUnavailable) as exc_info:
+        client.synthesize("x", voice="胡编的音色")
+    assert "未知音色" in str(exc_info.value)
+    assert exc_info.value.failure_type == "invalid_speaker"  # type: ignore[attr-defined]
+    assert exc_info.value.retryable is False  # type: ignore[attr-defined]
+    assert factory.ws is None  # 未发起网络请求
 
 
 def test_synthesize_none_voice_uses_default(tmp_path: Path) -> None:
@@ -659,3 +669,131 @@ def test_pick_non_repeating_speaker_raises_when_table_empty(
     monkeypatch.setattr(jianying_tts, "list_all_speakers", lambda: [])
     with pytest.raises(VoiceSelectionError):
         pick_non_repeating_speaker()
+
+
+# ---------------------------------------------------------------------------
+# (n) 2026-12-24:语言感知音色选择 + 结构化失败分类(console-504dca0ee0f4)
+# ---------------------------------------------------------------------------
+def test_pick_non_repeating_speaker_filters_by_lang() -> None:
+    """lang=en 只从已验证英文候选池选;lang=zh 不选未验证的 BV*/BR*。"""
+    speaker_id, name = pick_non_repeating_speaker(lang="en")
+    assert speaker_id == "en_female_kat_clone2"
+    assert name == "英语女王"
+
+    verified_zh = {sid for sid, _ in jianying_tts.list_speakers_for_lang("zh")}
+    assert "zh_male_iclvop_xiaolinkepu" in verified_zh
+    assert "BV506_streaming" not in verified_zh  # 未验证音色不进入严格候选池
+    for _ in range(20):
+        sid, _name = pick_non_repeating_speaker(lang="zh")
+        assert sid in verified_zh
+
+
+def test_pick_non_repeating_speaker_raises_when_lang_pool_empty(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """该语言没有已验证音色 → 带语言信息的 VoiceSelectionError,不跨语言 fallback。"""
+    monkeypatch.setattr(
+        jianying_tts,
+        "list_all_speakers",
+        lambda: [("BV506_streaming", "Adorable Girl (English)")],
+    )
+    with pytest.raises(VoiceSelectionError) as exc_info:
+        pick_non_repeating_speaker(lang="zh")
+    assert "zh" in str(exc_info.value)
+
+
+def test_synthesize_lang_mismatch_rejects_unverified_voice() -> None:
+    from jy_common.tts_client import TTSUnavailable
+
+    client = JianYingSamiClient(
+        ws_factory=_FakeConnect(_happy_frames()),
+        ffmpeg_runner=_wav_writer_runner(),
+        device_id="d",
+        iid="i",
+        retries=1,
+    )
+    with pytest.raises(TTSUnavailable) as exc_info:
+        client.synthesize("hello", voice="清亮男声", lang="en")
+    assert exc_info.value.failure_type == "unsupported_voice_language"  # type: ignore[attr-defined]
+    assert exc_info.value.retryable is False  # type: ignore[attr-defined]
+
+
+def test_synthesize_lang_en_uses_verified_default() -> None:
+    factory = _FakeConnect(_happy_frames())
+    client = JianYingSamiClient(
+        ws_factory=factory,
+        ffmpeg_runner=_wav_writer_runner(),
+        device_id="d",
+        iid="i",
+        retries=1,
+    )
+    out = client.synthesize("hello", lang="en")
+    assert out["speaker"] == "en_female_kat_clone2"
+    assert out["voice"] == "英语女王"
+    assert out["lang"] == "en"
+    sent = factory.ws.sent if factory.ws else []
+    assert json.loads(sent[0])["payload"].find("en_female_kat_clone2") >= 0
+
+
+def test_synthesize_task_failed_40402002_not_retried() -> None:
+    """未确认语义的 TaskFailed(40402002)归为 unclassified 且不重发相同请求。"""
+    from jy_common.tts_client import TTSUnavailable
+
+    class _CountingConnect(_FakeConnect):
+        calls = 0
+
+        def __call__(self, url: str, **kwargs: Any) -> "_CountingConnect":
+            _CountingConnect.calls += 1
+            return super().__call__(url, **kwargs)
+
+    frames = [
+        json.dumps(
+            {
+                "event": "TaskFailed",
+                "status_code": 40402002,
+                "status_text": "TTSInvalidText",
+            }
+        )
+    ]
+    client = JianYingSamiClient(
+        ws_factory=_CountingConnect(frames),
+        ffmpeg_runner=_wav_writer_runner(),
+        device_id="d",
+        iid="i",
+        retries=2,
+        retry_backoff_s=0.0,
+    )
+    with pytest.raises(TTSUnavailable) as exc_info:
+        client.synthesize("x")
+    exc = exc_info.value
+    assert _CountingConnect.calls == 1  # 确定性错误不重试
+    assert exc.attempts == 1  # type: ignore[attr-defined]
+    assert exc.failure_type == "provider_task_failed_unclassified"  # type: ignore[attr-defined]
+    assert exc.provider_code == "40402002"  # type: ignore[attr-defined]
+    assert exc.retryable is False  # type: ignore[attr-defined]
+
+
+def test_synthesize_transient_retry_recovers_with_attempts(
+    tmp_path: Path,
+) -> None:
+    """瞬时错误重试成功时记录 attempts;首次失败不污染结果。"""
+    calls = {"n": 0}
+
+    class _FlakyConnect(_FakeConnect):
+        def __call__(self, url: str, **kwargs: Any) -> "_FlakyConnect":
+            calls["n"] += 1
+            if calls["n"] == 1:
+                return _FlakyConnect([], connect_error=OSError("conn refused"))
+            return _FlakyConnect(_happy_frames())
+
+    client = JianYingSamiClient(
+        ws_factory=_FlakyConnect([]),
+        ffmpeg_runner=_wav_writer_runner(),
+        device_id="d",
+        iid="i",
+        retries=2,
+        retry_backoff_s=0.0,
+    )
+    out = client.synthesize("x")
+    assert out["attempts"] == 2
+    assert calls["n"] == 2

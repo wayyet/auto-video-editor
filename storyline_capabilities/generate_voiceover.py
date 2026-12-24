@@ -18,6 +18,7 @@ OpenStoryline copy,但去 ``NodeState`` 依赖、去掉 BaseNode 框架 — 本�
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -29,6 +30,7 @@ from typing import Any, Optional
 from jy_common.jianying_tts import (
     VoiceSelectionError,
     pick_non_repeating_speaker,
+    speaker_supports_lang,
     write_last_used_speaker_id,
 )
 from storyline_capabilities.prompts import render_prompt
@@ -224,6 +226,11 @@ def _infer_tts_params(
 # ---------------------------------------------------------------------------
 # 单段合成(核心)
 # ---------------------------------------------------------------------------
+def _text_hash(text: str) -> str:
+    """旁白文本 SHA-256(事件/产物只记指纹,不落旁白原文)。"""
+    return hashlib.sha256(str(text or "").encode("utf-8")).hexdigest()
+
+
 def _synthesize_segment(
     *,
     text: str,
@@ -238,6 +245,229 @@ def _synthesize_segment(
     return tts_client.synthesize(
         text=text, wav_path=wav_path, params=tts_params
     )
+
+
+def _entry_audio_ok(entry: dict[str, Any]) -> bool:
+    """entry 是否已有可用的成功音频(路径存在、非空、时长 > 0、无 error)。"""
+    if entry.get("error") or entry.get("status") == "failed":
+        return False
+    path = str(entry.get("path") or "")
+    if not path:
+        return False
+    try:
+        if not Path(path).is_file() or Path(path).stat().st_size <= 44:
+            return False
+    except OSError:
+        return False
+    return int(entry.get("duration") or 0) > 0
+
+
+#: QA 自动修复允许重试的段级失败类型(确定性输入错误/未分类 TaskFailed 不重试)
+RETRYABLE_FAILURE_TYPES: frozenset[str] = frozenset({
+    "transient_transport",
+    "provider_transient",
+    "unsupported_voice_language",
+    "invalid_speaker",
+    "voice_selection_failed",
+    "unknown_error",
+    "synthesis_exception",
+    "invalid_audio",
+})
+
+
+def retry_failed_voiceover_entries(
+    *,
+    voiceover_doc: dict[str, Any],
+    group_scripts: list[dict[str, Any]],
+    output_dir: Path,
+    lang: str = "zh",
+    tts_client: Optional[TTSClient] = None,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    """QA repair 专用:只重合成失败/无效段,已成功且有效的 WAV 保留不重复合成。
+
+    可恢复类型见 :data:`RETRYABLE_FAILURE_TYPES`;``invalid_text``、
+    ``provider_task_failed_unclassified`` 等确定性错误不做同 payload 重试。
+    语言不匹配/无效 speaker 会切换到已验证支持目标语言的音色;瞬态错误可
+    复用原已验证音色。
+
+    Returns:
+        ``(updated_doc, report)``;report 含 ``retried`` / ``recovered`` /
+        ``still_failed`` / ``skipped`` 段级摘要(只记 ID/类型/码,不含旁白原文)。
+    """
+    doc: dict[str, Any] = json.loads(json.dumps(voiceover_doc or {}))
+    entries = [e for e in (doc.get("voiceover") or []) if isinstance(e, dict)]
+    narration_by_group: dict[str, str] = {}
+    for group in group_scripts or []:
+        if not isinstance(group, dict):
+            continue
+        gid = str(group.get("group_id") or "")
+        text = str(group.get("narration") or "")
+        if gid and text.strip():
+            narration_by_group[gid] = text
+
+    lang_key = str(lang or doc.get("lang") or "zh")
+    base_params = dict(doc.get("params") or {})
+    client = tts_client or get_default_tts_client()
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    report: dict[str, Any] = {
+        "retried": [],
+        "recovered": [],
+        "still_failed": [],
+        "skipped": [],
+    }
+
+    for entry in entries:
+        vid = str(entry.get("voiceover_id") or "")
+        gid = str(entry.get("group_id") or "")
+        if _entry_audio_ok(entry):
+            continue  # 已成功段保留,不重复合成
+        failure_type = str(
+            entry.get("failure_type")
+            or ("invalid_audio" if not entry.get("error") else "unknown_error")
+        )
+        if failure_type not in RETRYABLE_FAILURE_TYPES:
+            report["skipped"].append(
+                {"voiceover_id": vid, "failure_type": failure_type, "reason": "not_retryable"}
+            )
+            continue
+        text = narration_by_group.get(gid, "")
+        if not text.strip():
+            report["skipped"].append(
+                {"voiceover_id": vid, "failure_type": failure_type, "reason": "no_narration_text"}
+            )
+            continue
+
+        entry_speaker = str(entry.get("speaker_id") or "")
+        reuse_speaker = (
+            bool(entry_speaker)
+            and speaker_supports_lang(entry_speaker, lang_key)
+            and failure_type
+            in (
+                "transient_transport",
+                "provider_transient",
+                "unknown_error",
+                "synthesis_exception",
+                "invalid_audio",
+            )
+        )
+        if reuse_speaker:
+            speaker_id = entry_speaker
+            speaker_name = str(entry.get("speaker_name") or entry_speaker)
+        else:
+            try:
+                speaker_id, speaker_name = pick_non_repeating_speaker(lang=lang_key)
+            except VoiceSelectionError as exc:
+                report["still_failed"].append(
+                    {
+                        "voiceover_id": vid,
+                        "failure_type": "voice_selection_failed",
+                        "reason": str(exc),
+                    }
+                )
+                entry.update(
+                    {
+                        "status": "failed",
+                        "failure_type": "voice_selection_failed",
+                        "error": f"voice_selection_failed: {exc}",
+                    }
+                )
+                continue
+            write_last_used_speaker_id(speaker_id)
+
+        params = dict(base_params)
+        params["voice"] = speaker_name
+        params["voice_speaker_id"] = speaker_id
+        params["lang"] = lang_key
+        report["retried"].append(
+            {"voiceover_id": vid, "failure_type": failure_type, "speaker_id": speaker_id}
+        )
+        try:
+            result = _synthesize_segment(
+                text=text,
+                output_dir=output_dir,
+                voiceover_id=vid or f"voiceover_{len(report['retried']):04d}",
+                tts_client=client,
+                tts_params=params,
+            )
+        except Exception as e:  # noqa: BLE001 — 单段异常隔离,不阻断其它段
+            entry.update(
+                {
+                    "status": "failed",
+                    "failure_type": "synthesis_exception",
+                    "attempts": None,
+                    "error": f"synthesize exception: {e!r}",
+                }
+            )
+            report["still_failed"].append(
+                {"voiceover_id": vid, "failure_type": "synthesis_exception"}
+            )
+            continue
+
+        ok = (
+            not result.error
+            and int(result.duration_ms or 0) > 0
+            and bool(str(result.wav_path or ""))
+        )
+        entry.update(
+            {
+                "lang": lang_key,
+                "provider": result.provider,
+                "speaker_id": result.speaker_id or speaker_id,
+                "speaker_name": result.speaker_name or speaker_name,
+                "status": "succeeded" if ok else "failed",
+                "path": str(result.wav_path),
+                "duration": int(result.duration_ms or 0),
+                "duration_ms": int(result.duration_ms or 0),
+                "failure_type": None if ok else (result.failure_type or "unknown_error"),
+                "provider_code": result.provider_code,
+                "attempts": result.attempts,
+                "error": result.error,
+                "raw_text_hash": _text_hash(text),
+                "tts_text_hash": _text_hash(text),
+            }
+        )
+        if ok:
+            report["recovered"].append({"voiceover_id": vid, "speaker_id": speaker_id})
+        else:
+            report["still_failed"].append(
+                {
+                    "voiceover_id": vid,
+                    "failure_type": entry.get("failure_type"),
+                    "provider_code": result.provider_code,
+                }
+            )
+
+    succeeded = sum(1 for e in entries if _entry_audio_ok(e))
+    failed = len(entries) - succeeded
+    doc["voiceover"] = entries
+    doc["requested_count"] = len(entries)
+    doc["succeeded_count"] = succeeded
+    doc["failed_count"] = failed
+    doc["lang"] = lang_key
+    if failed == 0:
+        doc["status"] = "succeeded"
+    elif succeeded == 0:
+        doc["status"] = "failed"
+    else:
+        doc["status"] = "partial_failed"
+    first_ok = next((e for e in entries if _entry_audio_ok(e)), None)
+    if first_ok is not None:
+        doc["speaker"] = first_ok.get("speaker_name") or doc.get("speaker") or ""
+        doc["speaker_id"] = first_ok.get("speaker_id") or doc.get("speaker_id") or ""
+    doc["errors"] = [
+        f"{e.get('voiceover_id')}: failure_type={e.get('failure_type')}"
+        + (
+            f", provider_code={e.get('provider_code')}"
+            if e.get("provider_code")
+            else ""
+        )
+        + f": {e.get('error')}"
+        for e in entries
+        if e.get("error") or e.get("status") == "failed"
+    ]
+    return doc, report
 
 
 # ---------------------------------------------------------------------------
@@ -305,6 +535,13 @@ def generate_voiceover(
             "stub_count": 0,
             "method": "no_input",
             "params_degrade_reason": "no_input",
+            "requested_count": 0,
+            "succeeded_count": 0,
+            "failed_count": 0,
+            "lang": lang,
+            "speaker": "",
+            "speaker_id": "",
+            "status": "skipped",
         }
 
     # 1. 取供应商配置 + 推断参数
@@ -330,23 +567,34 @@ def generate_voiceover(
 
     # 1b. 2026-12-21:jianying 的 voice 不再由 LLM 从固定枚举里选(tts_ref.yaml
     # 已移除该枚举),改为每次从本地音色表 jy_common/jianying_tts_speakers.csv
-    # 动态选一条与"上一次成功合成用过的记录"不同的记录;中文配音与英文配音
-    # 共用同一份"上一次记录"状态,且互相可复用对方语言下的音色(用户
-    # 2026-12-21 决策)。选不出不同记录(表空/候选池只剩上一次那条)时,
-    # 整组直接判失败,绝不回落沿用旧记录继续合成。
+    # 动态选一条与"上一次实际发起合成的记录"不同的记录。
+    # 2026-12-24(console-504dca0ee0f4):语言约束优先于轮换约束 —— 按本次
+    # 输出语言 lang 从**已验证**支持该语言的候选池选,未验证音色(BV*/BR*)
+    # 不进入候选池,也不跨语言 fallback;选不出时整组判失败。
     picked_speaker_id: Optional[str] = None
+    picked_name: Optional[str] = None
     if provider_name == "jianying":
         try:
-            picked_speaker_id, picked_name = pick_non_repeating_speaker()
+            picked_speaker_id, picked_name = pick_non_repeating_speaker(lang=lang)
         except VoiceSelectionError as exc:
             voiceover_failed = [
                 {
                     "voiceover_id": f"voiceover_{i:04d}",
                     "group_id": (group or {}).get("group_id") or f"group_{i:04d}",
+                    "lang": lang,
+                    "provider": provider_name,
+                    "speaker_id": "",
+                    "speaker_name": "",
+                    "status": "failed",
                     "path": "",
                     "duration": 0,
-                    "provider": provider_name,
+                    "duration_ms": 0,
+                    "failure_type": "voice_selection_failed",
+                    "provider_code": None,
+                    "attempts": 0,
                     "error": f"voice_selection_failed: {exc}",
+                    "raw_text_hash": _text_hash((group or {}).get("narration") or ""),
+                    "tts_text_hash": _text_hash((group or {}).get("narration") or ""),
                 }
                 for i, group in enumerate(group_scripts, start=1)
             ]
@@ -354,14 +602,22 @@ def generate_voiceover(
                 "voiceover": voiceover_failed,
                 "provider": provider_name,
                 "params": tts_params,
-                "errors": [f"voice_selection_failed: {exc}"],
+                "errors": [f"voice_selection_failed: lang={lang}: {exc}"],
                 "stub_count": 0,
                 "method": "voice_selection_failed",
                 "params_degrade_reason": f"voice_selection_failed:{exc}",
+                "requested_count": len(voiceover_failed),
+                "succeeded_count": 0,
+                "failed_count": len(voiceover_failed),
+                "lang": lang,
+                "speaker": "",
+                "speaker_id": "",
+                "status": "failed",
             }
         tts_params = dict(tts_params or {})
         tts_params["voice"] = picked_name
         tts_params["voice_speaker_id"] = picked_speaker_id
+        tts_params["lang"] = lang
         # 选出即落盘为"上一次"(而不是等全部分段合成成功后才提交):这次任务
         # 已经决定要用这条记录去合成,无论后续逐段合成是否全部成功,下一次
         # 任务都应当轮换到别的记录,不应该因为网络层失败就重复选到同一条。
@@ -379,19 +635,33 @@ def generate_voiceover(
         group_id = (group or {}).get("group_id") or f"group_{i:04d}"
         raw_text = (group or {}).get("narration") or ""
         voiceover_id = f"voiceover_{i:04d}"
+        raw_hash = _text_hash(raw_text)
 
         if not raw_text.strip():
             voiceover.append(
                 {
                     "voiceover_id": voiceover_id,
                     "group_id": group_id,
+                    "lang": lang,
+                    "provider": provider_name,
+                    "speaker_id": picked_speaker_id or "",
+                    "speaker_name": picked_name or "",
+                    "status": "failed",
                     "path": "",
                     "duration": 0,
-                    "provider": provider_name,
+                    "duration_ms": 0,
+                    "failure_type": "empty_narration",
+                    "provider_code": None,
+                    "attempts": 0,
                     "error": "empty narration text",
+                    "raw_text_hash": raw_hash,
+                    "tts_text_hash": raw_hash,
                 }
             )
-            errors.append(f"{voiceover_id}: empty narration")
+            errors.append(
+                f"{voiceover_id}: failure_type=empty_narration, lang={lang}, "
+                f"speaker_id={picked_speaker_id or ''}"
+            )
             continue
 
         try:
@@ -407,29 +677,78 @@ def generate_voiceover(
                 {
                     "voiceover_id": voiceover_id,
                     "group_id": group_id,
+                    "lang": lang,
+                    "provider": provider_name,
+                    "speaker_id": picked_speaker_id or "",
+                    "speaker_name": picked_name or "",
+                    "status": "failed",
                     "path": "",
                     "duration": 0,
-                    "provider": provider_name,
+                    "duration_ms": 0,
+                    "failure_type": "synthesis_exception",
+                    "provider_code": None,
+                    "attempts": None,
                     "error": f"synthesize exception: {e!r}",
+                    "raw_text_hash": raw_hash,
+                    "tts_text_hash": raw_hash,
                 }
             )
-            errors.append(f"{voiceover_id}: synthesize exception: {e!r}")
+            errors.append(
+                f"{voiceover_id}: failure_type=synthesis_exception, lang={lang}, "
+                f"speaker_id={picked_speaker_id or ''}: {e!r}"
+            )
             continue
 
+        duration_ms = int(result.duration_ms or 0)
+        ok = not result.error and duration_ms > 0 and bool(str(result.wav_path or ""))
+        failure_type = None if ok else (result.failure_type or "unknown_error")
         voiceover.append(
             {
                 "voiceover_id": voiceover_id,
                 "group_id": group_id,
-                "path": str(result.wav_path),
-                "duration": int(result.duration_ms or 0),
+                "lang": lang,
                 "provider": result.provider,
+                "speaker_id": result.speaker_id or picked_speaker_id or "",
+                "speaker_name": result.speaker_name or picked_name or "",
+                "status": "succeeded" if ok else "failed",
+                "path": str(result.wav_path),
+                "duration": duration_ms,
+                "duration_ms": duration_ms,
+                "failure_type": failure_type,
+                "provider_code": result.provider_code,
+                "attempts": result.attempts,
                 "error": result.error,
+                "raw_text_hash": raw_hash,
+                "tts_text_hash": raw_hash,
             }
         )
         if result.provider == "stub":
             stub_count += 1
         if result.error:
-            errors.append(f"{voiceover_id}: {result.error}")
+            errors.append(
+                f"{voiceover_id}: failure_type={failure_type}, lang={lang}, "
+                f"speaker_id={result.speaker_id or picked_speaker_id or ''}"
+                + (
+                    f", provider_code={result.provider_code}"
+                    if result.provider_code
+                    else ""
+                )
+                + (
+                    f", attempts={result.attempts}"
+                    if result.attempts is not None
+                    else ""
+                )
+                + f": {result.error}"
+            )
+
+    succeeded_count = sum(1 for e in voiceover if e.get("status") == "succeeded")
+    failed_count = len(voiceover) - succeeded_count
+    if failed_count == 0:
+        overall_status = "succeeded"
+    elif succeeded_count == 0:
+        overall_status = "failed"
+    else:
+        overall_status = "partial_failed"
 
     return {
         "voiceover": voiceover,
@@ -439,7 +758,19 @@ def generate_voiceover(
         "stub_count": stub_count,
         "method": "llm_inferred_params" if tts_params else "default_params",
         "params_degrade_reason": params_degrade_reason,
+        "requested_count": len(voiceover),
+        "succeeded_count": succeeded_count,
+        "failed_count": failed_count,
+        "lang": lang,
+        "speaker": picked_name or "",
+        "speaker_id": picked_speaker_id or "",
+        "status": overall_status,
     }
 
 
-__all__ = ["generate_voiceover", "DEFAULT_TTS_PROVIDER"]
+__all__ = [
+    "DEFAULT_TTS_PROVIDER",
+    "RETRYABLE_FAILURE_TYPES",
+    "generate_voiceover",
+    "retry_failed_voiceover_entries",
+]

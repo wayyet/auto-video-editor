@@ -40,11 +40,35 @@ import tempfile
 import uuid
 import time
 import wave
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Optional
 
 #: provider 名(voiceover.json / TTSResult.provider 用;非 stub,draft_integrity 视为真实配音)
 PROVIDER = "jianying"
+
+# ---------------------------------------------------------------------------
+# 结构化失败类型(2026-12-24,console-504dca0ee0f4 修复方案 §8.2)
+# ---------------------------------------------------------------------------
+FAILURE_TRANSIENT_TRANSPORT = "transient_transport"
+FAILURE_PROVIDER_TRANSIENT = "provider_transient"
+FAILURE_INVALID_TEXT = "invalid_text"
+FAILURE_UNSUPPORTED_VOICE_LANGUAGE = "unsupported_voice_language"
+FAILURE_INVALID_SPEAKER = "invalid_speaker"
+FAILURE_AUDIO_DECODE_OR_WRITE = "audio_decode_or_write"
+FAILURE_PROVIDER_TASK_FAILED_UNCLASSIFIED = "provider_task_failed_unclassified"
+FAILURE_UNKNOWN_ERROR = "unknown_error"
+
+#: 供应商 TaskFailed 状态码 → ``(failure_type, retryable)``。
+#: 在 SAMI 官方错误语义确认前,40402002(TTSInvalidText)先归为
+#: ``provider_task_failed_unclassified`` 且**不重发相同请求**;其余未列出的
+#: TaskFailed 同样按未分类、不可重试处理(避免对确定性参数错误做无意义重试)。
+_TASK_FAILED_CLASSIFICATION: dict[str, tuple[str, bool]] = {
+    "40402002": (FAILURE_PROVIDER_TASK_FAILED_UNCLASSIFIED, False),
+}
+
+#: 发送前文本长度上限(防御性校验;超长文本由供应商校验前先拦截)
+_MAX_TTS_TEXT_CHARS = 10_000
 
 # ---------------------------------------------------------------------------
 # SAMI 协议常量(参考实现 isYangs/jianying-editor-skill universal_tts.py)
@@ -74,6 +98,23 @@ DEFAULT_SPEAKERS: dict[str, str] = {"zh": "清亮男声", "en": "英语女王"}
 _CSV_PATH = Path(__file__).resolve().parent / "jianying_tts_speakers.csv"
 _SPEAKERS_BY_ID: Optional[dict[str, str]] = None
 _SPEAKERS_BY_NAME: Optional[dict[str, str]] = None
+#: 语言能力元数据(独立 JSON,不改 CSV 三列 schema;未登记/未验证默认不进入
+#: 严格生产候选池 —— fail-closed)
+_SPEAKERS_META_PATH = Path(__file__).resolve().parent / "jianying_tts_speakers_meta.json"
+_SPEAKERS_META: Optional[dict[str, dict[str, Any]]] = None
+
+
+def _load_speaker_meta() -> dict[str, dict[str, Any]]:
+    """读语言能力元数据;文件缺失/损坏返回空表(所有音色视为 unverified)。"""
+    global _SPEAKERS_META
+    if _SPEAKERS_META is None:
+        try:
+            raw = json.loads(_SPEAKERS_META_PATH.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            raw = {}
+        speakers = raw.get("speakers") if isinstance(raw, dict) else None
+        _SPEAKERS_META = speakers if isinstance(speakers, dict) else {}
+    return _SPEAKERS_META
 
 
 def _load_speakers() -> tuple[dict[str, str], dict[str, str]]:
@@ -151,11 +192,45 @@ _LAST_VOICE_STATE_PATH = Path(__file__).resolve().parent / ".last_voice_state.js
 def list_all_speakers() -> list[tuple[str, str]]:
     """返回音色表全量 ``(speaker_id, name_hint)``,按 CSV 原始顺序。
 
-    中英文配音都从这同一张表里选,不按语言或 ``categories`` 过滤
-    (2026-12-21:英文配音可复用中文音色记录,用户明确要求)。
+    仅用于展示/兼容;严格生产候选池必须走 :func:`list_speakers_for_lang`
+    按已验证语言能力过滤(2026-12-24,console-504dca0ee0f4)。
     """
     by_id, _ = _load_speakers()
     return list(by_id.items())
+
+
+def normalize_lang(lang: Optional[str]) -> str:
+    """``zh`` / ``en`` 归一化;空值/未知值按 ``zh``(与 :func:`default_speaker` 同口径)。"""
+    key = str(lang or "").strip().lower()
+    return "en" if key.startswith("en") else "zh"
+
+
+def speaker_languages(speaker_id: str) -> list[str]:
+    """音色经过验证支持的语言列表;未登记或未验证返回空列表(fail-closed)。"""
+    meta = _load_speaker_meta().get(str(speaker_id or ""))
+    if not isinstance(meta, dict):
+        return []
+    if str(meta.get("language_status") or "") != "verified":
+        return []
+    langs = meta.get("supported_languages")
+    if not isinstance(langs, list):
+        return []
+    return [str(x) for x in langs if str(x)]
+
+
+def speaker_supports_lang(speaker_id: str, lang: str) -> bool:
+    """音色是否经过验证支持 ``lang``。"""
+    return normalize_lang(lang) in speaker_languages(speaker_id)
+
+
+def list_speakers_for_lang(lang: str) -> list[tuple[str, str]]:
+    """返回已验证支持 ``lang`` 的音色 ``(speaker_id, name_hint)``(保持 CSV 顺序)。"""
+    key = normalize_lang(lang)
+    return [
+        (sid, name)
+        for sid, name in list_all_speakers()
+        if speaker_supports_lang(sid, key)
+    ]
 
 
 def read_last_used_speaker_id() -> Optional[str]:
@@ -177,15 +252,23 @@ def read_last_used_speaker_id() -> Optional[str]:
 
 
 def write_last_used_speaker_id(speaker_id: str) -> None:
-    """把这次选中并实际发起合成的 speaker_id 落盘为"上一次"。
+    """把这次选中并**实际发起合成**的 speaker_id 落盘为"上一次"。
+
+    语义(2026-12-24 明确):状态代表 ``last_attempted_speaker_id``(最近一次
+    实际发起合成的音色),而不是"最近一次成功合成的音色"——即使后续分段
+    全部失败也推进轮换,避免下一次任务重复选中刚失败的音色。
 
     只应在选出音色、确定要拿它去合成之后调用;不在 :func:`pick_non_repeating_speaker`
     内部自动写,方便调用方先确认后落盘。临时文件 + ``os.replace`` 原子写,降低并发
-    写入时文件损坏的概率;中文配音节点与英文配音节点仍有极小概率同时写入的竞态
-    窗口(TOCTOU),本实现不做跨进程文件锁。
+    写入时文件损坏的概率;跨进程"读—选—写"仍有 TOCTOU 竞态窗口,本实现不做
+    跨进程文件锁(修复方案 §8.3 列为后续 P2 并发保护项)。
     """
     payload = json.dumps(
-        {"last_speaker_id": speaker_id, "updated_at": time.time()},
+        {
+            "last_speaker_id": speaker_id,
+            "semantics": "last_attempted_speaker_id",
+            "updated_at": time.time(),
+        },
         ensure_ascii=False,
     )
     tmp_path = _LAST_VOICE_STATE_PATH.with_suffix(".json.tmp")
@@ -197,30 +280,45 @@ def write_last_used_speaker_id(speaker_id: str) -> None:
         pass
 
 
-def pick_non_repeating_speaker() -> tuple[str, str]:
-    """从本地音色表动态选一条与上一次不同的记录,中英文配音共用。
+def pick_non_repeating_speaker(lang: str = "zh") -> tuple[str, str]:
+    """按输出语言从**已验证**音色中选一条与上一次不同的记录。
+
+    2026-12-24(console-504dca0ee0f4):语言约束优先于轮换约束 ——
+    先按 ``lang`` 过滤出已验证支持该语言的候选池,再排除上一次 speaker;
+    未验证语言能力的音色(如 BV*/BR*)不进入严格生产候选池,也不跨语言
+    fallback。
+
+    Args:
+        lang: 输出语言 ``zh`` / ``en``;缺省 ``zh``(兼容旧调用方)。
 
     Returns:
         ``(speaker_id, name_hint)``。
 
     Raises:
-        VoiceSelectionError: 音色表没有任何记录,或候选池只剩下和上一次
-            相同的那一条——这两种情况都不允许回落成沿用旧记录,必须让
-            调用方显式处理失败,而不是静默复用上一次的音色。
+        VoiceSelectionError: 音色表没有任何记录、该语言没有已验证候选,
+            或候选池只剩下和上一次相同的那一条——都不允许回落成沿用
+            旧记录或跨语言选音色,必须让调用方显式处理失败。
     """
+    key = normalize_lang(lang)
     all_speakers = list_all_speakers()
     if not all_speakers:
         raise VoiceSelectionError(
             "本地音色表 jy_common/jianying_tts_speakers.csv 没有任何可用记录"
         )
-    last_id = read_last_used_speaker_id()
-    pool = [s for s in all_speakers if s[0] != last_id] if last_id else all_speakers
+    pool = list_speakers_for_lang(key)
     if not pool:
         raise VoiceSelectionError(
-            f"音色表候选池只剩与上一次相同的记录(speaker_id={last_id!r}),"
+            f"语言 {key} 没有已验证可用的音色(未验证音色不进入严格生产候选池;"
+            "请核验 jy_common/jianying_tts_speakers_meta.json)"
+        )
+    last_id = read_last_used_speaker_id()
+    candidates = [s for s in pool if s[0] != last_id] if last_id else pool
+    if not candidates:
+        raise VoiceSelectionError(
+            f"语言 {key} 的候选池只剩与上一次相同的记录(speaker_id={last_id!r}),"
             "无法选出与上一次不同的音色"
         )
-    return random.choice(pool)
+    return random.choice(candidates)
 
 
 # ---------------------------------------------------------------------------
@@ -409,6 +507,54 @@ def _tts_unavailable(message: str) -> Exception:
     return TTSUnavailable(message)
 
 
+@dataclass(frozen=True)
+class _AttemptFailure:
+    """单次 SAMI 尝试的结构化失败(内部用;对外以 TTSUnavailable 属性透出)。"""
+
+    message: str
+    failure_type: str
+    retryable: bool
+    provider_code: Optional[str] = None
+    provider_message: Optional[str] = None
+
+
+def _failure_exception(
+    message: str,
+    *,
+    failure_type: str,
+    provider_code: Optional[str] = None,
+    provider_message: Optional[str] = None,
+    retryable: bool = False,
+    attempts: int = 0,
+) -> Exception:
+    """构造带结构化属性的 ``TTSUnavailable``(适配器据此写 voiceover.json)。"""
+    exc = _tts_unavailable(message)
+    exc.failure_type = failure_type  # type: ignore[attr-defined]
+    exc.provider_code = provider_code  # type: ignore[attr-defined]
+    exc.provider_message = provider_message  # type: ignore[attr-defined]
+    exc.retryable = retryable  # type: ignore[attr-defined]
+    exc.attempts = attempts  # type: ignore[attr-defined]
+    return exc
+
+
+def validate_text_for_tts(text: str) -> Optional[str]:
+    """发送前的**非破坏性**文本校验;返回错误原因,通过返回 ``None``。
+
+    只拦截空白文本、超长文本、非法控制字符;不删除 emoji、不改写原文
+    (emoji 是否触发 SAMI 文本校验尚未证实,不得静默丢字符)。
+    """
+    if not text or not str(text).strip():
+        return "text is empty"
+    text = str(text)
+    if len(text) > _MAX_TTS_TEXT_CHARS:
+        return f"text too long ({len(text)} > {_MAX_TTS_TEXT_CHARS})"
+    for ch in text:
+        code = ord(ch)
+        if (code < 32 and ch not in "\n\r\t") or code == 127:
+            return "text contains illegal control characters"
+    return None
+
+
 def _coerce_speed(speed: Any) -> Optional[float]:
     """speed 入参防御:bool/非数/非正数 → None(不改速)。"""
     if speed is None or isinstance(speed, bool):
@@ -431,7 +577,8 @@ class JianYingSamiClient:
             open_timeout=...)`` → 支持 ``async with`` 的连接对象(测试注入位;
             默认 ``websockets.connect``)。
         ffmpeg_runner: ``runner(cmd_without_exe)``(测试注入位;默认真 ffmpeg)。
-        retries: SAMI 连接/合成重试次数(默认 2)。
+        retries: SAMI 连接/合成**最多调用次数**(默认 2;不是"初次 + 2 次重试")。
+        retry_backoff_s: transient 错误重试前的退避基数(秒,指数退避;默认 0.5)。
         device_id / iid: 显式身份;缺省在首次 synthesize 时读本机剪映。
     """
 
@@ -442,6 +589,7 @@ class JianYingSamiClient:
         ws_factory: Optional[Any] = None,
         ffmpeg_runner: Optional[Callable[[list[str]], None]] = None,
         retries: int = 2,
+        retry_backoff_s: float = 0.5,
         connect_timeout_s: float = 20.0,
         recv_timeout_s: float = 15.0,
         device_id: Optional[str] = None,
@@ -453,6 +601,7 @@ class JianYingSamiClient:
         self._ws_factory = ws_factory
         self._ffmpeg_runner = ffmpeg_runner or _run_ffmpeg
         self._retries = max(1, int(retries))
+        self._retry_backoff_s = max(0.0, float(retry_backoff_s))
         self._connect_timeout = float(connect_timeout_s)
         self._recv_timeout = float(recv_timeout_s)
         self._explicit_identity: Optional[tuple[str, str]] = None
@@ -471,40 +620,101 @@ class JianYingSamiClient:
 
     # -- 对外入口(jy_common TTSClient 协议)------------------------------
     def synthesize(
-        self, text: str, *, voice: Optional[str] = None, speed: Optional[float] = None
+        self,
+        text: str,
+        *,
+        voice: Optional[str] = None,
+        speed: Optional[float] = None,
+        lang: Optional[str] = None,
     ) -> dict:
         """合成 ``text`` → WAV,返回 ``{audio_path, duration_ms, voice, ...}``。
 
-        voice 可以是中文名(如 ``清亮男声``)或 speaker_id;``None``/未知
-        回落默认音色(中文链路默认清亮男声;英文调用方——node_17——必须
-        显式传英文音色)。失败 raise ``TTSUnavailable``。
+        voice 可以是中文名(如 ``清亮男声``)或 speaker_id:
+        - 未传 voice → 按 ``lang`` 取该语言默认音色(缺省 ``zh``);
+        - 传了未知 voice → 直接失败,不再静默回落到中文默认音色;
+        - 传了 ``lang`` 时校验音色已通过该语言能力验证(未验证 → 失败)。
+
+        失败 raise ``TTSUnavailable``,并附带结构化属性 ``failure_type`` /
+        ``provider_code`` / ``provider_message`` / ``retryable`` / ``attempts``。
 
         Raises:
-            TTSUnavailable: 空文本、SAMI 失败、转码失败或时长解析为 0。
+            TTSUnavailable: 文本校验失败、音色无效/语言不匹配、SAMI 失败、
+                转码失败或时长解析为 0。
         """
         if not text or not str(text).strip():
-            raise _tts_unavailable("text is empty")
+            raise _failure_exception(
+                "text is empty", failure_type=FAILURE_INVALID_TEXT, attempts=0
+            )
         text = str(text).strip()
+        text_error = validate_text_for_tts(text)
+        if text_error:
+            raise _failure_exception(
+                text_error, failure_type=FAILURE_INVALID_TEXT, attempts=0
+            )
 
         requested = str(voice or "").strip() or None
-        speaker_id, display = resolve_speaker(requested)
-        if speaker_id is None:
-            # 未知音色不杀配音:回落中文默认音色,请求值记入结果便于排查
-            speaker_id, display = resolve_speaker(default_speaker("zh"))
+        lang_key = normalize_lang(lang) if lang is not None else None
+        if requested:
+            speaker_id, display = resolve_speaker(requested)
+            if speaker_id is None:
+                raise _failure_exception(
+                    f"未知音色 {requested!r}:不在本地音色表中,拒绝静默回落默认音色",
+                    failure_type=FAILURE_INVALID_SPEAKER,
+                    attempts=0,
+                )
+        else:
+            lang_key = lang_key or "zh"
+            speaker_id, display = resolve_speaker(default_speaker(lang_key))
+            if speaker_id is None:
+                raise _failure_exception(
+                    f"语言 {lang_key} 的默认音色不在本地音色表中",
+                    failure_type=FAILURE_INVALID_SPEAKER,
+                    attempts=0,
+                )
+        if lang_key and not speaker_supports_lang(speaker_id, lang_key):
+            raise _failure_exception(
+                f"unsupported_voice_language: 音色 {display}({speaker_id}) "
+                f"未验证支持语言 {lang_key}",
+                failure_type=FAILURE_UNSUPPORTED_VOICE_LANGUAGE,
+                provider_code=FAILURE_UNSUPPORTED_VOICE_LANGUAGE,
+                attempts=0,
+            )
         speed_val = _coerce_speed(speed)
 
         ogg_path = Path(tempfile.gettempdir()) / f"jy_sami_{uuid.uuid4().hex[:12]}.ogg"
         wav_path = ogg_path.with_suffix(".wav")
 
-        last_err = ""
-        for _attempt in range(self._retries):
-            ok, err = self._run_once(text, speaker_id, ogg_path)
+        success = False
+        attempts = 0
+        last_failure: Optional[_AttemptFailure] = None
+        for attempt in range(1, self._retries + 1):
+            attempts = attempt
+            ok, failure = self._run_once(text, speaker_id, ogg_path)
             if ok:
+                success = True
                 break
-            last_err = err
-        else:
-            raise _tts_unavailable(
-                f"剪映 SAMI TTS 合成失败(重试 {self._retries} 次): {last_err}"
+            last_failure = failure
+            if failure is None or not failure.retryable:
+                # 确定性错误(如未分类 TaskFailed):不重复发送相同请求
+                break
+            if attempt < self._retries:
+                delay = self._retry_backoff_s * (2 ** (attempt - 1))
+                if delay > 0:
+                    time.sleep(delay)
+        if not success:
+            failure = last_failure or _AttemptFailure(
+                message="unknown SAMI failure",
+                failure_type=FAILURE_UNKNOWN_ERROR,
+                retryable=False,
+            )
+            raise _failure_exception(
+                f"剪映 SAMI TTS 合成失败(最多调用 {self._retries} 次,"
+                f"实际 {attempts} 次): {failure.message}",
+                failure_type=failure.failure_type,
+                provider_code=failure.provider_code,
+                provider_message=failure.provider_message,
+                retryable=failure.retryable,
+                attempts=attempts,
             )
 
         try:
@@ -512,11 +722,19 @@ class JianYingSamiClient:
                 ogg_path, wav_path, speed=speed_val, runner=self._ffmpeg_runner
             )
         except (RuntimeError, OSError, ValueError) as exc:
-            raise _tts_unavailable(f"SAMI 音频转码失败(ogg→wav): {exc}") from exc
+            raise _failure_exception(
+                f"SAMI 音频转码失败(ogg→wav): {exc}",
+                failure_type=FAILURE_AUDIO_DECODE_OR_WRITE,
+                attempts=attempts,
+            ) from exc
 
         duration_ms = read_wav_duration_ms(wav_path)
         if duration_ms <= 0:
-            raise _tts_unavailable("SAMI 转码后 WAV 时长解析为 0(文件损坏?)")
+            raise _failure_exception(
+                "SAMI 转码后 WAV 时长解析为 0(文件损坏?)",
+                failure_type=FAILURE_AUDIO_DECODE_OR_WRITE,
+                attempts=attempts,
+            )
 
         result: dict[str, Any] = {
             "audio_path": str(wav_path),
@@ -525,30 +743,40 @@ class JianYingSamiClient:
             "speaker": speaker_id,
             "provider": PROVIDER,
             "speed": speed_val,
+            "lang": lang_key or "zh",
+            "attempts": attempts,
         }
-        if requested and requested != display:
-            result["voice_requested"] = requested
         return result
 
     # -- SAMI 会话 --------------------------------------------------------
-    def _run_once(self, text: str, speaker: str, ogg_path: Path) -> tuple[bool, str]:
+    def _run_once(
+        self, text: str, speaker: str, ogg_path: Path
+    ) -> tuple[bool, Optional[_AttemptFailure]]:
         """单次 SAMI 会话(Selector 循环,Windows Proactor 规避)。"""
         try:
             loop = asyncio.SelectorEventLoop(selectors.SelectSelector())
         except Exception as exc:  # noqa: BLE001 — 平台不支持时归一化
-            return False, f"event loop: {exc!r}"
+            return False, _AttemptFailure(
+                message=f"event loop: {exc!r}",
+                failure_type=FAILURE_TRANSIENT_TRANSPORT,
+                retryable=True,
+            )
         try:
             return loop.run_until_complete(
                 self._run_sami_async(text, speaker, ogg_path)
             )
         except Exception as exc:  # noqa: BLE001 — 网络/协议一切异常归一化
-            return False, repr(exc)
+            return False, _AttemptFailure(
+                message=repr(exc),
+                failure_type=FAILURE_TRANSIENT_TRANSPORT,
+                retryable=True,
+            )
         finally:
             loop.close()
 
     async def _run_sami_async(
         self, text: str, speaker: str, ogg_path: Path
-    ) -> tuple[bool, str]:
+    ) -> tuple[bool, Optional[_AttemptFailure]]:
         """SAMI ws 会话:StartTask → FinishTask → 收帧至 TaskFinished。"""
         import websockets
 
@@ -578,7 +806,11 @@ class JianYingSamiClient:
                         ws.recv(), timeout=self._recv_timeout
                     )
                 except asyncio.TimeoutError:
-                    return False, "SAMI 收帧超时"
+                    return False, _AttemptFailure(
+                        message="SAMI 收帧超时",
+                        failure_type=FAILURE_TRANSIENT_TRANSPORT,
+                        retryable=True,
+                    )
                 if isinstance(frame, str):
                     try:
                         resp = json.loads(frame)
@@ -586,10 +818,22 @@ class JianYingSamiClient:
                         continue  # 非 JSON 文本帧:忽略,继续等二进制/事件
                     event = str(resp.get("event") or "")
                     if event == "TaskFailed":
-                        return (
-                            False,
-                            f"SAMI Error: {resp.get('status_text')} "
-                            f"(Code: {resp.get('status_code')})",
+                        status_code = resp.get("status_code")
+                        code_str = str(status_code) if status_code is not None else None
+                        status_text = str(resp.get("status_text") or "")
+                        ftype, retryable = _TASK_FAILED_CLASSIFICATION.get(
+                            code_str or "",
+                            (FAILURE_PROVIDER_TASK_FAILED_UNCLASSIFIED, False),
+                        )
+                        return False, _AttemptFailure(
+                            message=(
+                                f"SAMI Error: {resp.get('status_text')} "
+                                f"(Code: {resp.get('status_code')})"
+                            ),
+                            failure_type=ftype,
+                            retryable=retryable,
+                            provider_code=code_str,
+                            provider_message=status_text,
                         )
                     if event == "TaskFinished":
                         break
@@ -597,15 +841,27 @@ class JianYingSamiClient:
                     audio.extend(frame)
 
         if not audio:
-            return False, "SAMI 无音频数据"
+            return False, _AttemptFailure(
+                message="SAMI 无音频数据",
+                failure_type=FAILURE_PROVIDER_TRANSIENT,
+                retryable=True,
+            )
         ogg_path.parent.mkdir(parents=True, exist_ok=True)
         ogg_path.write_bytes(bytes(audio))
-        return True, str(ogg_path)
+        return True, None
 
 
 __all__ = [
     "DEFAULT_SPEAKERS",
     "DEFAULT_WS_URL",
+    "FAILURE_AUDIO_DECODE_OR_WRITE",
+    "FAILURE_INVALID_SPEAKER",
+    "FAILURE_INVALID_TEXT",
+    "FAILURE_PROVIDER_TASK_FAILED_UNCLASSIFIED",
+    "FAILURE_PROVIDER_TRANSIENT",
+    "FAILURE_TRANSIENT_TRANSPORT",
+    "FAILURE_UNKNOWN_ERROR",
+    "FAILURE_UNSUPPORTED_VOICE_LANGUAGE",
     "JianYingSamiClient",
     "PROVIDER",
     "SAMI_APP_ID",
@@ -615,10 +871,15 @@ __all__ = [
     "build_start_task",
     "default_speaker",
     "list_all_speakers",
+    "list_speakers_for_lang",
+    "normalize_lang",
     "pick_non_repeating_speaker",
     "read_last_used_speaker_id",
     "read_device_identity",
     "read_wav_duration_ms",
     "resolve_speaker",
+    "speaker_languages",
+    "speaker_supports_lang",
+    "validate_text_for_tts",
     "write_last_used_speaker_id",
 ]

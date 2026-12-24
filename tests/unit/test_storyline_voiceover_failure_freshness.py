@@ -94,3 +94,82 @@ def test_two_rounds_through_langgraph_downstream_reads_no_stale_voiceover(tmp_pa
     assert _read_json_artifact(round2, "storyline_voiceover_artifact") is None, (
         "PTP 读到了上一轮遗留的配音文档"
     )
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-24(console-504dca0ee0f4 §8.3):节点状态不再用单一 done 掩盖段级失败
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize(
+    ("result", "expected_tag"),
+    [
+        (
+            {
+                "voiceover": [{"voiceover_id": "voiceover_0001", "duration": 1000, "status": "succeeded"}],
+                "requested_count": 1,
+                "succeeded_count": 1,
+                "failed_count": 0,
+                "stub_count": 0,
+                "errors": [],
+            },
+            "storyline_generate_voiceover_done",
+        ),
+        (
+            {
+                "voiceover": [
+                    {"voiceover_id": "voiceover_0001", "duration": 1000, "status": "succeeded"},
+                    {
+                        "voiceover_id": "voiceover_0002",
+                        "duration": 0,
+                        "status": "failed",
+                        "failure_type": "transient_transport",
+                        "error": "SAMI timeout",
+                    },
+                ],
+                "requested_count": 2,
+                "succeeded_count": 1,
+                "failed_count": 1,
+                "stub_count": 0,
+                "errors": ["voiceover_0002: failure_type=transient_transport: SAMI timeout"],
+            },
+            "storyline_generate_voiceover_partial_failed",
+        ),
+        (
+            {
+                "voiceover": [
+                    {
+                        "voiceover_id": "voiceover_0001",
+                        "duration": 0,
+                        "status": "failed",
+                        "failure_type": "voice_selection_failed",
+                        "error": "voice_selection_failed: ...",
+                    }
+                ],
+                "requested_count": 1,
+                "succeeded_count": 0,
+                "failed_count": 1,
+                "stub_count": 0,
+                "errors": ["voice_selection_failed: ..."],
+            },
+            "storyline_generate_voiceover_failed",
+        ),
+    ],
+)
+def test_node_status_reflects_segment_failures(
+    tmp_path, monkeypatch, result, expected_tag
+):
+    script = _write_script(tmp_path)
+    monkeypatch.setattr(gvn, "install_tts_client_from_env", lambda: None)
+    monkeypatch.setattr(gvn, "generate_voiceover", lambda **kw: result)
+    state = {
+        "session_id": "s",
+        "storyline_outputs_root": str(tmp_path),
+        "storyline_script_artifact": str(script),
+        "error_log": [],
+        "status_log": [],
+    }
+    out = gvn.storyline_generate_voiceover_node(state)
+    assert expected_tag in out["status_log"]
+    # 无论 done/partial/failed,产物都落盘供 node_08 统计与 QA 判定
+    artifact = out["storyline_voiceover_artifact"]
+    assert artifact.endswith("voiceover.json")
+    assert json.loads(open(artifact, encoding="utf-8").read()) == result

@@ -1,0 +1,1429 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-24",
+  "description": "剪映 SAMI 音色语言能力元数据。只有 language_status=verified 且 supported_languages 含目标语言的音色才进入严格生产候选池;未验证音色不参与语言筛选,也不得跨语言回落。",
+  "speakers": {
+    "zh_female_naying": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_xiaopengyou": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_zhangjinxiangnanzhu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV408_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_iclvop_xiaolinkepu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_sunwukong_clone2": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_xionger_stream_gpu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV411_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "ICL_zh_female_basidigua2": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV701_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV005_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_yingtiannini": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_inspirational": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_zhengtaikp": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV001_fast_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV414_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV433_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_novel_clone2": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_ziwei": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_silang_stream_gpu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV021_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV426_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "ICL_zh_female_jilupianxq2": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV405_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_iclvop_chenxuanad": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_zdjxsusuyule": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_manbo_jianying": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_gzycwxiangling": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_peiqi": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV056_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_iclvop_miaojijsqinggan": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_pangbaiyw": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_taiwan_clone2": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_zdjxsusujiaomai": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV213_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_iclvop_zdjxsusukeli": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV430_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV409_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV064_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_iclvop_zdjxsmmguwen": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "en_female_kat_clone2": {
+      "supported_languages": [
+        "en"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_aoyunliuyuxi": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV144_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "ICL_zh_male_qinggandiantai": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_ganmaodianyin": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV403_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_iclvop_dzyboyin": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_gzylxjasmr": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV002_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "ICL_zh_male_jilupianjmh": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_zdjxjamesguangbo": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_feihuahua": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV007_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_iclvop_zhanghangxiaoshuo": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_gzywzqyinrounan": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_rulaifo": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV102_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "ICL_zh_female_kepumanbucuo": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_male_houzhongzhengqi": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_surenalongjilupian": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV011_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "ICL_zh_female_jilupianlxj3": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_jiazi": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_commentate_emo_neutral": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV009_DPE_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "ICL_zh_male_dengxiansencx": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV025_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_f220_yule": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_nezha": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV051_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_iclvop_surenyyypeixun": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_zdjxdyztjilupian": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_vopyounan": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_male_shuyisyh": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_guaiqiaogirl": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_ad": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_hougedaiyu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_ziwei_rap": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_chuanmei": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV145_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_taiyizhenren": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_limintaodianshang": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV417_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "ICL_zh_male_momodianying": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_renmao_mars_bigtts": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_huaxuekepu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_gzyxqmama": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_zhubajie_clone2": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_beautymakeup": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV210_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_iclvop_zdjxsmmjiaomai": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV050_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "ICL_zh_male_szrhejiaxing2_jianying": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV506_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV221_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_iclvop_gzyyldada": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV149_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_iclvop_djlticaiboyin": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV063_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_aoyunwuminxia": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_zdjxsusuxiaoqiao": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_male_malacx": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_szrtangtang_jianying": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_meilinvyou_moon_bigtts": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_sunwukong_rap": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV406_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_voplvyou": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_male_kenanwaww_jianying": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_genzhengmiaohong": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV026_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV425_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_iclvop_xssyhguanggao": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_male_renji_jianying": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_nailong": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_gzyzhzhengqi": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_yqxiaokui": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_xstaiyangguangbo": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_male_fuheizhenjun": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_male_linzhijincx": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_gujiali": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_shaonianzixin_moon_bigtts": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_xiaolinlaotou": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_szrxinxin_jianying": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_male_cwei2": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_story": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_chenxuanqinggan": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV107_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_lrltygklndxs_emo_v2_mars_bigtts": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_wuxinyunvzhu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_gentlemother": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_gzygymdudu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_chenxuankepu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_xsymzguanggao": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_tianxingirl": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_rendongteng": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_changtianyi_xuanyi": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_diantaiguanggao": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_gzycwwenrou": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV019_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_iclvop_xsfzzjiangjun": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_xlgaoxiaonan_emo_v2_mars_bigtts": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_xsskdjieshuo": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV214_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV427_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_male_gukongbu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_jiangsiqitongsheng": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_zhanghangyeye": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_guli_stream_gpu": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV212_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV431_streaming_effect": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV401_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_iclvop_xsnanfeng": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_angela": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_gzymxyqinggan": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_mizige": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_male_iclvop_miaojijsjilupian": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "BV432_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BV424_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "BR001_streaming": {
+      "supported_languages": [],
+      "language_status": "unverified",
+      "verification_method": "pending_sami_probe",
+      "verified_at": null,
+      "source": "jy_common/jianying_tts_speakers.csv",
+      "note": "speaker_id 无明确语言前缀,语言能力待 SAMI 实测核验;不进入严格生产候选池"
+    },
+    "zh_female_linzhiling": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "zh_female_iclvop_zdjxsusunuanuan": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_huoponvhai": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    },
+    "ICL_zh_female_guoyannan": {
+      "supported_languages": [
+        "zh"
+      ],
+      "language_status": "verified",
+      "verification_method": "speaker_id_language_prefix",
+      "verified_at": "2026-12-24",
+      "source": "jy_common/jianying_tts_speakers.csv"
+    }
+  }
+}

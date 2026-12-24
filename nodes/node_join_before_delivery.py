@@ -301,6 +301,23 @@ def _emit_qa_event(event: str, *, detail: dict) -> None:
         pass
 
 
+def _voiceover_digest(summary: Any) -> dict[str, Any]:
+    """voiceover_summary → 事件载荷摘要(段 ID/计数/失败类型,不含旁白原文)。"""
+    if not isinstance(summary, dict) or not summary:
+        return {}
+    return {
+        "provider": summary.get("provider"),
+        "lang": summary.get("lang"),
+        "speaker_id": summary.get("speaker_id"),
+        "expected": summary.get("expected", summary.get("total")),
+        "written": summary.get("written"),
+        "not_written": summary.get("not_written", summary.get("failed")),
+        "tts_failed": summary.get("tts_failed"),
+        "stub_count": summary.get("stub_count"),
+        "failed_segments": (summary.get("failed_segments") or [])[:10],
+    }
+
+
 def _categories_digest(categories: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
     """categories → 事件载荷摘要(状态+计数;issue 全量走 state/明细列)。"""
     digest: dict[str, dict[str, Any]] = {}
@@ -662,6 +679,7 @@ def join_before_delivery(state: WorkflowState) -> dict:
             "issue_count": len(issues),
             "issues": structured[:_EVENT_ISSUE_CAP],
             "categories": _categories_digest(categories),
+            "voiceover": _voiceover_digest(state.get("voiceover_summary")),
             "effect_rotation": _rotation_digest(rotation_report),
             "sha256": qa_report.get("sha256") or {},
             "zh_draft_dir": str(Path(state["draft_path"]).parent) if state.get("draft_path") else None,

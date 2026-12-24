@@ -59,6 +59,10 @@ class TTSResult:
                        ``error`` 表示失败)。
         error: 错误描述(成功时为 ``None``)。
         params_used: 实际使用的 TTS 参数(dict,便于日志)。
+        failure_type: 结构化失败类型(成功为 ``None``;2026-12-24 修复方案 §8.2)。
+        provider_code: 供应商错误码(如 SAMI ``status_code``;无则 ``None``)。
+        attempts: 实际发起的调用次数(成功/失败都记录)。
+        speaker_id / speaker_name / lang: 实际使用的音色与语言(便于段级产物落盘)。
     """
 
     wav_path: Path
@@ -66,6 +70,12 @@ class TTSResult:
     provider: str
     error: Optional[str] = None
     params_used: Optional[dict[str, Any]] = None
+    failure_type: Optional[str] = None
+    provider_code: Optional[str] = None
+    attempts: Optional[int] = None
+    speaker_id: Optional[str] = None
+    speaker_name: Optional[str] = None
+    lang: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------

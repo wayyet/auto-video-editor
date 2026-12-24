@@ -46,6 +46,8 @@
 
 from __future__ import annotations
 
+import json
+import os
 from pathlib import Path
 from typing import Any, Callable
 
@@ -167,10 +169,155 @@ def _node_fn_delta(fn: Callable[[WorkflowState], dict]) -> Callable[[WorkflowSta
     return _runner
 
 
+def _repair_voiceover_zh(state: WorkflowState) -> dict:
+    """``voiceover_zh`` 段级修复:只重合成可恢复失败段 → 原子更新产物 → 重写我方 VO 轨。
+
+    2026-12-24(console-504dca0ee0f4,修复方案 §8.5):
+    - 只处理可恢复失败类型(``RETRYABLE_FAILURE_TYPES``);确定性错误
+      (``invalid_text`` / ``provider_task_failed_unclassified`` 等)不重发;
+    - 已成功且有效的 WAV 保留,不重复合成;
+    - ``voiceover.json`` 用临时文件 + ``os.replace`` 原子替换;
+    - 复用 ``node_08._write_zh_voiceover_track`` 只重建我方中文配音轨,人工轨保留;
+    - 修复是否成功以回边 ``join_before_delivery`` 复检为准。
+    """
+    from storyline_capabilities.generate_voiceover import retry_failed_voiceover_entries
+
+    status_log: list[str] = []
+    error_log: list[str] = []
+    report: dict[str, Any] = {
+        "retried": [],
+        "recovered": [],
+        "still_failed": [],
+        "skipped": [],
+    }
+    raw = state.get("storyline_voiceover_artifact")
+    if not raw:
+        error_log.append("[delivery_qa] voiceover_zh 修复跳过:无 voiceover.json 产物路径")
+        return {
+            "status_log": ["delivery_qa_repair_voiceover_zh:no_artifact"],
+            "error_log": error_log,
+            "delivery_qa_voiceover_repair": report,
+        }
+    vo_path = Path(str(raw))
+    try:
+        doc = json.loads(vo_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        error_log.append(f"[delivery_qa] voiceover_zh 修复失败:voiceover.json 读取失败: {exc}")
+        return {
+            "status_log": ["delivery_qa_repair_voiceover_zh:read_failed"],
+            "error_log": error_log,
+            "delivery_qa_voiceover_repair": report,
+        }
+
+    group_scripts: list[dict] = []
+    script_raw = state.get("storyline_script_artifact")
+    if script_raw:
+        try:
+            script_doc = json.loads(Path(str(script_raw)).read_text(encoding="utf-8"))
+            if isinstance(script_doc, dict):
+                group_scripts = list(script_doc.get("group_scripts") or [])
+        except (OSError, ValueError):
+            group_scripts = []
+
+    lang = str(doc.get("lang") or "zh")
+    targets = state.get("storyline_targets")
+    if (
+        isinstance(targets, dict)
+        and isinstance(targets.get("lang"), str)
+        and targets["lang"].strip()
+    ):
+        lang = targets["lang"].strip()
+
+    try:
+        from nodes.storyline._tts_adapter import install_tts_client_from_env
+
+        install_tts_client_from_env()
+    except Exception as exc:  # noqa: BLE001 — 装配失败如实记错,由复检决定是否阻断
+        error_log.append(f"[delivery_qa] voiceover_zh 修复:安装 TTS 客户端失败: {exc!r}")
+
+    try:
+        new_doc, report = retry_failed_voiceover_entries(
+            voiceover_doc=doc,
+            group_scripts=group_scripts,
+            output_dir=vo_path.parent,
+            lang=lang,
+        )
+    except Exception as exc:  # noqa: BLE001 — 修复动作不抛,失败由复检收口
+        error_log.append(f"[delivery_qa] voiceover_zh 修复异常: {exc!r}")
+        return {
+            "status_log": ["delivery_qa_repair_voiceover_zh:error"],
+            "error_log": error_log,
+            "delivery_qa_voiceover_repair": report,
+        }
+
+    retried = len(report.get("retried") or [])
+    recovered = len(report.get("recovered") or [])
+    skipped = len(report.get("skipped") or [])
+
+    if retried:
+        try:
+            tmp = vo_path.with_name(vo_path.name + ".tmp")
+            tmp.write_text(
+                json.dumps(new_doc, ensure_ascii=False, default=str),
+                encoding="utf-8",
+            )
+            os.replace(tmp, vo_path)
+            status_log.append(
+                f"delivery_qa_repair_voiceover_zh:retried={retried},recovered={recovered}"
+            )
+        except OSError as exc:
+            error_log.append(f"[delivery_qa] voiceover_zh 修复:产物原子写失败: {exc}")
+            return {
+                "status_log": ["delivery_qa_repair_voiceover_zh:write_failed"],
+                "error_log": error_log,
+                "delivery_qa_voiceover_repair": report,
+            }
+    else:
+        status_log.append(
+            f"delivery_qa_repair_voiceover_zh:retried=0,skipped={skipped}"
+        )
+        error_log.append(
+            "[delivery_qa] voiceover_zh 无可重试段(确定性错误或缺少旁白文本),保持 fail-closed"
+        )
+
+    update: dict[str, Any] = {
+        "status_log": status_log,
+        "error_log": error_log,
+        "delivery_qa_voiceover_repair": report,
+        "storyline_voiceover_artifact": str(vo_path),
+    }
+
+    # 重写中文配音轨:只重建我方轨(复用 node_08 可复用函数),人工轨保留
+    draft_path = state.get("draft_path")
+    if draft_path and retried:
+        try:
+            from nodes._draft_io import apply_and_write, load_draft
+            from nodes.node_08_add_subtitles import _write_zh_voiceover_track
+
+            draft = load_draft(Path(str(draft_path)))
+            summary, notes = _write_zh_voiceover_track(draft, state)
+            tags = apply_and_write(
+                Path(str(draft_path)),
+                draft,
+                "delivery_qa_repair",
+                done_tag="delivery_qa_repair_voiceover_zh_draft_done",
+            )
+            status_log.extend(tags)
+            status_log.extend(f"[delivery_qa] {note}" for note in notes)
+            if summary is not None:
+                update["voiceover_summary"] = summary
+        except Exception as exc:  # noqa: BLE001 — 草稿写入失败由复检阻断
+            error_log.append(f"[delivery_qa] voiceover_zh 重写配音轨失败: {exc!r}")
+
+    return update
+
+
 def _build_dispatch() -> dict[str, Callable[[WorkflowState], dict]]:
     """required 类别 → 幂等修复动作(**增量契约**:返回 state 增量 dict)。
 
-    未列出的类别(subtitles_*/voiceover_*/bgm)是数据性缺失,不可自动修复。
+    - 2026-12-24 起 ``voiceover_zh`` 加入分派:只对可恢复 TTS 失败做段级
+      重试并重建我方中文配音轨(§8.5);
+    - ``subtitles_*`` / ``voiceover_en`` / ``bgm`` 仍属数据性缺失,不可自动修复。
     """
     """延迟 import 尾链节点函数(避免 nodes 包内初始化顺序依赖)。"""
     from nodes.node_09_inject_fx import inject_fx
@@ -209,6 +356,7 @@ def _build_dispatch() -> dict[str, Callable[[WorkflowState], dict]]:
         "text_animation": _text_animation,
         "stickers": _node_fn_delta(inject_sticker),
         "volume_fades": _node_fn_delta(adjust_volume),
+        "voiceover_zh": _repair_voiceover_zh,
     }
 
 
@@ -303,6 +451,33 @@ def _remirror_bgm_after_compile(
     return True
 
 
+def _voiceover_repair_digest(
+    report: dict[str, Any], summary: Any = None
+) -> dict[str, Any]:
+    """voiceover_zh 修复事件摘要(段级计数 + 摘要聚合,不含旁白原文)。"""
+    if not report:
+        return {}
+    digest: dict[str, Any] = {
+        "retried": len(report.get("retried") or []),
+        "recovered": len(report.get("recovered") or []),
+        "still_failed": len(report.get("still_failed") or []),
+        "skipped": len(report.get("skipped") or []),
+    }
+    if isinstance(summary, dict) and summary:
+        expected = summary.get("expected", summary.get("total", 0))
+        not_written = summary.get("not_written", summary.get("failed", 0))
+        digest.update(
+            {
+                "lang": summary.get("lang"),
+                "speaker_id": summary.get("speaker_id"),
+                "expected": int(expected or 0),
+                "written": int(summary.get("written") or 0),
+                "not_written": int(not_written or 0),
+            }
+        )
+    return digest
+
+
 def _emit_qa_event(event: str, *, node_id: str, detail: dict) -> None:
     """经 LangGraph custom stream 上报 delivery.qa_* 观测事件(与 join 同款)。"""
     try:
@@ -335,6 +510,8 @@ def delivery_qa_repair(state: WorkflowState) -> dict:
     compile_results: dict[str, dict[str, Any]] = {}
     replayed: list[str] = []
     remirrored = False
+    extra: dict[str, Any] = {}
+    voiceover_repair: dict[str, Any] = {}
     if blocked:
         dispatch = _build_dispatch()
         for key in blocked:
@@ -349,8 +526,17 @@ def delivery_qa_repair(state: WorkflowState) -> dict:
             compile_update = update.get("delivery_qa_compile")
             if isinstance(compile_update, dict):
                 compile_results.update(compile_update)
+            if isinstance(update.get("voiceover_summary"), dict):
+                extra["voiceover_summary"] = update["voiceover_summary"]
+            if isinstance(update.get("delivery_qa_voiceover_repair"), dict):
+                voiceover_repair = update["delivery_qa_voiceover_repair"]
         replayed = _replay_hooks_for_compiled(compile_results, state, merged)
         remirrored = _remirror_bgm_after_compile(compile_results, state, merged)
+
+    attempts_prev = state.get("delivery_qa_repair_attempts")
+    attempts: dict[str, int] = dict(attempts_prev) if isinstance(attempts_prev, dict) else {}
+    for key in attempted:
+        attempts[key] = int(attempts.get(key) or 0) + 1
 
     compiled_langs = sorted(
         lang for lang, rec in compile_results.items() if rec.get("status") == "compiled"
@@ -382,14 +568,23 @@ def delivery_qa_repair(state: WorkflowState) -> dict:
             "failed": failed_langs,
             "replayed_hook": replayed,
             "remirrored_bgm": remirrored,
+            "attempts": attempts,
+            "voiceover": _voiceover_repair_digest(
+                voiceover_repair, extra.get("voiceover_summary")
+            ),
         },
     )
-    return {
+    out: dict[str, Any] = {
         "delivery_qa_retry_count": DELIVERY_QA_MAX_REPAIRS,
         "delivery_qa_compile": compile_results,
+        "delivery_qa_repair_attempts": attempts,
         "status_log": tags + merged["status_log"],
         "error_log": merged["error_log"],
     }
+    if voiceover_repair:
+        out["delivery_qa_voiceover_repair"] = voiceover_repair
+    out.update(extra)
+    return out
 
 
 def delivery_qa_failed(state: WorkflowState) -> dict:
@@ -410,6 +605,7 @@ def delivery_qa_failed(state: WorkflowState) -> dict:
                 for i in ((categories.get(key) or {}).get("issues") or [])
                 if isinstance(i, dict) and i.get("severity") == "error"
             ][:5],
+            "counts": (categories.get(key) or {}).get("counts") or {},
         }
         for key in blocked
     }

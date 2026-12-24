@@ -369,6 +369,151 @@ def test_build_qa_categories_voiceover_en_real_failure_blocks(monkeypatch) -> No
     assert gate_failed is True
 
 
+# ---------------------------------------------------------------------------
+# 2026-12-24(console-504dca0ee0f4 §8.4):voiceover_zh 部分失败/摘要缺失判定
+# ---------------------------------------------------------------------------
+def test_build_qa_categories_voiceover_zh_partial_failure_blocks(monkeypatch) -> None:
+    """written=2/expected=3(一段 TTS 失败)→ failed,issue 指段 ID 与阶段。"""
+    monkeypatch.setenv("TTS_BACKEND", "firered")
+    summary = {
+        "provider": "jianying",
+        "stub_count": 0,
+        "total": 3,
+        "expected": 3,
+        "synthesized": 2,
+        "tts_failed": 1,
+        "invalid_audio": 0,
+        "placement_failed": 0,
+        "written": 2,
+        "not_written": 1,
+        "failed": 1,
+        "failed_segments": [
+            {
+                "voiceover_id": "voiceover_0003",
+                "group_id": "group_0003",
+                "stage": "tts_synthesis",
+                "failure_type": "provider_task_failed_unclassified",
+                "provider_code": "40402002",
+            }
+        ],
+    }
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(voiceover_summary=summary),
+        zh_draft={"tracks": []},
+        en_draft=None,
+        deep_issues=[],
+    )
+    cat = categories["voiceover_zh"]
+    assert cat["status"] == CAT_FAILED
+    assert cat["counts"]["written"] == 2
+    assert cat["counts"]["expected"] == 3
+    assert cat["counts"]["not_written"] == 1
+    assert cat["counts"]["tts_failed"] == 1
+    detail = next(i["detail"] for i in new_issues if i["category"] == "voiceover_zh")
+    assert "2/3" in detail
+    assert "TTS 合成失败 1 段" in detail
+    assert "voiceover_0003" in detail
+    assert "tts_synthesis" in detail
+    assert "40402002" in detail
+    assert gate_failed is True
+
+
+def test_build_qa_categories_voiceover_zh_placement_failed_stage(monkeypatch) -> None:
+    """音频有效但落盘失败 → issue 标"草稿落盘失败",不写成 TTS 合成失败。"""
+    monkeypatch.setenv("TTS_BACKEND", "firered")
+    summary = {
+        "provider": "jianying",
+        "stub_count": 0,
+        "expected": 2,
+        "total": 2,
+        "synthesized": 2,
+        "tts_failed": 0,
+        "invalid_audio": 0,
+        "placement_failed": 1,
+        "written": 1,
+        "not_written": 1,
+        "failed": 1,
+        "failed_segments": [
+            {
+                "voiceover_id": "voiceover_0002",
+                "group_id": "group_0002",
+                "stage": "draft_write",
+                "failure_type": "no_time_slot",
+                "provider_code": None,
+            }
+        ],
+    }
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(voiceover_summary=summary),
+        zh_draft={"tracks": []},
+        en_draft=None,
+        deep_issues=[],
+    )
+    assert categories["voiceover_zh"]["status"] == CAT_FAILED
+    detail = next(i["detail"] for i in new_issues if i["category"] == "voiceover_zh")
+    assert "草稿落盘失败 1 段" in detail
+    assert "TTS 合成失败" not in detail
+    assert "voiceover_0002" in detail and "draft_write" in detail
+    assert gate_failed is True
+
+
+def test_build_qa_categories_voiceover_zh_missing_summary_with_narration_blocks(
+    monkeypatch, tmp_path
+) -> None:
+    """有旁白且 required 但 voiceover_summary 缺失 → failed(不再 not_applicable)。"""
+    monkeypatch.setenv("TTS_BACKEND", "firered")
+    script_file = tmp_path / "script.json"
+    script_file.write_text(
+        json.dumps(
+            {
+                "group_scripts": [
+                    {"group_id": "group_0001", "narration": "第一句"},
+                ]
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(storyline_script_artifact=str(script_file)),
+        zh_draft={"tracks": []},
+        en_draft=None,
+        deep_issues=[],
+    )
+    cat = categories["voiceover_zh"]
+    assert cat["status"] == CAT_FAILED
+    detail = next(i["detail"] for i in new_issues if i["category"] == "voiceover_zh")
+    assert "voiceover_summary 缺失" in detail
+    assert gate_failed is True
+
+
+def test_build_qa_categories_voiceover_zh_missing_summary_optional_degraded(
+    monkeypatch, tmp_path
+) -> None:
+    """有旁白但 voiceover 非 required → degraded(不静默通过也不阻断)。"""
+    monkeypatch.setenv("TTS_BACKEND", "stub")
+    script_file = tmp_path / "script.json"
+    script_file.write_text(
+        json.dumps(
+            {"group_scripts": [{"group_id": "group_0001", "narration": "第一句"}]},
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            storyline_script_artifact=str(script_file),
+            required_features={"voiceover_zh": False},
+        ),
+        zh_draft={"tracks": []},
+        en_draft=None,
+        deep_issues=[],
+    )
+    assert categories["voiceover_zh"]["status"] == CAT_DEGRADED
+    assert not any(i["category"] == "voiceover_zh" for i in new_issues)
+    assert gate_failed is False
+
+
 def test_build_qa_categories_required_bgm_missing_blocks(monkeypatch) -> None:
     monkeypatch.setenv("TTS_BACKEND", "stub")
     categories, _, gate_failed = build_qa_categories(

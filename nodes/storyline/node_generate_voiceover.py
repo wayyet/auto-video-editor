@@ -15,6 +15,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 from pathlib import Path
@@ -31,6 +32,28 @@ from nodes.storyline._common import (
 from nodes.storyline._tts_adapter import install_tts_client_from_env
 
 logger = logging.getLogger(__name__)
+
+
+def _emit_voiceover_event(event: str, detail: dict) -> None:
+    """经 LangGraph custom stream 上报 ``voiceover.segment_*`` 观测事件。
+
+    只带 ID/语言/音色/失败类型/码/attempts/文本指纹,**不写旁白原文**;
+    观测通道失败不影响主流程(与 join_before_delivery / repair 同款)。
+    """
+    try:
+        from langgraph.config import get_stream_writer
+
+        writer = get_stream_writer()
+        if callable(writer):
+            writer(
+                {
+                    "monitor_event": "progress",
+                    "node_id": "storyline_generate_voiceover",
+                    "detail": {"event": event, **detail},
+                }
+            )
+    except Exception:  # noqa: BLE001 — 观测通道失败不阻断工作流
+        pass
 
 
 def _read_script_dict(state: WorkflowState) -> dict | None:
@@ -109,6 +132,22 @@ def storyline_generate_voiceover_node(state: WorkflowState) -> dict:
             ),
         }
 
+    lang = resolve_lang(state)
+    # 段级开始事件(§8.6):仅 ID/语言/文本指纹,不含旁白原文
+    for i, group in enumerate(group_scripts, start=1):
+        g = group if isinstance(group, dict) else {}
+        text = str(g.get("narration") or "")
+        _emit_voiceover_event(
+            "voiceover.segment_started",
+            {
+                "lang": lang,
+                "voiceover_id": f"voiceover_{i:04d}",
+                "group_id": g.get("group_id") or f"group_{i:04d}",
+                "text_hash": hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                "text_len": len(text),
+            },
+        )
+
     try:
         # P3:TTS_BACKEND=firered 时安装 FireRed 适配器,否则回落 lazy Stub(默认不变)
         install_tts_client_from_env()
@@ -116,7 +155,7 @@ def storyline_generate_voiceover_node(state: WorkflowState) -> dict:
             group_scripts=group_scripts,
             output_dir=out_dir,
             user_request=user_request,
-            lang=resolve_lang(state),
+            lang=lang,
         )
     except Exception as e:  # noqa: BLE001
         return {
@@ -138,10 +177,64 @@ def storyline_generate_voiceover_node(state: WorkflowState) -> dict:
         json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8"
     )
 
-    delta_log: list[str] = ["storyline_generate_voiceover_done"]
+    entries = [e for e in result.get("voiceover") or [] if isinstance(e, dict)]
+    requested = result.get("requested_count")
+    if requested is None:
+        requested = len(entries)
+    requested = int(requested or 0)
+    succeeded = result.get("succeeded_count")
+    if succeeded is None:
+        succeeded = sum(
+            1
+            for e in entries
+            if not e.get("error") and int(e.get("duration") or 0) > 0
+        )
+    succeeded = int(succeeded or 0)
+    failed = result.get("failed_count")
+    if failed is None:
+        failed = max(requested - succeeded, 0)
+    failed = int(failed or 0)
+
+    # 2026-12-24(§8.3):节点状态不再用单一 done 掩盖段级失败
+    if requested == 0:
+        overall_tag = "storyline_generate_voiceover_skipped"
+    elif failed == 0:
+        overall_tag = "storyline_generate_voiceover_done"
+    elif succeeded == 0:
+        overall_tag = "storyline_generate_voiceover_failed"
+    else:
+        overall_tag = "storyline_generate_voiceover_partial_failed"
+
+    delta_log: list[str] = [overall_tag]
+    if failed > 0:
+        delta_log.append(
+            f"storyline_generate_voiceover_segments:succeeded={succeeded},failed={failed}"
+        )
     if result.get("stub_count", 0) > 0:
         delta_log.append(
             f"storyline_generate_voiceover_stub={result['stub_count']}"
+        )
+
+    for entry in entries:
+        ok = entry.get("status") == "succeeded" or (
+            not entry.get("error") and int(entry.get("duration") or 0) > 0
+        )
+        _emit_voiceover_event(
+            "voiceover.segment_succeeded" if ok else "voiceover.segment_failed",
+            {
+                "lang": entry.get("lang") or result.get("lang") or lang,
+                "voiceover_id": entry.get("voiceover_id"),
+                "group_id": entry.get("group_id"),
+                "speaker_id": entry.get("speaker_id") or result.get("speaker_id") or "",
+                "failure_type": entry.get("failure_type"),
+                "provider_code": entry.get("provider_code"),
+                "attempts": entry.get("attempts"),
+                "duration_ms": int(entry.get("duration") or 0),
+                "text_hash": entry.get("raw_text_hash"),
+                "expected": requested,
+                "succeeded_count": succeeded,
+                "failed_count": failed,
+            },
         )
 
     delta: dict = {

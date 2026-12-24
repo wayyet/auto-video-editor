@@ -506,12 +506,66 @@ def _voiceover_track_owned(track: dict, audio_path_by_id: dict[str, str], storyl
     )
 
 
+def _expected_voiceover_count(state: WorkflowState, entries: list[dict]) -> int:
+    """预期配音段数:优先读中文脚本 ``group_scripts`` 段数;读不到回落条目数。
+
+    2026-12-24(§8.4):期望段数不能只依赖已生成的 voiceover.json 条目数
+    (节点提前失败/漏段时条目数会偏小,导致未落稿段被漏检)。
+    """
+    raw = state.get("storyline_script_artifact")
+    if raw:
+        try:
+            doc = json.loads(Path(str(raw)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        if isinstance(doc, dict):
+            groups = doc.get("group_scripts")
+            if isinstance(groups, list) and groups:
+                return len(groups)
+    return len(entries)
+
+
+def _missing_script_groups(state: WorkflowState, entries: list[dict]) -> list[dict]:
+    """脚本里有旁白段但 voiceover.json 完全缺失对应条目 → 失败段记录(§8.4)。"""
+    raw = state.get("storyline_script_artifact")
+    if not raw:
+        return []
+    try:
+        doc = json.loads(Path(str(raw)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    groups = doc.get("group_scripts") if isinstance(doc, dict) else None
+    if not isinstance(groups, list) or not groups:
+        return []
+    seen = {str(e.get("group_id") or "") for e in entries}
+    missing: list[dict] = []
+    for i, group in enumerate(groups, start=1):
+        if not isinstance(group, dict):
+            continue
+        gid = str(group.get("group_id") or f"group_{i:04d}")
+        if gid not in seen:
+            missing.append(
+                {
+                    "voiceover_id": f"voiceover_{i:04d}",
+                    "group_id": gid,
+                    "stage": "artifact_missing",
+                    "failure_type": "missing_segment",
+                    "provider_code": None,
+                }
+            )
+    return missing
+
+
 def _write_zh_voiceover_track(draft: dict, state: WorkflowState) -> tuple[dict | None, list[str]]:
     """把 voiceover.json 的有效段按当前草稿组区间重写成权威配音轨(就地改 draft)。
 
     双落点的第二落:node_05 初稿的配音按计划时间铺(关卡①调序时可听),node_07
     压缩/人工调序后时间失效 —— 本函数在 snapshot2(适配后)上按当前草稿组区间
     重铺并删除我方旧轨,时间自愈。返回 ``(voiceover_summary, notes)``。
+
+    2026-12-24(console-504dca0ee0f4,§8.4):summary 拆分
+    ``synthesized`` / ``tts_failed`` / ``invalid_audio`` / ``placement_failed``
+    / ``written`` / ``not_written``,不再把"未落草稿"一律叫"合成失败"。
     """
     from storyline.native_draft import (
         build_native_audio_material,
@@ -532,24 +586,47 @@ def _write_zh_voiceover_track(draft: dict, state: WorkflowState) -> tuple[dict |
 
     provider = str(doc.get("provider") or "")
     stub_count = sum(1 for e in entries if str(e.get("provider") or "") == "stub")
+    expected = _expected_voiceover_count(state, entries)
 
-    valid = [
-        e for e in entries
-        if str(e.get("path") or "") and int(e.get("duration") or 0) > 0
-        and not e.get("error") and _wav_usable(str(e["path"]))
-    ]
+    synthesized = 0
+    tts_failed = 0
+    invalid_audio = 0
+    placement_failed = 0
+    failed_segments: list[dict] = _missing_script_groups(state, entries)
+
+    valid: list[dict] = []
     for e in entries:
-        if e in valid:
+        vid = str(e.get("voiceover_id") or "")
+        gid = str(e.get("group_id") or "")
+        if e.get("error") or e.get("status") == "failed":
+            tts_failed += 1
+            failed_segments.append(
+                {
+                    "voiceover_id": vid,
+                    "group_id": gid,
+                    "stage": "tts_synthesis",
+                    "failure_type": str(e.get("failure_type") or "unknown_error"),
+                    "provider_code": e.get("provider_code"),
+                }
+            )
             continue
-        if e.get("error") or not e.get("path"):
-            continue  # 合成失败段:由 summary.failed 汇总,不逐条刷屏
-        notes.append(f"中文配音 {e.get('voiceover_id')} 跳过:WAV 文件缺失或过小")
-
-    if valid:
-        spans = _group_spans_from_draft(draft, state)
-        if spans is None:
-            notes.append("中文配音跳过:无法把当前草稿视频段映射到分组(同字幕映射口径)")
-            valid = []
+        path = str(e.get("path") or "")
+        if not path or int(e.get("duration") or 0) <= 0 or not _wav_usable(path):
+            invalid_audio += 1
+            failed_segments.append(
+                {
+                    "voiceover_id": vid,
+                    "group_id": gid,
+                    "stage": "wav_validation",
+                    "failure_type": "invalid_audio",
+                    "provider_code": None,
+                }
+            )
+            if path:
+                notes.append(f"中文配音 {vid} 跳过:WAV 文件缺失或过小")
+            continue
+        synthesized += 1
+        valid.append(e)
 
     total_us = int(draft.get("duration") or 0)
     storyline_root = _norm_path_key(str(Path(str(raw)).parent)) + "/"
@@ -566,14 +643,41 @@ def _write_zh_voiceover_track(draft: dict, state: WorkflowState) -> tuple[dict |
     # 末尾"算每段可用时间槽,保证同轨不重叠(旧实现只钳草稿末尾,配音长于
     # 压缩后的组区间时会压到下一段上)。
     placements: list[tuple[int, str, dict]] = []
-    for e in valid:
-        vid = str(e.get("voiceover_id") or "")
-        span = spans.get(str(e.get("group_id") or ""))
-        if span is None:
-            notes.append(f"中文配音 {vid} 跳过:组 {e.get('group_id')} 在当前草稿无时间区间")
-            continue
-        placements.append((int(span[0]), vid, e))
-    placements.sort(key=lambda p: (p[0], p[1]))
+    if valid:
+        spans = _group_spans_from_draft(draft, state)
+        if spans is None:
+            notes.append("中文配音跳过:无法把当前草稿视频段映射到分组(同字幕映射口径)")
+            for e in valid:
+                placement_failed += 1
+                failed_segments.append(
+                    {
+                        "voiceover_id": str(e.get("voiceover_id") or ""),
+                        "group_id": str(e.get("group_id") or ""),
+                        "stage": "group_mapping",
+                        "failure_type": "group_mapping_failed",
+                        "provider_code": None,
+                    }
+                )
+            valid = []
+        else:
+            for e in valid:
+                vid = str(e.get("voiceover_id") or "")
+                span = spans.get(str(e.get("group_id") or ""))
+                if span is None:
+                    placement_failed += 1
+                    failed_segments.append(
+                        {
+                            "voiceover_id": vid,
+                            "group_id": str(e.get("group_id") or ""),
+                            "stage": "group_mapping",
+                            "failure_type": "group_span_missing",
+                            "provider_code": None,
+                        }
+                    )
+                    notes.append(f"中文配音 {vid} 跳过:组 {e.get('group_id')} 在当前草稿无时间区间")
+                    continue
+                placements.append((int(span[0]), vid, e))
+            placements.sort(key=lambda p: (p[0], p[1]))
 
     for idx, (start_us, vid, e) in enumerate(placements):
         natural_us = int(e["duration"]) * 1000
@@ -586,6 +690,16 @@ def _write_zh_voiceover_track(draft: dict, state: WorkflowState) -> tuple[dict |
             min(slot_end_candidates) - start_us if slot_end_candidates else natural_us
         )
         if slot_us <= 0:
+            placement_failed += 1
+            failed_segments.append(
+                {
+                    "voiceover_id": vid,
+                    "group_id": str(e.get("group_id") or ""),
+                    "stage": "draft_write",
+                    "failure_type": "no_time_slot",
+                    "provider_code": None,
+                }
+            )
             notes.append(
                 f"中文配音 {vid} 跳过:起点 {_fmt_ms(start_us)}ms 无可用时间槽"
                 "(与下一段同起点或已在草稿末尾之后)"
@@ -617,6 +731,16 @@ def _write_zh_voiceover_track(draft: dict, state: WorkflowState) -> tuple[dict |
                     f"> 上限 x{_ZH_VOICEOVER_MAX_FIT_SPEED}),已裁尾 —— 尾部语音会被截掉"
                 )
         if duration_us <= 0:
+            placement_failed += 1
+            failed_segments.append(
+                {
+                    "voiceover_id": vid,
+                    "group_id": str(e.get("group_id") or ""),
+                    "stage": "draft_write",
+                    "failure_type": "zero_duration_slot",
+                    "provider_code": None,
+                }
+            )
             continue
         mat = build_native_audio_material(
             id_seed=f"zh-voiceover:{vid}", path=str(e["path"]), duration_us=source_us
@@ -693,17 +817,27 @@ def _write_zh_voiceover_track(draft: dict, state: WorkflowState) -> tuple[dict |
         ]
 
     written = len(new_segs)
+    not_written = max(expected - written, 0)
     summary = {
         "provider": provider,
         "stub_count": stub_count,
-        "total": len(entries),
+        "total": expected,
+        "expected": expected,
+        "synthesized": synthesized,
+        "tts_failed": tts_failed,
+        "invalid_audio": invalid_audio,
+        "placement_failed": placement_failed,
         "written": written,
-        # 未写入 = 合成失败/空旁白/WAV 缺失/组无区间等一切未落草稿的段
-        "failed": len(entries) - written,
+        "not_written": not_written,
+        # 兼容旧字段:failed 表示"最终未写入草稿的段数",不等于 TTS 合成失败
+        "failed": not_written,
+        "failed_segments": failed_segments[:50],
     }
     notes.append(
         f"中文配音已落草稿:{written} 段(provider={provider or '未知'},"
-        f"stub={stub_count},失败={summary['failed']};轨 {_ZH_VOICEOVER_TRACK_NAME},时间取自当前草稿)"
+        f"stub={stub_count},未写入={not_written},tts_failed={tts_failed},"
+        f"invalid_audio={invalid_audio},placement_failed={placement_failed};"
+        f"轨 {_ZH_VOICEOVER_TRACK_NAME},时间取自当前草稿)"
     )
     return summary, notes
 

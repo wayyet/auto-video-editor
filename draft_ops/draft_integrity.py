@@ -1301,6 +1301,117 @@ def _category(
     return out
 
 
+def _state_has_narration(state: dict[str, Any]) -> bool:
+    """任务是否实际有中文旁白(2026-12-24,§8.4 摘要缺失判定用)。
+
+    ``voiceover_summary`` 缺失时不能直接当"无旁白":还要看中文字幕段、
+    中文脚本 artifact 的 ``group_scripts`` 是否有非空 narration。
+    """
+    if state.get("voiceover_summary"):
+        return True
+    if state.get("subtitle_segments_zh"):
+        return True
+    raw = state.get("storyline_script_artifact")
+    if raw:
+        try:
+            doc = json.loads(Path(str(raw)).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            doc = None
+        if isinstance(doc, dict):
+            for g in doc.get("group_scripts") or []:
+                if isinstance(g, dict) and str(g.get("narration") or "").strip():
+                    return True
+    return False
+
+
+def _zh_voiceover_track_problems(
+    draft: dict[str, Any] | None, written: int
+) -> list[str]:
+    """中文配音轨与摘要的一致性/可解析性检查(仅当草稿存在我方配音轨时执行)。
+
+    2026-12-24(§8.4-6):段数与 summary.written 一致、段引用的 audio 素材可解析、
+    音频文件存在且素材时长 > 0。草稿里没有我方配音轨时返回空(由 written/
+    not_written 计数负责判定,不重复报错)。
+    """
+    if not isinstance(draft, dict):
+        return []
+    track = None
+    for t in draft.get("tracks") or []:
+        if not isinstance(t, dict) or t.get("type") != "audio":
+            continue
+        if t.get("id") == "track-audio-zh-voiceover" or t.get("name") == "Voiceover_zh":
+            track = t
+            break
+    if track is None:
+        return []
+    problems: list[str] = []
+    segs = [s for s in track.get("segments") or [] if isinstance(s, dict)]
+    if written > 0 and len(segs) != written:
+        problems.append(f"中文配音轨段数({len(segs)})与摘要 written({written})不一致")
+    audios = {
+        str(a.get("id") or ""): a
+        for a in (draft.get("materials") or {}).get("audios") or []
+        if isinstance(a, dict)
+    }
+    for seg in segs:
+        mid = str(seg.get("material_id") or "")
+        mat = audios.get(mid)
+        if mat is None:
+            problems.append(f"中文配音段 {seg.get('id', '?')} 引用的素材 {mid!r} 不存在")
+            continue
+        path = str(mat.get("path") or "")
+        if (
+            path
+            and not path.startswith(("http://", "https://", "file://"))
+            and not Path(path).is_file()
+        ):
+            problems.append(f"中文配音素材 {mid} 的音频文件不存在: {path}")
+        try:
+            duration = int(mat.get("duration") or 0)
+        except (TypeError, ValueError):
+            duration = 0
+        if duration <= 0:
+            problems.append(f"中文配音素材 {mid} 时长为 0")
+    return problems
+
+
+def _voiceover_issue_detail(
+    summary: dict[str, Any], written: int, expected: int, not_written: int
+) -> str:
+    """中文配音未完整落稿的 issue 文本:区分阶段并指出具体段 ID(§8.4-7)。"""
+    parts: list[str] = []
+    tts_failed = int(summary.get("tts_failed") or 0)
+    invalid_audio = int(summary.get("invalid_audio") or 0)
+    placement_failed = int(summary.get("placement_failed") or 0)
+    legacy_failed = int(summary.get("failed") or 0)
+    if tts_failed:
+        parts.append(f"TTS 合成失败 {tts_failed} 段")
+    if invalid_audio:
+        parts.append(f"WAV 校验失败 {invalid_audio} 段")
+    if placement_failed:
+        parts.append(f"草稿落盘失败 {placement_failed} 段")
+    if not parts and legacy_failed:
+        parts.append(f"未写入草稿 {legacy_failed} 段")
+    seg_texts: list[str] = []
+    segs = summary.get("failed_segments")
+    if isinstance(segs, list):
+        for seg in segs[:10]:
+            if not isinstance(seg, dict):
+                continue
+            vid = str(seg.get("voiceover_id") or "?")
+            stage = str(seg.get("stage") or "?")
+            ftype = str(seg.get("failure_type") or "")
+            code = seg.get("provider_code")
+            extra = f"{ftype}:{code}" if code else ftype
+            seg_texts.append(f"{vid}[{stage}/{extra}]" if extra else f"{vid}[{stage}]")
+    detail = f"中文配音未完整落稿:{written}/{expected} 段写入,{not_written} 段未写入"
+    if parts:
+        detail += "(" + ",".join(parts) + ")"
+    if seg_texts:
+        detail += ";失败段:" + ",".join(seg_texts)
+    return detail
+
+
 def build_qa_categories(
     state: dict[str, Any],
     zh_draft: dict | None,
@@ -1433,30 +1544,74 @@ def build_qa_categories(
         categories["subtitles_en"]["status"] = CAT_NOT_APPLICABLE
         categories["subtitles_en"]["note"] = "无中文字幕来源"
 
-    # 4) voiceover_zh:stub 一律 degraded(不冒充成功);有摘要但轨写入 0 = failed
+    # 4) voiceover_zh(2026-12-24 console-504dca0ee0f4 修复 §8.4):
+    #    - 只有确实没有旁白才可 not_applicable;有旁白且 required 但摘要缺失 → failed;
+    #    - written < expected 或 tts_failed > 0 → failed/degraded(不再只看 written==0);
+    #    - stub 一律 degraded(不冒充成功),required 时由 gate 阻断。
     vo_summary = state.get("voiceover_summary") or {}
-    if not vo_summary:
+    has_zh_narration = _state_has_narration(state)
+    required_vo = bool(required.get("voiceover_zh"))
+    if not has_zh_narration:
         categories["voiceover_zh"]["status"] = CAT_NOT_APPLICABLE
-        categories["voiceover_zh"]["note"] = "无配音产物"
+        categories["voiceover_zh"]["note"] = "无旁白产物"
+    elif not vo_summary:
+        if required_vo:
+            _append_issue(
+                "voiceover_zh", "中文配音",
+                "有旁白且中文配音必需,但 voiceover_summary 缺失"
+                "(配音未生成或产物读取失败)",
+            )
+        else:
+            categories["voiceover_zh"]["status"] = CAT_DEGRADED
+            categories["voiceover_zh"]["note"] = (
+                "有旁白但未生成配音(voiceover_summary 缺失)"
+            )
     else:
         provider = str(vo_summary.get("provider") or "")
         stub_count = int(vo_summary.get("stub_count") or 0)
         written = int(vo_summary.get("written") or 0)
         failed_count = int(vo_summary.get("failed") or 0)
-        categories["voiceover_zh"]["counts"] = {"provider": provider, "written": written, "stub": stub_count, "failed": failed_count}
+        tts_failed = int(vo_summary.get("tts_failed") or 0)
+        expected = int(vo_summary.get("expected", vo_summary.get("total", 0)) or 0)
+        if expected <= 0:
+            # 旧摘要无 expected/total:按 written + failed 还原预期段数
+            expected = written + failed_count if (written + failed_count) > 0 else written
+        not_written = max(expected - written, 0)
+        categories["voiceover_zh"]["counts"] = {
+            "provider": provider,
+            "written": written,
+            "expected": expected,
+            "not_written": not_written,
+            "stub": stub_count,
+            "failed": failed_count,
+            "tts_failed": tts_failed,
+            "invalid_audio": int(vo_summary.get("invalid_audio") or 0),
+            "placement_failed": int(vo_summary.get("placement_failed") or 0),
+        }
         if stub_count > 0 or provider == "stub":
             _append_issue(
                 "voiceover_zh", "中文配音",
                 f"配音含静音 Stub({stub_count} 段,provider={provider or 'stub'}):不是真实语音",
                 severity=SEV_WARNING,
             )
-        if written == 0:
-            if failed_count > 0:
-                _append_issue("voiceover_zh", "中文配音", f"配音合成失败 {failed_count} 段,草稿未写入任何配音")
-            # 写入 0 且无失败计数:上游无旁白,not_applicable 由 note 说明
-            elif not has_narration:
-                categories["voiceover_zh"]["status"] = CAT_NOT_APPLICABLE
-                categories["voiceover_zh"]["note"] = "无旁白产物"
+        if expected == 0 and has_zh_narration and written == 0:
+            _append_issue(
+                "voiceover_zh", "中文配音",
+                "有旁白但中文配音摘要缺少预期段数且写入 0 段"
+                "(voiceover.json 可能为空或读取失败)",
+            )
+        elif not_written > 0 or tts_failed > 0:
+            _append_issue(
+                "voiceover_zh", "中文配音",
+                _voiceover_issue_detail(vo_summary, written, expected, not_written),
+            )
+        elif written == 0 and failed_count > 0:
+            _append_issue(
+                "voiceover_zh", "中文配音",
+                f"中文配音未写入草稿({failed_count} 段未落稿)",
+            )
+        for problem in _zh_voiceover_track_problems(zh_draft, written):
+            _append_issue("voiceover_zh", "中文配音", problem)
 
     # 5) voiceover_en:empty_text=无英文文本(n/a);其它 tts_issue=failed
     #    (2026-11-10 修复:node_17 实际写 ``"empty_text: ..."`` 带后缀串,

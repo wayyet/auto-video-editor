@@ -141,9 +141,10 @@ class StorylineJianYingTTSClient:
     ``duration_ms`` 以 **WAV 头**为准(客户端已把 SAMI 的 ogg_opus 转成
     24kHz mono PCM WAV,头解析失败回落客户端返回值)。
 
-    ``params`` 由 LLM 推断(schema 见 ``tts_ref.yaml`` 的 ``jianying`` 块),
-    取 ``voice``(中文名或 speaker_id)/ ``speed``;``voice`` 解析不了时由
-    客户端回落默认音色(清亮男声),不因音色名写错杀掉配音。
+    ``params`` 来自 ``generate_voiceover``:优先消费明确的
+    ``voice_speaker_id``(展示名 ``voice`` 仅作展示,避免重名/改名映射歧义);
+    ``lang`` 透传给客户端做语言能力校验。失败时把客户端的结构化属性
+    (``failure_type`` / ``provider_code`` / ``attempts``)带入 ``TTSResult``。
     """
 
     def synthesize(
@@ -151,7 +152,13 @@ class StorylineJianYingTTSClient:
     ) -> TTSResult:
         params_used = dict(params or {})
         wav_path = Path(wav_path)
-        voice = str(params_used["voice"]) if params_used.get("voice") else None
+        # 2026-12-24:优先用明确的 speaker_id;voice 仅作为展示名回退
+        speaker_param = params_used.get("voice_speaker_id") or params_used.get("voice")
+        voice = str(speaker_param) if speaker_param else None
+        lang = str(params_used["lang"]) if params_used.get("lang") else None
+        speaker_name = (
+            str(params_used["voice"]) if params_used.get("voice") else None
+        )
         try:
             speed = (
                 float(params_used["speed"])
@@ -162,7 +169,10 @@ class StorylineJianYingTTSClient:
             speed = None
 
         try:
-            result = JianYingSamiClient().synthesize(text, voice=voice, speed=speed)
+            kwargs: dict[str, Any] = {"voice": voice, "speed": speed}
+            if lang is not None:
+                kwargs["lang"] = lang
+            result = JianYingSamiClient().synthesize(text, **kwargs)
         except Exception as e:  # noqa: BLE001 — TTSUnavailable/网络/转码一律降级
             return TTSResult(
                 wav_path=wav_path,
@@ -170,6 +180,12 @@ class StorylineJianYingTTSClient:
                 provider=JY_PROVIDER,
                 error=f"jianying tts failed: {e!r}",
                 params_used=params_used,
+                failure_type=getattr(e, "failure_type", None) or "unknown_error",
+                provider_code=getattr(e, "provider_code", None),
+                attempts=getattr(e, "attempts", None),
+                speaker_id=voice,
+                speaker_name=speaker_name,
+                lang=lang,
             )
 
         # 客户端写好的 WAV → 复制到协议要求的 wav_path(临时目录,路径可直达)
@@ -181,6 +197,11 @@ class StorylineJianYingTTSClient:
                 provider=JY_PROVIDER,
                 error=f"audio_path missing or not a file: {result.get('audio_path')!r}",
                 params_used=params_used,
+                failure_type="audio_decode_or_write",
+                attempts=result.get("attempts"),
+                speaker_id=voice,
+                speaker_name=speaker_name,
+                lang=lang,
             )
         wav_path.parent.mkdir(parents=True, exist_ok=True)
         try:
@@ -193,6 +214,11 @@ class StorylineJianYingTTSClient:
                 provider=JY_PROVIDER,
                 error=f"wav copy failed: {e!r}",
                 params_used=params_used,
+                failure_type="audio_decode_or_write",
+                attempts=result.get("attempts"),
+                speaker_id=voice,
+                speaker_name=speaker_name,
+                lang=lang,
             )
 
         # WAV 头为准;头解析失败回落客户端返回值,再不行 0。
@@ -204,4 +230,8 @@ class StorylineJianYingTTSClient:
             duration_ms=duration_ms,
             provider=JY_PROVIDER,
             params_used=params_used,
+            attempts=result.get("attempts"),
+            speaker_id=str(result.get("speaker") or voice or "") or None,
+            speaker_name=str(result.get("voice") or speaker_name or "") or None,
+            lang=lang,
         )

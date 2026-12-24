@@ -254,6 +254,11 @@ class WorkflowState(TypedDict, total=False):
     # 形如 {"zh": {"status": "...", "note": "...", "fingerprint": "..."},
     #       "en": {...}};最终通过与否仍由 join 复检报告决定。
     delivery_qa_compile: NotRequired[dict]
+    # 2026-12-24(console-504dca0ee0f4):按类别的修复尝试计数(独立于全局
+    # delivery_qa_retry_count)与 voiceover_zh 段级修复回执(retried/recovered/
+    # still_failed/skipped,只含段 ID 与失败类型,不含旁白原文)。
+    delivery_qa_repair_attempts: NotRequired[dict]
+    delivery_qa_voiceover_repair: NotRequired[dict]
 
     # ===== Week 5 新增字段(对齐第 5 周计划 §1.1 / §4.1)=====
     # 节点 17 写,验收脚本读。Week 5 仍是 stub,产出 en_dub.wav 占位空 wav。

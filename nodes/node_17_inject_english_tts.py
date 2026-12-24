@@ -103,7 +103,8 @@ def synthesize_english_tts(text: str) -> dict[str, Any]:
     )
 
     try:
-        picked_speaker_id, picked_name = pick_non_repeating_speaker()
+        # 2026-12-24:英文配音显式传 lang="en",只从已验证支持英文的候选池选
+        picked_speaker_id, picked_name = pick_non_repeating_speaker(lang="en")
     except VoiceSelectionError as exc:
         return {"status": "failed", "tts_issue": f"voice_selection_failed: {exc}"}
 
@@ -115,6 +116,7 @@ def synthesize_english_tts(text: str) -> dict[str, Any]:
             "speed": _TTS_DEFAULT_SPEED,
             "preferred_provider": _TTS_PREFERRED_PROVIDER,
             "retries": _TTS_RETRIES,
+            "lang": "en",
         },
         ctx,
     )
