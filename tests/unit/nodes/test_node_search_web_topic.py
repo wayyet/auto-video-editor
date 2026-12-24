@@ -1311,3 +1311,330 @@ def test_node_unexpected_exception_emits_business_failure_without_raw_details(
             "message": "RuntimeError",
         },
     }]
+
+
+# ---------------------------------------------------------------------------
+# 第19期:01 中文节点全状态 query_refine 审计 + Hash/实参一致性
+# ---------------------------------------------------------------------------
+from storyline_capabilities.web_topic_query import RefinedQuery
+
+
+def _read_zh_doc(out: dict) -> dict:
+    return json.loads(
+        Path(out["storyline_web_topic_artifact"]).read_text(encoding="utf-8")
+    )
+
+
+def _disable_llm(monkeypatch) -> None:
+    monkeypatch.setattr(node_mod.config, "STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE", False)
+
+
+def test_node_query_refine_audit_ok_and_hash_consistency(tmp_path, monkeypatch) -> None:
+    captured: dict = {}
+    monkeypatch.setattr(
+        node_mod,
+        "cap_topic",
+        _fake_cap_topic(
+            captured,
+            items=[{"url": "https://e.com/1", "title": "t", "snippet": "s", "source": "fake"}],
+        ),
+    )
+    _patch_engine_config(monkeypatch)
+    _disable_llm(monkeypatch)
+
+    out = storyline_search_web_topic_node(
+        _state(tmp_path, storyline_targets={"query": "夏季防晒"})
+    )
+
+    doc = _read_zh_doc(out)
+    q = "夏季防晒"
+    assert captured["query"] == q
+    assert doc["query"] == q
+    assert doc["query_refine"] == {
+        "lang": "zh",
+        "mode": "deterministic",
+        "reason": "",
+        "query_base": q,
+        "query_final": q,
+    }
+    assert doc["query_hash"] == hashlib.sha256(q.encode("utf-8")).hexdigest()
+    assert doc["request_hash"] == build_request_hash(
+        query=q, provider=_TEST_ENGINE, max_results=10
+    )
+
+
+def test_node_query_refine_audit_llm_mode_and_mc_final_query(tmp_path, monkeypatch) -> None:
+    """LLM 模式/原因进入审计;MC 规整后的最终 query 与 Hash/实参一致。"""
+    captured: dict = {}
+    monkeypatch.setattr(
+        node_mod,
+        "build_refined_web_topic_query",
+        lambda _state: RefinedQuery("圣诞-市集 活动", "llm", "", query_base="圣诞 市集 活动"),
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "cap_topic",
+        _fake_cap_topic(
+            captured,
+            items=[{"url": "https://xhs.com/1", "title": "t", "snippet": "s", "source": "mediacrawler"}],
+        ),
+    )
+    _patch_mc_engine_config(monkeypatch, max_notes=7)
+
+    out = storyline_search_web_topic_node(
+        _state(tmp_path, storyline_targets={"query": "圣诞市集 活动"})
+    )
+
+    doc = _read_zh_doc(out)
+    q = "圣诞 市集 活动"
+    assert captured["query"] == q
+    assert doc["query"] == q
+    assert doc["query_refine"] == {
+        "lang": "zh",
+        "mode": "llm",
+        "reason": "",
+        "query_base": q,
+        "query_final": q,
+    }
+    assert doc["query_hash"] == hashlib.sha256(q.encode("utf-8")).hexdigest()
+    assert doc["request_hash"] == build_request_hash(
+        query=q,
+        provider=mediacrawler_request_provider("xhs", _MC_REVISION),
+        max_results=7,
+    )
+
+
+def test_node_cache_hit_refreshes_query_refine_audit(tmp_path, monkeypatch) -> None:
+    calls = {"n": 0}
+
+    def counting(**kwargs: Any) -> dict:
+        calls["n"] += 1
+        return _ok_result(kwargs["query"])
+
+    monkeypatch.setattr(node_mod, "cap_topic", counting)
+    _patch_engine_config(monkeypatch)
+    _disable_llm(monkeypatch)
+    state = _state(tmp_path, storyline_targets={"query": "夏季防晒"})
+    out1 = storyline_search_web_topic_node(state)
+    artifact = Path(out1["storyline_web_topic_artifact"])
+    doc = json.loads(artifact.read_text(encoding="utf-8"))
+    doc["query_refine"] = {
+        "lang": "zh", "mode": "stale", "reason": "old",
+        "query_base": "old", "query_final": "old",
+    }
+    artifact.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+
+    monkeypatch.setattr(
+        node_mod,
+        "build_refined_web_topic_query",
+        lambda _state: RefinedQuery("夏季防晒", "llm", "", query_base="夏季防晒"),
+    )
+    out2 = storyline_search_web_topic_node(
+        {**state, "storyline_web_topic_artifact": str(artifact)}
+    )
+
+    assert calls["n"] == 1
+    refreshed = _read_zh_doc(out2)
+    assert refreshed["status"] == "cache_hit"
+    assert refreshed["query_refine"]["mode"] == "llm"
+    assert refreshed["query_refine"]["query_final"] == "夏季防晒"
+    assert refreshed["query"] == "夏季防晒"
+
+
+def test_node_skipped_audit_when_flag_off(tmp_path, monkeypatch) -> None:
+    def _no_network(**_kw):  # pragma: no cover - 不应被调用
+        raise AssertionError("开关关闭不得发起网络请求")
+
+    monkeypatch.setattr(node_mod, "cap_topic", _no_network)
+    _patch_engine_config(monkeypatch)
+    _disable_llm(monkeypatch)
+    monkeypatch.setattr(node_mod.config, "STORYLINE_ENABLE_WEB_TOPIC", False)
+
+    out = storyline_search_web_topic_node(
+        _state(tmp_path, storyline_targets={"query": "夏季防晒"})
+    )
+
+    doc = _read_zh_doc(out)
+    assert doc["status"] == "skipped"
+    assert doc["query_refine"]["mode"] == "deterministic"
+    assert doc["query_refine"]["reason"] == "feature_disabled"
+    assert doc["query_refine"]["query_final"] == "夏季防晒"
+    assert doc["query"] == "夏季防晒"
+    assert doc["query_hash"] == hashlib.sha256("夏季防晒".encode("utf-8")).hexdigest()
+    assert doc["request_hash"] == build_request_hash(
+        query="夏季防晒", provider=_TEST_ENGINE, max_results=10
+    )
+
+
+def test_node_skipped_audit_when_query_empty(tmp_path, monkeypatch) -> None:
+    def _no_network(**_kw):  # pragma: no cover - 不应被调用
+        raise AssertionError("空检索词不得发起网络请求")
+
+    monkeypatch.setattr(node_mod, "cap_topic", _no_network)
+    _patch_engine_config(monkeypatch)
+    _disable_llm(monkeypatch)
+
+    out = storyline_search_web_topic_node(_state(tmp_path))
+
+    doc = _read_zh_doc(out)
+    assert doc["status"] == "skipped"
+    assert doc["query_refine"]["reason"] == "empty_query"
+    assert doc["query_refine"]["query_final"] == ""
+    assert doc["query_refine"]["query_base"] == ""
+    assert doc["query"] == ""
+    assert doc["query_hash"] == hashlib.sha256(b"").hexdigest()
+
+
+def test_node_failed_and_no_results_artifacts_carry_audit(tmp_path, monkeypatch) -> None:
+    _patch_engine_config(monkeypatch)
+    _disable_llm(monkeypatch)
+
+    def fake_no_results(**kwargs: Any) -> dict:
+        return {
+            "status": "no_results",
+            "search_web_topic": [],
+            "preview_urls": [],
+            "error_code": "NO_RESULTS",
+            "message": "",
+        }
+
+    monkeypatch.setattr(node_mod, "cap_topic", fake_no_results)
+    out_nr = storyline_search_web_topic_node(
+        _state(tmp_path / "nr", storyline_targets={"query": "夏季防晒"})
+    )
+    doc_nr = _read_zh_doc(out_nr)
+    assert doc_nr["status"] == "no_results"
+    assert doc_nr["query"] == "夏季防晒"
+    assert doc_nr["query_refine"]["query_final"] == "夏季防晒"
+    assert doc_nr["query_hash"] == hashlib.sha256("夏季防晒".encode("utf-8")).hexdigest()
+
+    def fake_fail(**kwargs: Any) -> dict:
+        return {
+            "status": "failed",
+            "search_web_topic": [],
+            "preview_urls": [],
+            "error_code": "NETWORK_ERROR",
+            "message": "down",
+        }
+
+    monkeypatch.setattr(node_mod, "cap_topic", fake_fail)
+    out_f = storyline_search_web_topic_node(
+        _state(tmp_path / "f", storyline_targets={"query": "夏季防晒"})
+    )
+    doc_f = _read_zh_doc(out_f)
+    assert doc_f["status"] == "failed"
+    assert doc_f["query_refine"]["query_final"] == "夏季防晒"
+    assert doc_f["query"] == "夏季防晒"
+    assert doc_f["query_hash"] == hashlib.sha256("夏季防晒".encode("utf-8")).hexdigest()
+
+
+def test_node_capability_exception_artifact_carries_audit(tmp_path, monkeypatch) -> None:
+    def boom(**kwargs: Any) -> dict:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(node_mod, "cap_topic", boom)
+    _patch_engine_config(monkeypatch)
+    _disable_llm(monkeypatch)
+
+    out = storyline_search_web_topic_node(
+        _state(tmp_path, storyline_targets={"query": "夏季防晒"})
+    )
+
+    doc = _read_zh_doc(out)
+    assert doc["status"] == "failed"
+    assert doc["error_code"] == "TOOL_EXECUTION_FAILED"
+    assert doc["query"] == "夏季防晒"
+    assert doc["query_refine"]["query_final"] == "夏季防晒"
+    assert doc["query_hash"] == hashlib.sha256("夏季防晒".encode("utf-8")).hexdigest()
+    assert doc["request_hash"] == build_request_hash(
+        query="夏季防晒", provider=_TEST_ENGINE, max_results=10
+    )
+
+
+def test_node_mc_preflight_failed_artifact_carries_audit(tmp_path, monkeypatch) -> None:
+    def _no_search(**_kw):  # pragma: no cover - 预检失败不应检索
+        raise AssertionError("预检失败不得发起检索")
+
+    monkeypatch.setattr(node_mod, "cap_topic", _no_search)
+    _patch_mc_engine_config(monkeypatch)
+    _disable_llm(monkeypatch)
+    monkeypatch.setattr(
+        node_mod,
+        "_open_mc_preflight",
+        lambda opts, chain, notify: _fake_preflight_context(platform_chain=chain, verdict="failed"),
+    )
+
+    out = storyline_search_web_topic_node(
+        _state(tmp_path, storyline_targets={"query": "夏季防晒"})
+    )
+
+    doc = _read_zh_doc(out)
+    assert doc["status"] == "failed"
+    assert doc["error_code"] == "LOGIN_GATE_FAILED"
+    assert doc["query"] == "夏季防晒"
+    assert doc["query_hash"] == hashlib.sha256("夏季防晒".encode("utf-8")).hexdigest()
+    assert doc["query_refine"]["mode"] == "deterministic"
+    assert doc["query_refine"]["query_final"] == "夏季防晒"
+    assert doc["request_hash"] == build_request_hash(
+        query="夏季防晒",
+        provider=mediacrawler_request_provider("xhs", _MC_REVISION),
+        max_results=7,
+    )
+
+
+def test_node_mc_preflight_open_exception_artifact_carries_audit(tmp_path, monkeypatch) -> None:
+    def _no_search(**_kw):  # pragma: no cover - 预检异常不应检索
+        raise AssertionError("预检异常不得发起检索")
+
+    def boom(opts, chain, notify):
+        raise RuntimeError("session open failed")
+
+    monkeypatch.setattr(node_mod, "cap_topic", _no_search)
+    _patch_mc_engine_config(monkeypatch)
+    _disable_llm(monkeypatch)
+    monkeypatch.setattr(node_mod, "_open_mc_preflight", boom)
+
+    out = storyline_search_web_topic_node(
+        _state(tmp_path, storyline_targets={"query": "夏季防晒"})
+    )
+
+    doc = _read_zh_doc(out)
+    assert doc["status"] == "blocked_by_login_gate"
+    assert doc["error_code"] == "GATE_SESSION_UNAVAILABLE"
+    assert doc["query"] == "夏季防晒"
+    assert doc["query_hash"] == hashlib.sha256("夏季防晒".encode("utf-8")).hexdigest()
+    assert doc["query_refine"]["query_final"] == "夏季防晒"
+    assert doc["request_hash"] == build_request_hash(
+        query="夏季防晒",
+        provider=mediacrawler_request_provider("xhs", _MC_REVISION),
+        max_results=7,
+    )
+
+
+def test_node_human_gate_blocked_artifact_carries_audit(tmp_path, monkeypatch) -> None:
+    def _no_search(**_kw):  # pragma: no cover - 人工关卡阻断不应检索
+        raise AssertionError("人工关卡阻断不得发起检索")
+
+    monkeypatch.setattr(node_mod, "cap_topic", _no_search)
+    _patch_mc_engine_config(monkeypatch)
+    _disable_llm(monkeypatch)
+    monkeypatch.setattr(
+        "nodes.storyline.node_login_gate.verify_human_gate",
+        lambda state, platform_chain=None: "GATE_NOT_PASSED",
+    )
+
+    out = storyline_search_web_topic_node(
+        _state(tmp_path, storyline_targets={"query": "夏季防晒"})
+    )
+
+    doc = _read_zh_doc(out)
+    assert doc["status"] == "blocked_by_login_gate"
+    assert doc["error_code"] == "GATE_NOT_PASSED"
+    assert doc["query"] == "夏季防晒"
+    assert doc["query_hash"] == hashlib.sha256("夏季防晒".encode("utf-8")).hexdigest()
+    assert doc["query_refine"]["query_final"] == "夏季防晒"
+    assert doc["request_hash"] == build_request_hash(
+        query="夏季防晒",
+        provider=mediacrawler_request_provider("xhs", _MC_REVISION),
+        max_results=7,
+    )

@@ -36,6 +36,7 @@ from storyline_capabilities.search_web_topic import (
 )
 from storyline_capabilities.web_topic_query import (
     deterministic_refine_zh,
+    normalize_query_text,
     refine_query_en,
     validate_query,
 )
@@ -221,10 +222,8 @@ def _translate_query_en(query_zh: str) -> tuple[str, str | None]:
 #   2) 重试:首次检索为 NO_RESULTS 时,用第一段(地点+主题)的短词再查一次;
 #      重试只在 NO_RESULTS(正常无命中)上触发,失败类错误不重试。
 # ---------------------------------------------------------------------------
-# 第19期:关键词数与总长上限改由 config.STORYLINE_WEB_TOPIC_QUERY_* 统一控制,
-# 本常量仅作 converge 异常兜底长度。
-EN_QUERY_MAX_ZH_CHARS: int = 60
-EN_QUERY_CORE_MAX_ZH_CHARS: int = 40
+# 第19期:关键词数与总长上限统一由 config.STORYLINE_WEB_TOPIC_QUERY_* 控制,
+# 节点层不再维护独立的字符切片上限(避免切断关键词)。
 
 # 段分隔:第19期规范用空格分隔关键词,兼容旧「、」/句号/分号等标点。
 _QUERY_SEGMENT_SPLIT = re.compile(r"[、。！？!?；;\s]+")
@@ -248,19 +247,31 @@ def converge_query_zh(query_zh: str) -> str:
 
     以 :func:`deterministic_refine_zh` 为唯一收敛实现:剥离素材描述句并提取真实
     主题词、删除结构词/连接词/重复词,关键词数受
-    ``config.STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS`` 约束。非空输入必有非空输出,
-    避免节点把本该检索的输入误判为「无可检索输入」。
+    ``config.STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS`` 约束。
+
+    第19期修复:确定性提炼为空时(如输入全是低信息词或全部超长),兜底只取
+    首个**完整且不超过总字符预算**的关键词,不再用字符串切片截断关键词;
+    全部超长时返回空串,由节点按空检索词软跳过。
     """
-    return deterministic_refine_zh(query_zh) or " ".join(str(query_zh or "").split())[
-        :EN_QUERY_MAX_ZH_CHARS
-    ].strip()
+    refined = deterministic_refine_zh(query_zh)
+    if refined:
+        return refined
+    max_chars = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 120))
+    for token in normalize_query_text(query_zh).split():
+        if len(token) <= max_chars:
+            return token
+    return ""
 
 
 def core_query_zh(query_zh: str) -> str:
-    """重试用的核心短词:第一个非描述关键词;没有则返回空串。"""
+    """重试用的核心短词:第一个非描述关键词;没有则返回空串。
+
+    第19期:不做字符切片截断关键词;长度已由 deterministic_refine_zh 的
+    整词预算约束,这里返回完整关键词以保证重试词与主查询同源同义。
+    """
     for token in _query_segments(converge_query_zh(query_zh)):
         if not _is_description_segment(token):
-            return token[:EN_QUERY_CORE_MAX_ZH_CHARS].strip()
+            return token
     return ""
 
 
@@ -440,6 +451,8 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
                 query_zh_refined=query_zh_refined,
                 query_zh_converged=query_zh_converged,
                 query_en=query_en,
+                refine_mode=refined_zh.mode,
+                refine_reason=refined_zh.reason,
             )
         return doc
 

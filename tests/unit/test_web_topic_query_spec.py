@@ -261,6 +261,28 @@ def test_llm_rejects_invalid_source_indices(monkeypatch) -> None:
         assert out.text == ZH_EXPECTED
 
 
+def test_llm_source_indices_must_be_ascending(monkeypatch) -> None:
+    """反序拼接即便字符来自基线,也视为不可映射(防重排出基线外的新词)。"""
+    _patch_llm(
+        monkeypatch,
+        {"keywords": [{"text": "活动圣诞节习俗", "source_indices": [1, 0]}]},
+    )
+    out = refine_query_zh(ZH_RAW)
+    assert out.mode == "deterministic_fallback"
+    assert out.reason == "off_topic_keyword"
+    assert out.text == ZH_EXPECTED
+
+
+def test_llm_accepts_multi_source_indices_in_order(monkeypatch) -> None:
+    _patch_llm(
+        monkeypatch,
+        {"keywords": [{"text": "圣诞节习俗活动", "source_indices": [0, 1]}]},
+    )
+    out = refine_query_zh(ZH_RAW)
+    assert out.mode == "llm"
+    assert out.text == "圣诞节习俗活动"
+
+
 def test_nodes_use_shared_refinement_entry() -> None:
     """两个节点都必须调用同一公共入口,不再各自编排。"""
     assert zh_node.build_refined_web_topic_query is en_node.build_refined_web_topic_query
@@ -330,3 +352,109 @@ def test_refine_query_en_format_only_without_query_zh() -> None:
     assert out.mode == "deterministic"
     assert out.query_base == out.text
     assert validate_query(out.text, lang="en") == (True, "")
+
+
+# ---------------------------------------------------------------------------
+# 第19期补充:字符契约边界、LLM 门禁全分支、英文短语/连接词、幂等与数量上限
+# ---------------------------------------------------------------------------
+
+def test_validate_query_rejects_non_ascii_whitespace() -> None:
+    for raw in ("圣诞\t市集", "圣诞\n市集", "圣诞\r市集", "圣诞\u3000市集"):
+        ok, reason = validate_query(raw, lang="zh")
+        assert ok is False
+        assert reason == "whitespace"
+
+
+def test_deterministic_refiners_are_idempotent() -> None:
+    assert deterministic_refine_zh(ZH_EXPECTED) == ZH_EXPECTED
+    assert deterministic_refine_zh(deterministic_refine_zh(ZH_RAW)) == ZH_EXPECTED
+    assert deterministic_refine_en(EN_EXPECTED) == EN_EXPECTED
+    assert deterministic_refine_en(deterministic_refine_en(EN_RAW)) == EN_EXPECTED
+
+
+def test_zh_refine_strips_instruction_parentheticals_and_collapses_whitespace() -> None:
+    assert deterministic_refine_zh("圣诞市集（勿写平台名）") == "圣诞市集"
+    assert deterministic_refine_zh("  圣诞\t市集\n活动  ") == "圣诞 市集 活动"
+
+
+def test_zh_refine_respects_max_keywords_in_order(monkeypatch) -> None:
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS", 2)
+    out = deterministic_refine_zh("圣诞节习俗、活动、节日氛围布置、应景食物")
+    assert out == "圣诞节习俗 活动"
+
+
+def test_zh_refine_skips_middle_oversized_token_without_cutting(monkeypatch) -> None:
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 20)
+    out = deterministic_refine_zh("活动、" + "超长关键词" * 10 + "、圣诞市集")
+    assert out == "活动 圣诞市集"
+    assert len(out) <= 20
+
+
+def test_en_refine_strips_connectors_but_keeps_shared_phrase_words() -> None:
+    assert deterministic_refine_en("Christmas traditions of the market a night") == (
+        "Christmas traditions market night"
+    )
+    # 多词短语共享 Christmas 不是全局重复,必须保留
+    assert deterministic_refine_en("Christmas traditions Christmas market") == (
+        "Christmas traditions Christmas market"
+    )
+    # 仅清理连续重复词
+    assert deterministic_refine_en("Christmas Christmas market") == "Christmas market"
+
+
+def test_en_refine_skips_middle_oversized_token(monkeypatch) -> None:
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 20)
+    out = deterministic_refine_en("christmas " + "A" * 30 + " market")
+    assert out == "christmas market"
+
+
+def test_en_refine_not_limited_by_zh_max_keywords(monkeypatch) -> None:
+    """MAX_KEYWORDS 口径是中文关键词数上限,不擅自扩展成英文关键词数限制。"""
+    monkeypatch.setattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS", 2)
+    assert deterministic_refine_en("one two three four") == "one two three four"
+
+
+def test_llm_rejects_illegal_punctuation_output(monkeypatch) -> None:
+    """LLM 输出带禁用标点时整体回退,不能规整后冒充 LLM 合规结果。"""
+    for payload in (
+        {"keywords": [{"text": "圣诞节习俗、", "source_indices": [0]}]},
+        {"keywords": ["圣诞节习俗、"]},
+    ):
+        _patch_llm(monkeypatch, payload)
+        out = refine_query_zh(ZH_RAW)
+        assert out.text == ZH_EXPECTED
+        assert out.mode == "deterministic_fallback"
+        assert out.reason == "invalid_punctuation"
+
+
+def test_llm_schema_invalid_or_empty_falls_back(monkeypatch) -> None:
+    for payload in ({}, {"keywords": []}, {"keywords": "圣诞节习俗"}, {"keywords": [123]}):
+        _patch_llm(monkeypatch, payload)
+        out = refine_query_zh(ZH_RAW)
+        assert out.text == ZH_EXPECTED
+        assert out.mode == "deterministic_fallback"
+        assert out.reason == "llm_schema_invalid"
+
+
+def test_llm_trace_failed_or_exception_falls_back(monkeypatch) -> None:
+    _patch_llm(monkeypatch, {"keywords": [{"text": "圣诞节习俗", "source_indices": [0]}]})
+    monkeypatch.setattr(
+        "storyline_capabilities.vlm_client.chat_json_with_trace",
+        lambda **kw: (
+            {"keywords": [{"text": "圣诞节习俗", "source_indices": [0]}]},
+            {"ok": False},
+        ),
+    )
+    out = refine_query_zh(ZH_RAW)
+    assert out.text == ZH_EXPECTED
+    assert out.mode == "deterministic_fallback"
+    assert out.reason == "llm_call_failed"
+
+    def boom(**kw):
+        raise RuntimeError("llm down")
+
+    monkeypatch.setattr("storyline_capabilities.vlm_client.chat_json_with_trace", boom)
+    out2 = refine_query_zh(ZH_RAW)
+    assert out2.text == ZH_EXPECTED
+    assert out2.mode == "deterministic_fallback"
+    assert out2.reason == "llm_exception"

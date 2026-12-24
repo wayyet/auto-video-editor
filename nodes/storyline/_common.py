@@ -672,13 +672,19 @@ def build_web_topic_query(state: WorkflowState) -> str:
     return joined if ok else ""
 
 
-def build_refined_web_topic_query(state: WorkflowState) -> RefinedQuery:
+def build_refined_web_topic_query(
+    state: WorkflowState, *, use_llm: bool | None = None
+) -> RefinedQuery:
     """01 / 01b 共用的最终中文检索词入口（确定性提炼 + 可选 LLM 语义增强）。
 
     先由纯函数 :func:`build_web_topic_query` 得到规范化的确定性基线，再按配置
     尝试 LLM 语义提炼；无论走哪条路径，返回值都保证通过 ``validate_query(..., lang="zh")``。
     LLM 不可用时回退确定性基线，不阻断检索，审计字段保留 ``mode``/``reason``/
     ``query_base``（确定性基线）与 ``text``（最终提交文本）。
+
+    ``use_llm=False`` 供节点在功能开关关闭时强制走确定性提炼，保证软跳过前
+    不会发起 LLM 网络请求；默认 ``None`` 跟随
+    ``config.STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE``。
 
     第19期修复：本函数是 01 与 01b **唯一**的中文提炼编排入口。两个节点不得再
     各自调用 ``build_web_topic_query`` + ``refine_query_zh`` 重复编排，否则校验、
@@ -687,7 +693,7 @@ def build_refined_web_topic_query(state: WorkflowState) -> RefinedQuery:
     base = build_web_topic_query(state)
     if not base:
         return RefinedQuery("", "deterministic")
-    result = refine_query_zh(base)
+    result = refine_query_zh(base, use_llm=use_llm)
     ok, reason = validate_query(result.text, lang="zh")
     if not ok or not result.text:
         ok_base, _ = validate_query(base, lang="zh")

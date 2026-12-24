@@ -68,6 +68,20 @@ def test_normalize_query_is_idempotent() -> None:
     assert mc.normalize_query(once) == once
 
 
+def test_normalize_query_replaces_all_punctuation_and_symbols() -> None:
+    """第19期 §4.4:旧黑名单外的连字符/引号/括号/百分号/Unicode 标点等统一转空格。"""
+    raw = '圣诞-市集_活动"引号"\\反斜杠[方括号]{花括号}%百分号～波浪…省略'
+    out = mc.normalize_query(raw)
+    for ch in '-_"\\[]{}%～…':
+        assert ch not in out
+    assert "圣诞 市集 活动" in out
+    assert mc.normalize_query(out) == out
+    assert mc.normalize_query("圣诞\t市集\n活动") == "圣诞 市集 活动"
+    assert mc.normalize_query("Christmas, traditions & market!") == (
+        "Christmas traditions market"
+    )
+
+
 # ---------------------------------------------------------------------------
 # detect_revision(审查 P2-01:上游版本固定)
 # ---------------------------------------------------------------------------

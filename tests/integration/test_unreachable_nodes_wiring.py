@@ -1187,8 +1187,8 @@ def test_web_topic_skipped_when_no_retrievable_input(
     """手动 query、画面概述、分组主题全空 → 节点每轮必跑但内部软跳过(§4.1 判空)。
 
     2026-11-14 依赖约简阶段5:节点不再被条件路由跳过(进 [STR, WT]→GS 必需
-    屏障,每轮必跑),改为节点内部 skipped —— 不发网络请求、不写产物,文案
-    读不到检索产物按无参考软降级。
+    屏障,每轮必跑),改为节点内部 skipped —— 不发网络请求;第19期起仍落
+    skipped 审计产物,但文案读不到有效检索数据,按无参考软降级。
     """
     run = run_auto(
         monkeypatch, tmp_path, query="", web_titles=["不应被调用"], no_analysis=True
@@ -1196,17 +1196,29 @@ def test_web_topic_skipped_when_no_retrievable_input(
     assert "storyline_search_web_topic" in run.names(), "每轮必跑节点不得缺席"
     assert run.web_queries == [], "skipped 不得发起网络请求"
     assert "storyline_search_web_topic_skipped" in run.status_log
+    doc = json.loads(
+        Path(run.values["storyline_web_topic_artifact"]).read_text(encoding="utf-8")
+    )
+    assert doc["status"] == "skipped"
+    assert doc["query_refine"]["query_final"] == ""
     assert all(r == "" for r in run.seen_web_research)
     assert run.next_nodes == ("node_12_human_add_bgm",)
 
 
 def test_web_topic_not_run_when_flag_off(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
-    """开关关闭 → 节点照常执行但内部软跳过:零网络请求、零产物、落 skipped 标签。"""
+    """开关关闭 → 节点照常执行但内部软跳过:零网络请求、落 skipped 审计产物与标签。"""
     run = run_auto(monkeypatch, tmp_path, web=False, query="夏季防晒", web_titles=["不应被调用"])
     assert "storyline_search_web_topic" in run.names(), "每轮必跑节点不得缺席"
     assert run.web_queries == [], "开关关闭不得发起网络请求"
     assert "storyline_search_web_topic_skipped" in run.status_log
-    assert "storyline_web_topic_artifact" not in run.values
+    # 第19期:skipped 也写产物以承载本轮提炼审计(§4.7/§8.5),但仍不进入文案参考
+    doc = json.loads(
+        Path(run.values["storyline_web_topic_artifact"]).read_text(encoding="utf-8")
+    )
+    expected_query = "夏季防晒 整体概述 主题1 主题2"
+    assert doc["status"] == "skipped"
+    assert doc["query_refine"]["query_final"] == expected_query
+    assert doc["query_hash"] == hashlib.sha256(expected_query.encode("utf-8")).hexdigest()
     assert all(r == "" for r in run.seen_web_research)
 
 

@@ -544,7 +544,10 @@ def test_converge_total_length_capped() -> None:
     long_seg = "甲" * 50
     out = converge_query_zh(f"{long_seg}、{long_seg}、{long_seg}")
     assert out == long_seg, "第19期稳定去重:三段相同关键词只保留一次"
-    assert len(converge_query_zh("乙" * 200)) == node_mod.EN_QUERY_MAX_ZH_CHARS
+    # 第19期:单个关键词超长时不切断关键词;整词跳过 → 空串(节点随后软跳过)
+    assert converge_query_zh("乙" * 200) == ""
+    # 兜底保留完整低信息词(不切片),避免非空输入被误判为空
+    assert converge_query_zh("素材") == "素材"
 
 
 def test_node_en_translates_converged_query_not_full_sentence(tmp_path, monkeypatch) -> None:
@@ -871,9 +874,16 @@ def test_translation_unavailable_writes_audit(tmp_path, monkeypatch) -> None:
     assert out["status_log"][-1] == "storyline_search_web_topic_en_skipped"
     doc = _read_artifact(tmp_path)
     assert doc["status"] == "skipped"
-    assert doc["query_translation"]["query_zh_refined"] == "portable power station review"
-    assert doc["query_translation"]["query_en"] == ""
-    assert doc["query_translation"]["refine_mode"] == "deterministic"
+    audit = doc["query_translation"]
+    assert audit["query_zh_refined"] == "portable power station review"
+    assert audit["query_en"] == ""
+    # 默认 LLM 开启但测试环境无真实客户端 → 可追溯地回退确定性基线。
+    assert audit["refine_mode"] == "deterministic_fallback"
+    assert audit["refine_reason"] == "real_llm_unavailable"
+    assert set(audit) >= {
+        "query_zh", "query_zh_refined", "query_zh_converged", "query_en",
+        "translator", "refine_mode", "refine_reason",
+    }
 
 
 def test_feature_disabled_writes_audit(tmp_path, monkeypatch) -> None:
@@ -884,6 +894,7 @@ def test_feature_disabled_writes_audit(tmp_path, monkeypatch) -> None:
 
     assert out["status_log"][-1] == "storyline_search_web_topic_en_skipped"
     doc = _read_artifact(tmp_path)
+    assert doc["query_translation"]["refine_mode"] == "deterministic"
     assert doc["query_translation"]["refine_reason"] == "feature_disabled"
 
 
@@ -906,5 +917,119 @@ def test_cache_hit_refreshes_translation_audit(tmp_path, monkeypatch) -> None:
 
     refreshed = _read_artifact(tmp_path)
     assert refreshed["status"] == "cache_hit"
-    assert refreshed["query_translation"]["refine_mode"] == "deterministic"
+    assert refreshed["query_translation"]["refine_mode"] == "deterministic_fallback"
+    assert refreshed["query_translation"]["refine_reason"] == "real_llm_unavailable"
     assert refreshed["query_translation"]["query_zh"] == "portable power station review"
+
+
+def test_audit_records_refined_zh_mode_and_reason(tmp_path, monkeypatch) -> None:
+    """第19期:01b 审计必须记录中文提炼模式/原因与三层中文词。"""
+    from storyline_capabilities.web_topic_query import RefinedQuery
+
+    captured: dict = {}
+    monkeypatch.setattr(
+        node_mod,
+        "build_refined_web_topic_query",
+        lambda _state: RefinedQuery(
+            "圣诞市集 外广场灯光",
+            "deterministic_fallback",
+            "real_llm_unavailable",
+            query_base="圣诞节习俗 活动 圣诞市集 外广场灯光",
+        ),
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "translate_segments",
+        _fake_translate("Christmas market outdoor plaza lights"),
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "cap_topic",
+        _fake_cap(captured, _ok_cap_result("Christmas market outdoor plaza lights")),
+    )
+    _patch_en_config(monkeypatch)
+
+    storyline_search_web_topic_en_node(_state(tmp_path))
+
+    assert captured["query"] == "Christmas market outdoor plaza lights"
+    audit = _read_artifact(tmp_path)["query_translation"]
+    assert audit["query_zh"] == "圣诞节习俗 活动 圣诞市集 外广场灯光"
+    assert audit["query_zh_refined"] == "圣诞市集 外广场灯光"
+    assert audit["query_zh_converged"] == "圣诞市集 外广场灯光"
+    assert audit["query_en"] == "Christmas market outdoor plaza lights"
+    assert audit["refine_mode"] == "deterministic_fallback"
+    assert audit["refine_reason"] == "real_llm_unavailable"
+
+
+def test_retry_core_query_uses_converged_zh_not_unrefined_baseline(
+    tmp_path, monkeypatch
+) -> None:
+    """第19期 §4.8:LLM 过滤首词后,主查询与核心重试均来自同一收敛版本。"""
+    from storyline_capabilities.web_topic_query import RefinedQuery
+
+    calls: list = []
+    monkeypatch.setattr(
+        node_mod,
+        "build_refined_web_topic_query",
+        lambda _state: RefinedQuery(
+            "圣诞市集 外广场灯光",
+            "llm",
+            "",
+            query_base="圣诞节习俗 圣诞市集 外广场灯光",
+        ),
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "translate_segments",
+        _map_translate({
+            "圣诞市集 外广场灯光": "Christmas market outdoor plaza lights",
+            "圣诞市集": "Christmas market",
+        }),
+    )
+    monkeypatch.setattr(
+        node_mod,
+        "cap_topic",
+        _seq_cap(
+            calls,
+            [
+                _no_results_cap_result("Christmas market outdoor plaza lights"),
+                _ok_cap_result("Christmas market"),
+            ],
+        ),
+    )
+    _patch_en_config(monkeypatch)
+
+    storyline_search_web_topic_en_node(
+        _state(tmp_path, storyline_targets={"query": "圣诞市集 外广场灯光"})
+    )
+
+    assert [c["query"] for c in calls] == [
+        "Christmas market outdoor plaza lights",
+        "Christmas market",
+    ]
+    doc = _read_artifact(tmp_path)
+    note = doc["diagnostics"]["query_retry"]
+    assert note["core_query_zh"] == "圣诞市集"
+    assert note["core_query"] == "Christmas market"
+    assert note["outcome"] == "ok"
+    audit = doc["query_translation"]
+    assert audit["query_zh"] == "圣诞节习俗 圣诞市集 外广场灯光"
+    assert audit["query_zh_refined"] == "圣诞市集 外广场灯光"
+    assert audit["refine_mode"] == "llm"
+
+
+def test_translated_punctuation_is_normalized_before_search(tmp_path, monkeypatch) -> None:
+    """第19期 §8.3:译文带非法标点先规整再校验,实际请求不带非法符号。"""
+    captured: dict = {}
+    monkeypatch.setattr(
+        node_mod, "translate_segments", _fake_translate("Christmas, traditions & market!")
+    )
+    monkeypatch.setattr(
+        node_mod, "cap_topic", _fake_cap(captured, _ok_cap_result("Christmas traditions market"))
+    )
+    _patch_en_config(monkeypatch)
+
+    storyline_search_web_topic_en_node(_state(tmp_path))
+
+    assert captured["query"] == "Christmas traditions market"
+    assert _read_artifact(tmp_path)["query"] == "Christmas traditions market"

@@ -283,6 +283,10 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             "schema_version": 1,
             "status": "skipped",
             "search_web_topic": [],
+            # 第19期:skipped 产物同样记录本轮最终 query 与 Hash,便于全状态对账。
+            "query": query,
+            "query_hash": query_hash,
+            "request_hash": request_hash,
         }
         if audit:
             doc["query_refine"] = dict(audit)
@@ -336,17 +340,80 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         }
         hash_provider = mediacrawler_request_provider(platform_chain, mc_revision)
 
-        # 第14期 A-06:检索前先校验人工关卡门禁(required/auto_on_fail 模式必须
-        # state.login_gate 是新鲜、同链、verdict=pass 的权威记录,否则 fail-closed
-        # 绝不检索)。off 模式此函数返回 None,走第13期旧技术预检兼容路径。
+    # 第19期修复:01 中文检索词统一走公共「构造 + 提炼 + 校验」入口,与 01b 同源
+    # 同序;节点不再自行编排 build_web_topic_query + refine_query_zh。
+    # 功能开关关闭时强制 use_llm=False:软跳过前不发起 LLM 网络请求(仍先做
+    # MC 预检,预检在软跳过之前)。
+    feature_enabled = bool(config.STORYLINE_ENABLE_WEB_TOPIC)
+    if feature_enabled:
+        refined = build_refined_web_topic_query(state)
+    else:
+        refined = build_refined_web_topic_query(state, use_llm=False)
+    base_query = refined.query_base
+    raw_query = refined.text
+    if engine == "mediacrawler":
+        # 规整连接符后定形实际检索词(审查 P2-05 + 第19期空格分隔规范)
+        query = normalize_query(raw_query) if raw_query else ""
+    else:
+        query = raw_query
+    query_ok, query_err = validate_query(query, lang="zh") if query else (True, "")
+    if not query_ok:
+        query = ""
+
+    # 功能关闭导致的软跳过在审计中标记 feature_disabled;其余分支沿用提炼结果。
+    _audit_reason_override = None if feature_enabled else "feature_disabled"
+
+    def _query_refine_audit(reason: str | None = None) -> dict:
+        """本轮**不可变**提炼审计上下文:所有状态分支统一注入。
+
+        - ``query_base``:确定性基线(规整前),不是原始未处理输入;
+        - ``query_final``:本轮实际提交给搜索能力层的最终中文检索词。
+        """
+        effective_reason = reason
+        if effective_reason is None:
+            effective_reason = (
+                _audit_reason_override
+                if _audit_reason_override is not None
+                else refined.reason
+            )
+        return {
+            "lang": "zh",
+            "mode": refined.mode,
+            "reason": effective_reason,
+            "query_base": base_query,
+            "query_final": query,
+        }
+
+    def _with_audit(doc: dict) -> dict:
+        """统一注入本轮审计;一律覆盖旧值,缓存带回的旧 mode/reason 不得存活。"""
+        if isinstance(doc, dict):
+            doc["query_refine"] = _query_refine_audit()
+        return doc
+
+    # query_hash 在检索词最终定形之后计算(与能力层同文本)。MC 规整后为空时
+    # 仍用空串算 hash —— 预检发生在软跳过之前,空 query 不能成为跳过预检的借口。
+    query_hash = hashlib.sha256(query.encode("utf-8")).hexdigest()
+    request_hash = build_request_hash(
+        query=query, provider=hash_provider, max_results=max_results
+    )
+
+    # 第14期 A-06:检索前先校验人工关卡门禁(required/auto_on_fail 模式必须
+    # state.login_gate 是新鲜、同链、verdict=pass 的权威记录,否则 fail-closed
+    # 绝不检索)。off 模式此函数返回 None,走第13期旧技术预检兼容路径。
+    # 第19期修复:门禁阻断产物同样注入本轮 query_refine 审计与 query/hash,
+    # 因此门禁校验放在统一提炼、最终 query 与 Hash 定形之后。
+    if engine == "mediacrawler":
         from nodes.storyline.node_login_gate import verify_human_gate
 
         _gate_err = verify_human_gate(state, platform_chain=platform_chain)
         if _gate_err is not None:
             _code = _gate_error_code(_gate_err)
             _gate_doc = _gate_blocked_doc(
-                reason=_gate_err, engine=engine, request_hash=""
+                reason=_gate_err, engine=engine, request_hash=request_hash
             )
+            _gate_doc["query"] = query
+            _gate_doc["query_hash"] = query_hash
+            _gate_doc = _with_audit(_gate_doc)
             # Rev.2 P0-10:必须实际写文件(此前只返回路径字符串,缺产物)
             out_path.write_text(
                 json.dumps(_gate_doc, ensure_ascii=False, default=str), encoding="utf-8"
@@ -377,47 +444,6 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
                 ),
             }
 
-    # 第19期修复:01 中文检索词统一走公共「构造 + 提炼 + 校验」入口,与 01b 同源
-    # 同序;节点不再自行编排 build_web_topic_query + refine_query_zh。
-    refined = build_refined_web_topic_query(state)
-    base_query = refined.query_base
-    raw_query = refined.text
-    if engine == "mediacrawler":
-        # 规整连接符后定形实际检索词(审查 P2-05 + 第19期空格分隔规范)
-        query = normalize_query(raw_query) if raw_query else ""
-    else:
-        query = raw_query
-    query_ok, query_err = validate_query(query, lang="zh") if query else (True, "")
-    if not query_ok:
-        query = ""
-
-    def _query_refine_audit() -> dict:
-        """本轮**不可变**提炼审计上下文:所有状态分支统一注入。
-
-        - ``query_base``:确定性基线(规整前),不是原始未处理输入;
-        - ``query_final``:本轮实际提交给搜索能力层的最终中文检索词。
-        """
-        return {
-            "lang": "zh",
-            "mode": refined.mode,
-            "reason": refined.reason,
-            "query_base": base_query,
-            "query_final": query,
-        }
-
-    def _with_audit(doc: dict) -> dict:
-        """统一注入本轮审计;一律覆盖旧值,缓存带回的旧 mode/reason 不得存活。"""
-        if isinstance(doc, dict):
-            doc["query_refine"] = _query_refine_audit()
-        return doc
-
-    # query_hash 在检索词最终定形之后计算(与能力层同文本)。MC 规整后为空时
-    # 仍用空串算 hash —— 预检发生在软跳过之前,空 query 不能成为跳过预检的借口。
-    query_hash = hashlib.sha256(query.encode("utf-8")).hexdigest()
-    request_hash = build_request_hash(
-        query=query, provider=hash_provider, max_results=max_results
-    )
-
     # ===================================================================
     # 第13期 §4.3:全链登录预检前移到**缓存读取与软跳过之前**(G-01/G-03)。
     # 仅 mediacrawler 引擎需要;非 MC 引擎保持原有非 MC 行为(不启动浏览器)。
@@ -437,8 +463,11 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
                 reason="GATE_SESSION_UNAVAILABLE", engine=engine,
                 request_hash=request_hash,
             )
+            _open_doc["query"] = query
+            _open_doc["query_hash"] = query_hash
+            _open_doc = _with_audit(_open_doc)
             out_path.write_text(
-                json.dumps(_with_audit(_open_doc), ensure_ascii=False, default=str),
+                json.dumps(_open_doc, ensure_ascii=False, default=str),
                 encoding="utf-8",
             )
             emit_web_topic_business_result(
@@ -475,6 +504,7 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             )
             gate_doc["query"] = query
             gate_doc["query_hash"] = query_hash
+            gate_doc = _with_audit(gate_doc)
             _emit_monitor_event(
                 "登录预检闸门结果",
                 detail={
@@ -487,7 +517,7 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
                 with contextlib.suppress(Exception):
                     mc_run_context["session"].close()
             out_path.write_text(
-                json.dumps(_with_audit(gate_doc), ensure_ascii=False, default=str),
+                json.dumps(gate_doc, ensure_ascii=False, default=str),
                 encoding="utf-8",
             )
             emit_web_topic_business_result("storyline_search_web_topic", gate_doc)
@@ -512,11 +542,11 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
     if not config.STORYLINE_ENABLE_WEB_TOPIC:
         if mc_run_context and mc_run_context.get("session"):
             mc_run_context["session"].close()
-        return _skip(_query_refine_audit())
+        return _skip(_query_refine_audit("feature_disabled"))
     if not query:
         if mc_run_context and mc_run_context.get("session"):
             mc_run_context["session"].close()
-        return _skip(_query_refine_audit())
+        return _skip(_query_refine_audit("empty_query"))
 
     # 2026-11-10 前置化阶段3:hash 一致且结构有效 → cache_hit 直接复用,不重复
     # 请求互联网(设计方案 §4.6);2026-11-19 升级为 request_hash 匹配(§4.5)。
@@ -526,8 +556,11 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         if cached is not None:
             cached = dict(cached)
             cached["status"] = "cache_hit"
-            # 第19期修复:缓存只复用**检索数据**;审计字段必须由本轮提炼结果重新
-            # 写入并覆盖旧值,不能保留缓存文件里的旧 mode/reason/query_base。
+            # 第19期修复:缓存只复用**检索数据**;本轮 query/hash 与提炼审计一律
+            # 覆盖写入,不能保留缓存文件里的旧 mode/reason/query_base。
+            cached["query"] = query
+            cached["query_hash"] = query_hash
+            cached["request_hash"] = request_hash
             cached = _with_audit(cached)
             if engine == "mediacrawler" and mc_preflight is not None:
                 cached.setdefault("diagnostics", {})
@@ -571,12 +604,15 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             "error_code": "TOOL_EXECUTION_FAILED",
             "provider": engine,
             "requested_provider": engine,
+            "query": query,
+            "query_hash": query_hash,
             "search_web_topic": [],
             "request_hash": request_hash,
             "message": type(e).__name__,
         }
+        _failed_doc = _with_audit(_failed_doc)
         out_path.write_text(
-            json.dumps(_with_audit(_failed_doc), ensure_ascii=False, default=str),
+            json.dumps(_failed_doc, ensure_ascii=False, default=str),
             encoding="utf-8",
         )
         emit_web_topic_business_result(
@@ -597,7 +633,10 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
     # 保证 QA 回路缓存命中判断成立(§4.5;旧桩返回体兼容)。
     if isinstance(result, dict):
         result.setdefault("request_hash", request_hash)
-        # 第19期修复:统一审计 builder 覆盖写入,不再 setdefault(旧值不得存活)。
+        # 第19期修复:统一审计 builder 覆盖写入,不再 setdefault(旧值不得存活);
+        # query/query_hash 缺失时由节点补齐(与实际提交给能力层的文本一致)。
+        result.setdefault("query", query)
+        result.setdefault("query_hash", query_hash)
         result = _with_audit(result)
         # 登录闸门结果观测事件(第10期审查修订版 §4.4):等待扫码事件由
         # notify 实时转发;此处补发闸门终局,便于监控页对账

@@ -31,12 +31,13 @@ QUERY_FORBIDDEN_CHARS: tuple[str, ...] = (
     "/", "·", "|", "&", "+", "（", "(", "）", ")",
 )
 
-#: 最终检索词的**正向字符白名单**：Unicode 字母、数字与空格。
-#: 其余字符（标点、连接符、引号、反斜杠、方括号、花括号、百分号及各类
-#: Unicode 符号）一律非法，规整阶段统一替换为空格。规则只有一个来源，
-#: :func:`validate_query` 与 :func:`normalize_query_text` 共用，避免
-#: 「校验放行、规整放行」的清单漂移。
-_DISALLOWED_QUERY_CHARS = re.compile(r"[^\w\s]|_", re.UNICODE)
+#: 最终检索词的**正向字符白名单**：Unicode 字母/数字（``[^\W_]``）与单个
+#: ASCII 空格。其余字符（中英文标点、连接符、引号、反斜杠、方括号、花括号、
+#: 百分号、制表符/换行及各类 Unicode 符号）一律非法，规整阶段统一替换为空格。
+#: 规则只有一个来源，:func:`validate_query`、:func:`normalize_query_text` 与
+#: MediaCrawler 的 ``normalize_query`` 共用，避免「校验放行、规整放行」的漂移。
+_ALLOWED_QUERY_CHAR = re.compile(r"[^\W_]", re.UNICODE)
+_DISALLOWED_QUERY_CHARS = re.compile(r"[^\w ]|_", re.UNICODE)
 
 #: 支持的检索词语言；未知语言值不被静默当作英文处理。
 _QUERY_LANGS: tuple[str, ...] = ("zh", "en")
@@ -167,7 +168,12 @@ def validate_query(query: str, *, lang: str) -> tuple[bool, str]:
     text = str(query or "")
     if not text.strip():
         return False, "empty"
-    if text != text.strip() or "  " in text:
+    if (
+        text != text.strip()
+        or "  " in text
+        or any(ch.isspace() and ch != " " for ch in text)
+    ):
+        # 唯一分隔符是单个 ASCII 空格:首尾空白、连续空格、制表符/换行等一律拒绝。
         return False, "whitespace"
     illegal = _DISALLOWED_QUERY_CHARS.search(text)
     if illegal is not None:
@@ -354,7 +360,15 @@ def _keyword_mapped_to_baseline(
             return False
     if len(set(source_indices)) != len(source_indices):
         return False
+    if any(a >= b for a, b in zip(source_indices, source_indices[1:])):
+        # 来源索引必须按基线顺序严格递增,防止通过重排拼接出基线中不存在的词。
+        return False
     return keyword == "".join(baseline_tokens[i] for i in source_indices)
+
+
+def _has_disallowed_char(text: str) -> bool:
+    """文本是否含「字母/数字/ASCII 空格」之外的字符（LLM 原文标点门禁）。"""
+    return any(ch != " " and not _ALLOWED_QUERY_CHAR.match(ch) for ch in text)
 
 
 def _normalize_source_indices(raw: Any) -> Any:
@@ -412,7 +426,15 @@ def refine_query_zh(raw: str, *, use_llm: bool | None = None) -> RefinedQuery:
         cleaned: list[str] = []
         for item in keywords:
             if isinstance(item, dict):
-                token = normalize_query_text(str(item.get("text") or ""))
+                raw_text = str(item.get("text") or "")
+                if _has_disallowed_char(raw_text):
+                    # 第19期:LLM 输出带禁用标点/连接符时整体回退,
+                    # 不能先规整再冒充「LLM 合规输出」。
+                    return RefinedQuery(
+                        baseline, "deterministic_fallback", "invalid_punctuation",
+                        query_base=baseline,
+                    )
+                token = normalize_query_text(raw_text)
                 indices = _normalize_source_indices(
                     item.get("source_indices", item.get("source_index"))
                 )
@@ -426,6 +448,11 @@ def refine_query_zh(raw: str, *, use_llm: bool | None = None) -> RefinedQuery:
                     )
             elif isinstance(item, str):
                 # 兼容纯字符串数组输出：只接受与完整基线关键词完全一致的项。
+                if _has_disallowed_char(item):
+                    return RefinedQuery(
+                        baseline, "deterministic_fallback", "invalid_punctuation",
+                        query_base=baseline,
+                    )
                 token = normalize_query_text(item)
                 if not token or not _keyword_covered(token, baseline):
                     return RefinedQuery(
