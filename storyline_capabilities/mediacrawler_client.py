@@ -302,19 +302,20 @@ def platform_label(platform: str) -> str:
 
 
 def normalize_query(query: str) -> str:
-    """检索词规整(审查 P2-05 + 第19期规范):所有连接符 → 空格并压空白。
+    """检索词规整(审查 P2-05 + 第19期规范):非法字符 → 空格并压空白。
 
     MC 把英文逗号解释为**多关键词分隔**;第19期进一步统一中英文检索词为
-    「关键词空格分隔、禁逗号/顿号/其他连接符」。节点层必须在计算 request_hash
+    「关键词空格分隔、只允许字母/数字/空格」。节点层必须在计算 request_hash
     **之前**调用本函数(同一函数、同一规整),保证缓存键与实际提交语义一致;
     本函数幂等。
-    """
-    from storyline_capabilities.web_topic_query import QUERY_FORBIDDEN_CHARS
 
-    text = str(query or "")
-    for ch in QUERY_FORBIDDEN_CHARS:
-        text = text.replace(ch, " ")
-    return " ".join(text.split())
+    第19期修复:字符规则改为**单一来源** —— 直接复用
+    :func:`storyline_capabilities.web_topic_query.normalize_query_text` 的正向
+    白名单,不再各自维护黑名单,避免「校验放行、规整放行」的清单漂移。
+    """
+    from storyline_capabilities.web_topic_query import normalize_query_text
+
+    return normalize_query_text(query)
 
 
 def resolve_root(project_root: str) -> Path:

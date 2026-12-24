@@ -37,7 +37,6 @@ from storyline_capabilities.search_web_topic import (
 from storyline_capabilities.web_topic_query import (
     deterministic_refine_zh,
     refine_query_en,
-    refine_query_zh,
     validate_query,
 )
 from jy_common.translate_client import get_default_client, translate_segments
@@ -46,7 +45,7 @@ from nodes.storyline._common import (
     _resolve_outputs_root,
     append_error,
     append_status_tag,
-    build_web_topic_query,
+    build_refined_web_topic_query,
     emit_web_topic_business_result,
 )
 
@@ -197,8 +196,11 @@ def _translate_query_en(query_zh: str) -> tuple[str, str | None]:
         return "", "QUERY_TRANSLATION_STUB"
     if query_en == query_zh:
         return "", "QUERY_TRANSLATION_ECHO"
-    # 第19期:英文检索词同样受空格分隔/禁连接符/去重规范约束
-    refined = refine_query_en(query_en, query_zh=query_zh)
+    # 第19期:英文检索词同样受空格分隔/禁连接符/去重规范约束。
+    # 注意:refine_query_en 只负责**格式与语言**校验;「译文是否忠实于中文」属于
+    # 语义验收维度,由节点写入 query_translation 审计并用中英黄金样例测试覆盖,
+    # 不在这里伪造一个无法兑现的运行时语义门禁。
+    refined = refine_query_en(query_en)
     ok, reason = validate_query(refined.text, lang="en")
     if not ok or not refined.text:
         return "", f"QUERY_TRANSLATION_INVALID:{reason}"
@@ -386,6 +388,31 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
         )
         return update
 
+    def _translation_audit(
+        *,
+        query_zh: str = "",
+        query_zh_refined: str = "",
+        query_zh_converged: str = "",
+        query_en: str = "",
+        refine_mode: str = "deterministic",
+        refine_reason: str = "",
+    ) -> dict[str, Any]:
+        """本轮**不可变**翻译/提炼审计上下文(所有状态分支共用同一 builder)。
+
+        字段与既有 ``query_translation`` 契约向后兼容:保留 ``query_zh`` /
+        ``translator`` / ``refine_mode`` / ``refine_reason``,新增
+        ``query_zh_refined`` 与 ``query_zh_converged`` 供对账。
+        """
+        return {
+            "query_zh": query_zh,
+            "query_zh_refined": query_zh_refined,
+            "query_zh_converged": query_zh_converged,
+            "query_en": query_en,
+            "translator": type(get_default_client()).__name__,
+            "refine_mode": refine_mode,
+            "refine_reason": refine_reason,
+        }
+
     # ---- 1) 开关关:每轮写 skipped 产物 + 清旧引用(P0-05) ----
     if not config.STORYLINE_ENABLE_WEB_TOPIC_EN:
         doc = _base_doc("")
@@ -393,18 +420,38 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
             "status": "skipped",
             "message": "英文线开关关闭(STORYLINE_ENABLE_WEB_TOPIC_EN=false)",
         })
+        # 第19期修复:开关关闭也必须带本轮审计字段(不触发 LLM,避免无谓网络调用)。
+        doc["query_translation"] = _translation_audit(refine_reason="feature_disabled")
         return _finish(SKIPPED_STATUS_TAG, doc)
 
-    query_zh = build_web_topic_query(state)
-    if not query_zh:
-        doc = _base_doc("")
+    # ---- 2) 中文语义提炼:与 01 共用**同一公共入口**(第19期修复 §4.6) ----
+    # 不再各自调用 build_web_topic_query + refine_query_zh,保证两线中文基线、
+    # 最终提炼结果、顺序与 LLM 回退模式完全一致。
+    refined_zh = build_refined_web_topic_query(state)
+    query_zh = refined_zh.query_base
+    query_zh_refined = refined_zh.text
+    query_zh_converged = converge_query_zh(query_zh_refined)
+
+    def _with_audit(doc: dict | None) -> dict | None:
+        """统一注入本轮翻译/提炼审计;覆盖旧值,缓存不得带回旧轮次审计。"""
+        if isinstance(doc, dict):
+            doc["query_translation"] = _translation_audit(
+                query_zh=query_zh,
+                query_zh_refined=query_zh_refined,
+                query_zh_converged=query_zh_converged,
+                query_en=query_en,
+            )
+        return doc
+
+    if not query_zh_refined:
+        doc = _base_doc("", query_zh=query_zh)
         doc.update({"status": "skipped", "message": "检索词为空(无可检索输入)"})
+        doc["query_translation"] = _translation_audit(
+            query_zh=query_zh, refine_reason="empty_query"
+        )
         return _finish(SKIPPED_STATUS_TAG, doc)
 
-    # ---- 2) 英文检索词(守卫失败 → skipped 产物) ----
-    # 第19期:与 01 共用同一「中文语义提炼」入口,保证中英关键词同源同序
-    refined_zh = refine_query_zh(query_zh)
-    query_zh_converged = converge_query_zh(refined_zh.text)
+    # ---- 3) 英文检索词(守卫失败 → skipped 产物) ----
     query_en, translate_error = _translate_query_en(query_zh_converged)
     if translate_error:
         if translate_error.startswith("QUERY_TRANSLATION_FAILED"):
@@ -414,6 +461,7 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
                 "error_code": "QUERY_TRANSLATION_FAILED",
                 "message": translate_error,
             })
+            doc = _with_audit(doc)
             return _finish(
                 _ERROR_STATUS_TAGS["QUERY_TRANSLATION_FAILED"],
                 doc,
@@ -427,6 +475,7 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
             "status": "skipped",
             "message": f"英文检索词不可用({translate_error})",
         })
+        doc = _with_audit(doc)
         return _finish(SKIPPED_STATUS_TAG, doc)
 
     # ---- 3) 独立 query_hash / request_hash(与中文线完全隔离) ----
@@ -448,6 +497,8 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
         if cached is not None:
             cached = dict(cached)
             cached["status"] = "cache_hit"
+            # 第19期修复:缓存只复用检索数据;翻译/提炼审计由本轮重新写入。
+            cached = _with_audit(cached)
             tag = _status_tag_for(cached)
             return _finish(tag, cached)
 
@@ -476,6 +527,7 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
             "query_hash": query_hash,
             "request_hash": request_hash,
         })
+        doc = _with_audit(doc)
         return _finish(
             "storyline_search_web_topic_en_failed",
             doc,
@@ -486,30 +538,23 @@ def storyline_search_web_topic_en_node(state: WorkflowState) -> dict:
         )
 
     # NO_RESULTS → 核心短词重试一次(永不抛异常;失败保留首次 no_results)
+    # 第19期修复:重试用的中文核心词必须来自**与主查询同一版本**的收敛结果,
+    # 不再回退到未提炼的 build_web_topic_query 基线(避免重新引入主查询已删掉的主题)。
     result = _retry_with_core_query(
         result,
         query_en=query_en,
         query_hash=query_hash,
         request_hash=request_hash,
         converged_zh=query_zh_converged,
-        core_zh=core_query_zh(query_zh),
+        core_zh=core_query_zh(query_zh_converged),
         max_results=max_results,
         provider_options=provider_options,
     )
 
     if isinstance(result, dict):
         result.setdefault("request_hash", request_hash)
-        # 英文检索词审计(审查 §6.2):翻译器身份与中文源词随产物落盘
-        result.setdefault(
-            "query_translation",
-            {
-                "query_zh": query_zh,
-                "query_zh_converged": query_zh_converged,
-                "translator": type(get_default_client()).__name__,
-                "refine_mode": refined_zh.mode,
-                "refine_reason": refined_zh.reason,
-            },
-        )
+        # 第19期修复:统一审计 builder 覆盖写入,不再 setdefault(旧值不得存活)。
+        result = _with_audit(result)
 
     # ---- 6) 写本轮产物 + 标签(failed 追加 error_log) ----
     tag = _status_tag_for(result)

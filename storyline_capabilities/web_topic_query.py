@@ -23,11 +23,23 @@ from storyline_capabilities.search_web_topic import strip_instruction_parentheti
 #: 关键词分隔符（唯一合法分隔符）
 QUERY_SEPARATOR = " "
 
-#: 所有禁止出现在最终检索词中的连接符/标点
+#: 兼容旧调用方的历史黑名单。第19期修复后，最终校验改用
+#: :data:`_DISALLOWED_QUERY_CHARS` 正向白名单（字母/数字/空格），本清单不再
+#: 承担「全部连接符与标点」的判定职责，仅保留给既有调用方与单测。
 QUERY_FORBIDDEN_CHARS: tuple[str, ...] = (
     ",", "，", "、", "。", ".", "！", "!", "？", "?", "；", ";", "：", ":",
     "/", "·", "|", "&", "+", "（", "(", "）", ")",
 )
+
+#: 最终检索词的**正向字符白名单**：Unicode 字母、数字与空格。
+#: 其余字符（标点、连接符、引号、反斜杠、方括号、花括号、百分号及各类
+#: Unicode 符号）一律非法，规整阶段统一替换为空格。规则只有一个来源，
+#: :func:`validate_query` 与 :func:`normalize_query_text` 共用，避免
+#: 「校验放行、规整放行」的清单漂移。
+_DISALLOWED_QUERY_CHARS = re.compile(r"[^\w\s]|_", re.UNICODE)
+
+#: 支持的检索词语言；未知语言值不被静默当作英文处理。
+_QUERY_LANGS: tuple[str, ...] = ("zh", "en")
 
 #: 英文连接词（独立 token 时剥离，不删内容词）
 EN_CONNECTOR_TOKENS: frozenset[str] = frozenset({
@@ -65,7 +77,20 @@ _QUERY_LLM_SCHEMA: dict[str, Any] = {
     "properties": {
         "keywords": {
             "type": "array",
-            "items": {"type": "string"},
+            "items": {
+                # 第19期修复：要求结构化关键词 + 基线来源索引，服务端据此校验
+                # 「每个输出项都映射到完整基线关键词」，不再用局部字符交集放行。
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string"},
+                    "source_indices": {
+                        "type": "array",
+                        "items": {"type": "integer"},
+                    },
+                },
+                "required": ["text", "source_indices"],
+                "additionalProperties": False,
+            },
         }
     },
     "required": ["keywords"],
@@ -75,45 +100,78 @@ _QUERY_LLM_SCHEMA: dict[str, Any] = {
 _QUERY_LLM_SYSTEM = (
     "你是短视频网页话题检索词提炼器。把用户给出的候选检索内容提炼为高质量检索关键词数组。"
     "硬性规则："
-    "1) 保留核心含义、主题范围与原有关键词顺序，不新增偏离主题的内容，不过度删减；"
+    "1) 只能使用输入中出现过的完整关键词，保留核心含义、主题范围与原有关键词顺序，"
+    "不新增偏离主题的内容，不过度删减；"
     "2) 删除素材描述句、连接词、重复词、低信息量词、结构词（开场/核心展示/收尾等）；"
     "3) 每个元素是一个检索关键词短语，内部不含逗号、顿号、句号、分号及其他连接符；"
     "4) 只输出中文关键词，不输出解释、标点或英文；"
-    "5) 关键词总数不超过 12 个。"
-    "示例：输入「圣诞节习俗、活动、节日氛围布置、应景食物、这组素材共同讲述了一段夜晚逛商场圣诞市集的故事。、外广场灯光开场、穹顶灯饰核心展示、市集人潮氛围收尾」"
-    '→ 输出 {"keywords":["圣诞节习俗","活动","节日氛围布置","应景食物","夜晚商场","圣诞市集","外广场灯光","穹顶灯饰","市集人潮"]}'
+    "5) 关键词总数不超过 12 个；"
+    "6) 每个关键词必须给出 source_indices：它对应的输入关键词下标（从 0 开始，可多选），"
+    "text 必须是这些输入关键词按顺序拼接后的原文，不得改写、缩写或新增字词。"
+    "示例：输入「圣诞节习俗 活动 节日氛围布置」"
+    '→ 输出 {"keywords":[{"text":"圣诞节习俗","source_indices":[0]},'
+    '{"text":"节日氛围布置","source_indices":[2]}]}'
 )
-_QUERY_LLM_PROMPT_VERSION = "web-topic-query-refine-v1"
+#: Prompt/规则版本：参与 LLM 缓存键，规则升级时旧缓存不再被误用。
+_QUERY_LLM_PROMPT_VERSION = "web-topic-query-refine-v2"
 _LLM_CACHE_MAX = 64
 _llm_cache: dict[str, str] = {}
 
 
 @dataclass(frozen=True)
 class RefinedQuery:
-    """提炼结果与审计信息。"""
+    """提炼结果与审计信息。
+
+    ``query_base`` 是确定性提炼得到的基线文本（节点审计里的「query_base」），
+    与 ``text``（最终提交文本）分开存放，避免节点重复计算基线、也避免把
+    规整前文本误当成基线。
+    """
 
     text: str
     mode: str  # deterministic | llm | deterministic_fallback
     reason: str = ""
+    query_base: str = ""
+
+
+def normalize_query_text(raw: str, *, lang: str = "zh") -> str:
+    """把任意输入规整为「单空格分隔、仅含字母/数字/空格」的最终检索词文本。
+
+    单一字符规则入口（第19期修复）：
+
+    - 非法字符（标点、连接符、符号）统一替换为空格，而不是逐项维护黑名单；
+    - 连续空白压缩为单个 ASCII 空格，去首尾空白；
+    - 幂等：对已规整文本再次调用，结果不变；
+    - ``lang`` 目前只用于显式声明语言并拦截非法取值；非法 ``lang`` 抛
+      ``ValueError``，避免未知语言被静默当成英文处理。
+    """
+    if lang not in _QUERY_LANGS:
+        raise ValueError(f"unsupported query lang: {lang!r}")
+    text = _DISALLOWED_QUERY_CHARS.sub(" ", str(raw or ""))
+    return _WHITESPACE.sub(" ", text).strip()
 
 
 def validate_query(query: str, *, lang: str) -> tuple[bool, str]:
     """校验检索词是否符合第19期规范；返回 ``(ok, reason)``。
 
     - 非空、单空格分隔、无首尾空白、无连续空格；
-    - 不含 :data:`QUERY_FORBIDDEN_CHARS` 任一连接符；
-    - 无重复关键词（英文忽略大小写）；
+    - 只允许 Unicode 字母、数字与空格（正向白名单，非黑名单）；
+    - 无重复关键词（中文按完整词；英文只判连续重复词，保留短语内部共享单词）；
     - 中文线允许英文名/品牌专名（如 TRX、Shake Shack）与英文手动 query，只要求
       含实词字符；英文线不得含汉字（防中文回显冒充英文检索词）。
+
+    本函数只做**校验**，不悄悄修复文本；规整由 :func:`normalize_query_text`
+    在计算 Hash 与提交搜索之前完成，避免「校验的文本」与「提交的文本」不一致。
     """
+    if lang not in _QUERY_LANGS:
+        raise ValueError(f"unsupported query lang: {lang!r}")
     text = str(query or "")
     if not text.strip():
         return False, "empty"
     if text != text.strip() or "  " in text:
         return False, "whitespace"
-    for ch in QUERY_FORBIDDEN_CHARS:
-        if ch in text:
-            return False, f"forbidden_char:{ch}"
+    illegal = _DISALLOWED_QUERY_CHARS.search(text)
+    if illegal is not None:
+        return False, f"forbidden_char:{illegal.group(0)}"
     tokens = text.split(QUERY_SEPARATOR)
     if lang == "zh":
         if len(set(tokens)) != len(tokens):
@@ -157,7 +215,17 @@ def _split_zh_compounds(token: str) -> list[str]:
 
 
 def deterministic_refine_zh(raw: str) -> str:
-    """确定性中文检索词提炼（纯函数，永不抛异常）。"""
+    """确定性中文检索词提炼（纯函数，永不抛异常）。
+
+    第19期修复要点：
+
+    1. **稳定去重**：以完整规范化关键词为单位，按首次出现顺序去重（``seen``）；
+       跨来源重复词只保留一次，不再把去重责任推给校验器。
+    2. **整词长度预算**：不再用 ``token[:max_chars]`` 切断关键词；单个关键词
+       自身超长时跳过该词、继续处理后续完整词（不伪造半截词义），预算用尽时
+       停止追加，已加入部分保持原顺序。
+    3. **统一字符规则**：关键词先过 :func:`normalize_query_text`，非法字符转空格。
+    """
     text = strip_instruction_parentheticals(str(raw or ""))
     if not text.strip():
         return ""
@@ -171,25 +239,31 @@ def deterministic_refine_zh(raw: str) -> str:
             extracted = _clean_zh_token(segment)
             for piece in _split_zh_compounds(extracted):
                 if piece and piece not in ZH_LOW_INFO_TOKENS:
-                    tokens.append(piece)
+                    tokens.extend(normalize_query_text(piece).split())
             continue
         cleaned = _clean_zh_token(segment)
         for piece in _split_zh_compounds(cleaned):
             if piece and piece not in ZH_LOW_INFO_TOKENS:
-                tokens.append(piece)
-    # 去重并限制总长（按关键词逐个加入，保证不切断词）
+                tokens.extend(normalize_query_text(piece).split())
     max_chars = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 120))
     max_keywords = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS", 12))
     kept: list[str] = []
+    seen: set[str] = set()
     total = 0
     for token in tokens:
+        if not token or token in seen:
+            continue
         if len(kept) >= max_keywords:
             break
-        token = token[:max_chars]
+        if len(token) > max_chars:
+            # 单个关键词自身超过总预算：跳过该词，继续处理后续完整词。
+            # 不做字符串切片，避免输出半截关键词改变语义。
+            continue
         extra = len(token) + (1 if kept else 0)
         if kept and total + extra > max_chars:
             break
         kept.append(token)
+        seen.add(token)
         total += extra
     return QUERY_SEPARATOR.join(kept)
 
@@ -198,14 +272,15 @@ def deterministic_refine_en(raw: str) -> str:
     """确定性英文检索词提炼：去连接符/连接词、压空白、去连续重复词。
 
     英文多词短语（如 ``Christmas traditions``）内部以空格相连，不能按单个
-    空格词截断或全局去重，故只剥离独立连接词与连续重复词，并按字符上限截断。
+    空格词截断或全局去重，故只剥离独立连接词与连续重复词。
+
+    第19期修复：长度预算同样以完整单词为单位 —— 首个单词超长时跳过（不再
+    绕过总长限制），预算用尽即停止追加，不做字符串切片。
     """
-    text = str(raw or "")
-    if not text.strip():
+    text = normalize_query_text(raw, lang="en")
+    if not text:
         return ""
-    for ch in QUERY_FORBIDDEN_CHARS:
-        text = text.replace(ch, " ")
-    tokens = [t for t in _WHITESPACE.split(text) if t]
+    tokens = [t for t in text.split(QUERY_SEPARATOR) if t]
     cleaned: list[str] = []
     for token in tokens:
         if token.lower() in EN_CONNECTOR_TOKENS:
@@ -217,6 +292,9 @@ def deterministic_refine_en(raw: str) -> str:
     out: list[str] = []
     total = 0
     for token in cleaned:
+        if len(token) > max_chars:
+            # 单个单词自身超过总预算：跳过该词，不输出超长值。
+            continue
         extra = len(token) + (1 if out else 0)
         if out and total + extra > max_chars:
             break
@@ -241,17 +319,51 @@ def _real_llm_client() -> Any | None:
         return None
 
 
+def _baseline_tokens(baseline: str) -> list[str]:
+    """把确定性基线拆成完整关键词列表（来源索引的取值空间）。"""
+    return [t for t in str(baseline or "").split(QUERY_SEPARATOR) if t]
+
+
 def _keyword_covered(keyword: str, baseline: str) -> bool:
-    """防 LLM 新增离题词：每个关键词须与确定性基线共享实词证据。"""
-    candidate = keyword.lower()
-    base = baseline.lower()
-    for run in _CJK_RUN.findall(keyword):
-        if len(run) >= 2 and any(run[i : i + 2] in base for i in range(len(run) - 1)):
-            return True
-    for word in _LATIN_WORD.findall(candidate):
-        if len(word) >= 3 and word in base:
-            return True
-    return False
+    """严格来源校验：候选关键词必须与某个**完整**基线关键词完全一致。
+
+    第19期修复：不再以「共享一个汉字 / 双字片段 / 长度≥3 的子串」作为充分
+    证据 —— 那会放行「活动营销」「夜晚商场直播带货」这类局部重叠但新增语义
+    的词。局部字符交集不等于「该关键词受输入支持」。
+    """
+    return str(keyword or "") in _baseline_tokens(baseline)
+
+
+def _keyword_mapped_to_baseline(
+    keyword: str, baseline_tokens: list[str], source_indices: Any
+) -> bool:
+    """带来源索引的严格映射校验。
+
+    ``keyword`` 必须等于 ``source_indices`` 所指基线关键词按顺序拼接的结果；
+    索引缺失、越界、重复或类型非法，一律判为「不可映射」。拼接只会复用基线
+    已有字符，因此不会引入新主题。
+    """
+    if not keyword or not baseline_tokens:
+        return False
+    if not isinstance(source_indices, list) or not source_indices:
+        return False
+    for idx in source_indices:
+        if isinstance(idx, bool) or not isinstance(idx, int):
+            return False
+        if idx < 0 or idx >= len(baseline_tokens):
+            return False
+    if len(set(source_indices)) != len(source_indices):
+        return False
+    return keyword == "".join(baseline_tokens[i] for i in source_indices)
+
+
+def _normalize_source_indices(raw: Any) -> Any:
+    """兼容 ``source_indices`` 写成单个整数或 ``source_index`` 的客户端输出。"""
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return [raw]
+    return raw
 
 
 def refine_query_zh(raw: str, *, use_llm: bool | None = None) -> RefinedQuery:
@@ -265,12 +377,16 @@ def refine_query_zh(raw: str, *, use_llm: bool | None = None) -> RefinedQuery:
         else use_llm
     )
     if not enabled:
-        return RefinedQuery(baseline, "deterministic")
-    if baseline in _llm_cache:
-        return RefinedQuery(_llm_cache[baseline], "llm")
+        return RefinedQuery(baseline, "deterministic", query_base=baseline)
+    # 缓存键必须包含规则版本：规则升级后旧缓存不得被误用。
+    cache_key = f"{_QUERY_LLM_PROMPT_VERSION}:{baseline}"
+    if cache_key in _llm_cache:
+        return RefinedQuery(_llm_cache[cache_key], "llm", query_base=baseline)
     llm = _real_llm_client()
     if llm is None:
-        return RefinedQuery(baseline, "deterministic_fallback", "real_llm_unavailable")
+        return RefinedQuery(
+            baseline, "deterministic_fallback", "real_llm_unavailable", query_base=baseline
+        )
     try:
         from storyline_capabilities.vlm_client import chat_json_with_trace
 
@@ -283,47 +399,102 @@ def refine_query_zh(raw: str, *, use_llm: bool | None = None) -> RefinedQuery:
             max_tokens=512,
         )
         if not trace.get("ok", False) or not isinstance(obj, dict):
-            return RefinedQuery(baseline, "deterministic_fallback", "llm_call_failed")
+            return RefinedQuery(
+                baseline, "deterministic_fallback", "llm_call_failed", query_base=baseline
+            )
         keywords = obj.get("keywords")
         if not isinstance(keywords, list) or not keywords:
-            return RefinedQuery(baseline, "deterministic_fallback", "llm_schema_invalid")
+            return RefinedQuery(
+                baseline, "deterministic_fallback", "llm_schema_invalid", query_base=baseline
+            )
+        baseline_tokens = _baseline_tokens(baseline)
+        max_chars = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 120))
         cleaned: list[str] = []
         for item in keywords:
-            token = deterministic_refine_zh(str(item))
-            if not token or any(ch in token for ch in QUERY_FORBIDDEN_CHARS):
-                continue
-            if not _keyword_covered(token, baseline):
-                return RefinedQuery(baseline, "deterministic_fallback", "off_topic_keyword")
-            if token not in cleaned:
-                cleaned.append(token)
+            if isinstance(item, dict):
+                token = normalize_query_text(str(item.get("text") or ""))
+                indices = _normalize_source_indices(
+                    item.get("source_indices", item.get("source_index"))
+                )
+                if not token or not _keyword_mapped_to_baseline(
+                    token, baseline_tokens, indices
+                ):
+                    # 无法映射到完整基线关键词 = 可能新增语义，整体回退。
+                    return RefinedQuery(
+                        baseline, "deterministic_fallback", "off_topic_keyword",
+                        query_base=baseline,
+                    )
+            elif isinstance(item, str):
+                # 兼容纯字符串数组输出：只接受与完整基线关键词完全一致的项。
+                token = normalize_query_text(item)
+                if not token or not _keyword_covered(token, baseline):
+                    return RefinedQuery(
+                        baseline, "deterministic_fallback", "off_topic_keyword",
+                        query_base=baseline,
+                    )
+            else:
+                return RefinedQuery(
+                    baseline, "deterministic_fallback", "llm_schema_invalid",
+                    query_base=baseline,
+                )
+            if token in cleaned:
+                # LLM 输出重复词属异常,整体回退确定性基线,不静默丢弃。
+                return RefinedQuery(
+                    baseline, "deterministic_fallback", "duplicate_keyword",
+                    query_base=baseline,
+                )
+            cleaned.append(token)
+        max_keywords = int(getattr(config, "STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS", 12))
+        if len(cleaned) > max_keywords:
+            return RefinedQuery(
+                baseline, "deterministic_fallback", "too_many_keywords",
+                query_base=baseline,
+            )
         candidate = QUERY_SEPARATOR.join(cleaned)
-        ok, _ = validate_query(candidate, lang="zh")
+        ok, _reason = validate_query(candidate, lang="zh")
         if not ok or not candidate:
-            return RefinedQuery(baseline, "deterministic_fallback", "validation_failed")
+            return RefinedQuery(
+                baseline, "deterministic_fallback", "validation_failed", query_base=baseline
+            )
+        if len(candidate) > max_chars:
+            # 超长同样整体回退，不做「删几个词凑长度」的部分接受。
+            return RefinedQuery(
+                baseline, "deterministic_fallback", "length_exceeded", query_base=baseline
+            )
         if len(_llm_cache) >= _LLM_CACHE_MAX:
             _llm_cache.clear()
-        _llm_cache[baseline] = candidate
-        return RefinedQuery(candidate, "llm")
+        _llm_cache[cache_key] = candidate
+        return RefinedQuery(candidate, "llm", query_base=baseline)
     except Exception:  # noqa: BLE001 - 语义提炼增强绝不阻断检索
-        return RefinedQuery(baseline, "deterministic_fallback", "llm_exception")
+        return RefinedQuery(
+            baseline, "deterministic_fallback", "llm_exception", query_base=baseline
+        )
 
 
-def refine_query_en(raw: str, *, query_zh: str = "") -> RefinedQuery:
-    """英文检索词最终提炼入口：先规整译文，再与中文基线做语言/格式校验。"""
+def refine_query_en(raw: str) -> RefinedQuery:
+    """英文检索词最终提炼入口：规整译文并做**格式/语言**校验。
+
+    第19期修复：原实现接收 ``query_zh`` 却直接 ``del``，把「未实现的语义校验」
+    误当成已有能力。格式有效与中英语义对应是两个独立验收维度：
+
+    - 格式与语言由本函数 + :func:`validate_query` 负责；
+    - 语义对应由节点写入 ``query_translation`` 审计字段，并用中英黄金样例
+      （受控翻译桩）做端到端验收，不在运行时伪造一个无法兑现的语义门禁。
+    """
     baseline = deterministic_refine_en(raw)
     if not baseline:
         return RefinedQuery("", "deterministic")
     ok, reason = validate_query(baseline, lang="en")
     if not ok:
         return RefinedQuery("", "deterministic", reason)
-    del query_zh
-    return RefinedQuery(baseline, "deterministic")
+    return RefinedQuery(baseline, "deterministic", query_base=baseline)
 
 
 __all__ = [
     "QUERY_SEPARATOR",
     "QUERY_FORBIDDEN_CHARS",
     "RefinedQuery",
+    "normalize_query_text",
     "validate_query",
     "deterministic_refine_zh",
     "deterministic_refine_en",

@@ -26,7 +26,7 @@ from nodes.storyline._common import (
     _resolve_outputs_root,
     append_error,
     append_status_tag,
-    build_web_topic_query,
+    build_refined_web_topic_query,
     emit_node_monitor_event,
     emit_web_topic_business_result,
 )
@@ -35,8 +35,6 @@ from storyline_capabilities.mediacrawler_client import (
     normalize_query,
 )
 from storyline_capabilities.web_topic_query import (
-    RefinedQuery,
-    refine_query_zh,
     validate_query,
 )
 # 2026-11-20 第九期:合并此前的重复 import(审查文档阶段 D 第 10 项清理项)
@@ -275,11 +273,27 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
     out_dir.mkdir(parents=True, exist_ok=True)
     out_path = out_dir / "search_web_topic.json"
 
-    def _skip() -> dict:
-        emit_web_topic_business_result(
-            "storyline_search_web_topic", {"status": "skipped"}
+    def _skip(audit: dict | None = None) -> dict:
+        """软跳过:不发网络请求,但按第19期审计契约落一份 skipped 产物。
+
+        历史实现只落标签、不写产物,导致运维无法从产物判断本轮用了哪种提炼模式。
+        skipped 不在缓存可复用状态域内(``_KNOWN_STATUSES``),不会被误当缓存命中。
+        """
+        doc: dict = {
+            "schema_version": 1,
+            "status": "skipped",
+            "search_web_topic": [],
+        }
+        if audit:
+            doc["query_refine"] = dict(audit)
+        out_path.write_text(
+            json.dumps(doc, ensure_ascii=False, default=str), encoding="utf-8"
         )
-        return {"status_log": append_status_tag(state, SKIPPED_STATUS_TAG)}
+        emit_web_topic_business_result("storyline_search_web_topic", doc)
+        return {
+            "storyline_web_topic_artifact": str(out_path),
+            "status_log": append_status_tag(state, SKIPPED_STATUS_TAG),
+        }
 
     # 2026-11-19 审查修订版 P2-01/P2-03:引擎/代理/诊断开关由 config 决定
     # (进程启动时读取,改后须重启进程;§5.1-5)。google_html 强制 socks5h://
@@ -363,9 +377,10 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
                 ),
             }
 
-    # 第19期:01 中文检索词统一走「提炼 + 校验」入口,与 01b 同规范同顺序
-    base_query = build_web_topic_query(state)
-    refined = refine_query_zh(base_query) if base_query else RefinedQuery("", "deterministic")
+    # 第19期修复:01 中文检索词统一走公共「构造 + 提炼 + 校验」入口,与 01b 同源
+    # 同序;节点不再自行编排 build_web_topic_query + refine_query_zh。
+    refined = build_refined_web_topic_query(state)
+    base_query = refined.query_base
     raw_query = refined.text
     if engine == "mediacrawler":
         # 规整连接符后定形实际检索词(审查 P2-05 + 第19期空格分隔规范)
@@ -375,6 +390,26 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
     query_ok, query_err = validate_query(query, lang="zh") if query else (True, "")
     if not query_ok:
         query = ""
+
+    def _query_refine_audit() -> dict:
+        """本轮**不可变**提炼审计上下文:所有状态分支统一注入。
+
+        - ``query_base``:确定性基线(规整前),不是原始未处理输入;
+        - ``query_final``:本轮实际提交给搜索能力层的最终中文检索词。
+        """
+        return {
+            "lang": "zh",
+            "mode": refined.mode,
+            "reason": refined.reason,
+            "query_base": base_query,
+            "query_final": query,
+        }
+
+    def _with_audit(doc: dict) -> dict:
+        """统一注入本轮审计;一律覆盖旧值,缓存带回的旧 mode/reason 不得存活。"""
+        if isinstance(doc, dict):
+            doc["query_refine"] = _query_refine_audit()
+        return doc
 
     # query_hash 在检索词最终定形之后计算(与能力层同文本)。MC 规整后为空时
     # 仍用空串算 hash —— 预检发生在软跳过之前,空 query 不能成为跳过预检的借口。
@@ -403,7 +438,8 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
                 request_hash=request_hash,
             )
             out_path.write_text(
-                json.dumps(_open_doc, ensure_ascii=False, default=str), encoding="utf-8"
+                json.dumps(_with_audit(_open_doc), ensure_ascii=False, default=str),
+                encoding="utf-8",
             )
             emit_web_topic_business_result(
                 "storyline_search_web_topic", _open_doc, message=type(e).__name__
@@ -451,7 +487,8 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
                 with contextlib.suppress(Exception):
                     mc_run_context["session"].close()
             out_path.write_text(
-                json.dumps(gate_doc, ensure_ascii=False, default=str), encoding="utf-8"
+                json.dumps(_with_audit(gate_doc), ensure_ascii=False, default=str),
+                encoding="utf-8",
             )
             emit_web_topic_business_result("storyline_search_web_topic", gate_doc)
             return {
@@ -469,16 +506,17 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         _emit_monitor_event("登录预检通过", detail={"verdict": "pass"})
 
     # 2026-11-14 依赖约简阶段5:节点每轮必跑(不踩 D10),开关关闭或检索词为空
-    # 在节点内部软跳过 —— 只落标签,不发网络请求、不写产物(§9 方案 1)。
+    # 在节点内部软跳过 —— 不发网络请求;第19期起仍落一份 skipped 产物以承载本轮
+    # 提炼审计(§6.5 全状态审计契约)。
     # 第13期 §4.3:MC 引擎的软跳过移到预检之后(预检通过才允许软跳过)。
     if not config.STORYLINE_ENABLE_WEB_TOPIC:
         if mc_run_context and mc_run_context.get("session"):
             mc_run_context["session"].close()
-        return _skip()
+        return _skip(_query_refine_audit())
     if not query:
         if mc_run_context and mc_run_context.get("session"):
             mc_run_context["session"].close()
-        return _skip()
+        return _skip(_query_refine_audit())
 
     # 2026-11-10 前置化阶段3:hash 一致且结构有效 → cache_hit 直接复用,不重复
     # 请求互联网(设计方案 §4.6);2026-11-19 升级为 request_hash 匹配(§4.5)。
@@ -488,11 +526,9 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
         if cached is not None:
             cached = dict(cached)
             cached["status"] = "cache_hit"
-            cached.setdefault(
-                "query_refine",
-                {"lang": "zh", "mode": refined.mode, "reason": refined.reason,
-                 "query_base": base_query},
-            )
+            # 第19期修复:缓存只复用**检索数据**;审计字段必须由本轮提炼结果重新
+            # 写入并覆盖旧值,不能保留缓存文件里的旧 mode/reason/query_base。
+            cached = _with_audit(cached)
             if engine == "mediacrawler" and mc_preflight is not None:
                 cached.setdefault("diagnostics", {})
                 cached["diagnostics"]["login_preflight"] = mc_preflight
@@ -540,7 +576,8 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
             "message": type(e).__name__,
         }
         out_path.write_text(
-            json.dumps(_failed_doc, ensure_ascii=False, default=str), encoding="utf-8"
+            json.dumps(_with_audit(_failed_doc), ensure_ascii=False, default=str),
+            encoding="utf-8",
         )
         emit_web_topic_business_result(
             "storyline_search_web_topic", _failed_doc, message=type(e).__name__
@@ -560,15 +597,8 @@ def storyline_search_web_topic_node(state: WorkflowState) -> dict:
     # 保证 QA 回路缓存命中判断成立(§4.5;旧桩返回体兼容)。
     if isinstance(result, dict):
         result.setdefault("request_hash", request_hash)
-        result.setdefault(
-            "query_refine",
-            {
-                "lang": "zh",
-                "mode": refined.mode,
-                "reason": refined.reason,
-                "query_base": base_query,
-            },
-        )
+        # 第19期修复:统一审计 builder 覆盖写入,不再 setdefault(旧值不得存活)。
+        result = _with_audit(result)
         # 登录闸门结果观测事件(第10期审查修订版 §4.4):等待扫码事件由
         # notify 实时转发;此处补发闸门终局,便于监控页对账
         gate_preflight = (result.get("diagnostics") or {}).get("login_preflight")

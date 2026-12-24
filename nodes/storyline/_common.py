@@ -665,7 +665,9 @@ def build_web_topic_query(state: WorkflowState) -> str:
     # 连接词/重复词,保证 01 与 01b 同一规范、同一顺序。
     cleaned = [strip_instruction_parentheticals(p).strip() for p in parts]
     raw = "、".join(dict.fromkeys(p for p in cleaned if p))
-    joined = deterministic_refine_zh(raw[:WEB_TOPIC_QUERY_TOTAL_MAX_CHARS])
+    # 第19期修复：不再在语义提炼**之前**对原始拼接文本做字符切片 —— 那会把最后一个
+    # 来源或关键词截断成半截词。长度控制统一交给 deterministic_refine_zh 的整词预算。
+    joined = deterministic_refine_zh(raw)
     ok, _ = validate_query(joined, lang="zh")
     return joined if ok else ""
 
@@ -675,7 +677,12 @@ def build_refined_web_topic_query(state: WorkflowState) -> RefinedQuery:
 
     先由纯函数 :func:`build_web_topic_query` 得到规范化的确定性基线，再按配置
     尝试 LLM 语义提炼；无论走哪条路径，返回值都保证通过 ``validate_query(..., lang="zh")``。
-    LLM 不可用时回退确定性基线，不阻断检索，审计字段保留 ``mode``/``reason``。
+    LLM 不可用时回退确定性基线，不阻断检索，审计字段保留 ``mode``/``reason``/
+    ``query_base``（确定性基线）与 ``text``（最终提交文本）。
+
+    第19期修复：本函数是 01 与 01b **唯一**的中文提炼编排入口。两个节点不得再
+    各自调用 ``build_web_topic_query`` + ``refine_query_zh`` 重复编排，否则校验、
+    回退与审计逻辑会分叉。
     """
     base = build_web_topic_query(state)
     if not base:
@@ -684,8 +691,9 @@ def build_refined_web_topic_query(state: WorkflowState) -> RefinedQuery:
     ok, reason = validate_query(result.text, lang="zh")
     if not ok or not result.text:
         ok_base, _ = validate_query(base, lang="zh")
-        return RefinedQuery(base if ok_base else "", "deterministic", reason)
-    return result
+        return RefinedQuery(base if ok_base else "", "deterministic", reason, query_base=base)
+    # 审计基线以 builder 的规范化结果为准（refine_query_zh 内部基线与之等价）。
+    return RefinedQuery(result.text, result.mode, result.reason, query_base=base)
 
 
 __all__ = [

@@ -2,7 +2,7 @@
 
 - 2026-11-14 依赖约简阶段5:``_storyline_route_after_template_rec`` 检索条件路由
   已删除 —— web_topic 节点改为每轮必跑,「检索开关 AND 检索词非空」的判定移入
-  节点内部(关闭/为空 → skipped 标签,不发网络请求、不写产物);原三态路由矩阵
+  节点内部(关闭/为空 → skipped 标签 + skipped 审计产物,不发网络请求);原三态路由矩阵
   改写为节点级 skipped/执行矩阵(见下方 web topic 节点用例)。
 - qa_gate 之后的路由不再被包装(AI 转场两节点在 qa_gate 之前,由建图时的屏障接线决定)
 
@@ -23,6 +23,7 @@ import graph as g
 import nodes.storyline.node_search_web_topic as node_search_mod
 from nodes.storyline import qa_gate as qa_gate_mod
 from nodes.storyline import _common as common_mod
+from storyline_capabilities.web_topic_query import RefinedQuery
 
 
 @pytest.fixture(autouse=True)
@@ -35,29 +36,36 @@ def _web_topic_node_non_mc_engine(monkeypatch: pytest.MonkeyPatch) -> None:
 # web topic 节点内部判定(2026-11-14 依赖约简阶段5:每轮必跑 + 内部软跳过)
 # ---------------------------------------------------------------------------
 def test_web_topic_node_skips_without_network_when_flag_off(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    """开关关闭 → 节点正常返回(不抛、不发网络请求、不写产物),只落 skipped 标签。"""
+    """开关关闭 → 不抛、不发网络请求;第19期起落 skipped 审计产物。"""
     monkeypatch.setattr(config, "STORYLINE_ENABLE_WEB_TOPIC", False)
     calls: list[str] = []
     monkeypatch.setattr(node_search_mod, "cap_topic", lambda **kw: calls.append(kw) or {})
-    out = node_search_mod.storyline_search_web_topic_node({})
+    out = node_search_mod.storyline_search_web_topic_node(
+        {"storyline_outputs_root": str(tmp_path)}
+    )
     assert calls == [], "开关关闭不得发起网络请求"
-    assert "storyline_web_topic_artifact" not in out, "skipped 不写产物(GS 软降级)"
+    assert "storyline_web_topic_artifact" in out, "第19期:skipped 也写审计产物"
     assert node_search_mod.SKIPPED_STATUS_TAG in (out.get("status_log") or [])
 
 
 def test_web_topic_node_skips_when_query_builder_empty(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, tmp_path
 ) -> None:
-    """开关开启但 builder 构造为空(query/overall/themes 全空)→ 同款软跳过。"""
+    """开关开启但统一入口构造为空(query/overall/themes 全空)→ 同款软跳过。"""
     monkeypatch.setattr(config, "STORYLINE_ENABLE_WEB_TOPIC", True)
-    monkeypatch.setattr(node_search_mod, "build_web_topic_query", lambda _state: "")
+    monkeypatch.setattr(
+        node_search_mod, "build_refined_web_topic_query",
+        lambda _state: RefinedQuery("", "deterministic"),
+    )
     calls: list[str] = []
     monkeypatch.setattr(node_search_mod, "cap_topic", lambda **kw: calls.append(kw) or {})
-    out = node_search_mod.storyline_search_web_topic_node({})
+    out = node_search_mod.storyline_search_web_topic_node(
+        {"storyline_outputs_root": str(tmp_path)}
+    )
     assert calls == [], "无检索词不得发起网络请求"
-    assert "storyline_web_topic_artifact" not in out
+    assert "storyline_web_topic_artifact" in out, "第19期:skipped 也写审计产物"
     assert node_search_mod.SKIPPED_STATUS_TAG in (out.get("status_log") or [])
 
 
@@ -66,7 +74,10 @@ def test_web_topic_node_runs_when_flag_on_and_query_available(
 ) -> None:
     """开关开启且能构造出检索词 → 正常检索并写产物(沿用既有能力层链)。"""
     monkeypatch.setattr(config, "STORYLINE_ENABLE_WEB_TOPIC", True)
-    monkeypatch.setattr(node_search_mod, "build_web_topic_query", lambda _state: "夏季防晒")
+    monkeypatch.setattr(
+        node_search_mod, "build_refined_web_topic_query",
+        lambda _state: RefinedQuery("夏季防晒", "deterministic", query_base="夏季防晒"),
+    )
     monkeypatch.setattr(
         node_search_mod, "cap_topic",
         lambda **kw: {"search_web_topic": [], "status": "no_results",
@@ -79,8 +90,9 @@ def test_web_topic_node_runs_when_flag_on_and_query_available(
 
 
 def test_node_uses_the_same_query_builder_as_capabilities() -> None:
-    """一致性约束(§4.1 承接):检索节点必须共用同一个 build_web_topic_query。"""
-    assert node_search_mod.build_web_topic_query is common_mod.build_web_topic_query
+    """第19期一致性约束:节点必须共用唯一提炼入口,不再自行编排基线构造。"""
+    assert node_search_mod.build_refined_web_topic_query is common_mod.build_refined_web_topic_query
+    assert not hasattr(node_search_mod, "build_web_topic_query")
 
 
 # ---------------------------------------------------------------------------

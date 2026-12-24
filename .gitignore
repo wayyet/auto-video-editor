@@ -98,6 +98,8 @@ runtime/bgm_harvest_backups/
 # 纯本机运行时状态,不入库)
 runtime/bgm_last_selection.local.json
 runtime/bgm_keyword_table.local.json
+# BGM 关键词表并发写锁(PID+标识,纯本机运行时产物,不入库)
+runtime/bgm_keyword_table.local.json.lock
 
 # TTS 选音色的"上一次选择记录"(jianying_tts.py 运行时生成,含音色 ID 与时间戳;
 # 纯本机运行时状态,不入库)

@@ -543,8 +543,8 @@ def test_converge_total_length_capped() -> None:
 
     long_seg = "甲" * 50
     out = converge_query_zh(f"{long_seg}、{long_seg}、{long_seg}")
-    assert len(out) == 50 + 1 + 50, "90 字仍在关键词预算内,保留前两段"
-    assert len(converge_query_zh("乙" * 200)) == config.STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS
+    assert out == long_seg, "第19期稳定去重:三段相同关键词只保留一次"
+    assert len(converge_query_zh("乙" * 200)) == node_mod.EN_QUERY_MAX_ZH_CHARS
 
 
 def test_node_en_translates_converged_query_not_full_sentence(tmp_path, monkeypatch) -> None:
@@ -820,3 +820,91 @@ def test_ok_cache_is_not_affected_by_ttl(tmp_path, monkeypatch) -> None:
         _state(tmp_path, storyline_web_topic_en_artifact=str(path))
     )
     assert captured == {}, "ok 缓存不受空结果有效期影响"
+
+
+# ---------------------------------------------------------------------------
+# 第19期:中英黄金样例 + 全状态翻译审计
+# ---------------------------------------------------------------------------
+
+ZH_GOLDEN = "圣诞节习俗 活动 节日氛围布置 应景食物 夜晚商场 圣诞市集 外广场灯光 穹顶灯饰 市集人潮"
+EN_GOLDEN = (
+    "Christmas traditions activities festive decorations seasonal food "
+    "night mall Christmas market outdoor plaza lights dome decorations market crowd"
+)
+
+
+def test_bilingual_golden_sample_end_to_end(tmp_path, monkeypatch) -> None:
+    """ZH 黄金样例 → 受控翻译桩 → EN 黄金样例,且该串真正传给 cap_topic。
+
+    EN_GOLDEN 共 144 字符,超过默认 120 上限;本用例验证的是「翻译映射与审计」,
+    因此把预算放宽到配置允许的上限(300)。默认预算下的整词截断行为由
+    test_web_topic_query_spec 的长度预算用例单独锁定。
+    """
+    captured: dict = {}
+    monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(EN_GOLDEN))
+    monkeypatch.setattr(node_mod, "cap_topic", _fake_cap(captured, _ok_cap_result(EN_GOLDEN)))
+    _patch_en_config(monkeypatch)
+    monkeypatch.setattr(node_mod.config, "STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE", False)
+    monkeypatch.setattr(node_mod.config, "STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS", 300)
+
+    storyline_search_web_topic_en_node(_state(tmp_path, storyline_targets={"query": ZH_GOLDEN}))
+
+    assert captured["query"] == EN_GOLDEN
+    doc = _read_artifact(tmp_path)
+    assert doc["query"] == EN_GOLDEN
+    audit = doc["query_translation"]
+    assert audit["query_zh"] == ZH_GOLDEN
+    assert audit["query_zh_refined"] == ZH_GOLDEN
+    assert audit["query_zh_converged"] == ZH_GOLDEN
+    assert audit["query_en"] == EN_GOLDEN
+    assert audit["refine_mode"] == "deterministic"
+    assert audit["translator"]
+
+
+def test_translation_unavailable_writes_audit(tmp_path, monkeypatch) -> None:
+    """译文为空 → skipped 产物仍必须带本轮审计字段。"""
+    monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(""))
+    _patch_en_config(monkeypatch)
+
+    out = storyline_search_web_topic_en_node(_state(tmp_path))
+
+    assert out["status_log"][-1] == "storyline_search_web_topic_en_skipped"
+    doc = _read_artifact(tmp_path)
+    assert doc["status"] == "skipped"
+    assert doc["query_translation"]["query_zh_refined"] == "portable power station review"
+    assert doc["query_translation"]["query_en"] == ""
+    assert doc["query_translation"]["refine_mode"] == "deterministic"
+
+
+def test_feature_disabled_writes_audit(tmp_path, monkeypatch) -> None:
+    """开关关闭 → skipped 产物也必须带审计字段(不触发 LLM 调用)。"""
+    _patch_en_config(monkeypatch, enabled=False)
+
+    out = storyline_search_web_topic_en_node(_state(tmp_path))
+
+    assert out["status_log"][-1] == "storyline_search_web_topic_en_skipped"
+    doc = _read_artifact(tmp_path)
+    assert doc["query_translation"]["refine_reason"] == "feature_disabled"
+
+
+def test_cache_hit_refreshes_translation_audit(tmp_path, monkeypatch) -> None:
+    """缓存命中只复用检索数据,审计字段必须是本轮的(不得保留旧文件里的值)。"""
+    captured: dict = {}
+    monkeypatch.setattr(node_mod, "translate_segments", _fake_translate(_EN_QUERY))
+    monkeypatch.setattr(node_mod, "cap_topic", _fake_cap(captured, _ok_cap_result(_EN_QUERY)))
+    _patch_en_config(monkeypatch)
+
+    state = _state(tmp_path)
+    storyline_search_web_topic_en_node(state)
+    artifact = tmp_path / "out" / "storyline" / "search_web_topic_en.json"
+    doc = json.loads(artifact.read_text(encoding="utf-8"))
+    doc["query_translation"] = {"refine_mode": "stale", "query_zh": "stale"}
+    artifact.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    state["storyline_web_topic_en_artifact"] = str(artifact)
+
+    storyline_search_web_topic_en_node(state)
+
+    refreshed = _read_artifact(tmp_path)
+    assert refreshed["status"] == "cache_hit"
+    assert refreshed["query_translation"]["refine_mode"] == "deterministic"
+    assert refreshed["query_translation"]["query_zh"] == "portable power station review"
