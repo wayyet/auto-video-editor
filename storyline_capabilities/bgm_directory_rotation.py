@@ -551,8 +551,17 @@ def select_bgm_by_directory_rotation(
         "selection_source": "directory_rotation",
         "music_id": chosen["bgm_id"],
         "music_name": chosen.get("music_name") or chosen["file_name"],
+        "selected_music_id": chosen["bgm_id"],
+        "selected_music_name": chosen.get("music_name") or chosen["file_name"],
         "selection_policy": SELECTION_POLICY,
+        "selection_policy_version": SELECTION_POLICY,
         "theme_source": theme_source,
+        "theme_primary": (
+            requested_theme_tags[0] if requested_theme_tags else None
+        ),
+        "theme_secondary": (
+            requested_theme_tags[1] if len(requested_theme_tags) > 1 else None
+        ),
         "requested_theme_tags": requested_theme_tags,
         "matched_moods": sorted(all_tags),
         "selected_theme_tags": selected_theme_tags,
@@ -560,6 +569,25 @@ def select_bgm_by_directory_rotation(
         "top_score": int(top_score),
         "top_pool_count": len(pool_candidates),
         "excluded_previous": excluded_previous,
+        "excluded_last_selection": excluded_previous,
+        "scored_candidates": [
+            {
+                "file_name": row["candidate"]["file_name"],
+                "score": row["score"],
+                "breakdown": {
+                    "explicit_track": bool(row["breakdown"].get("explicit_track")),
+                    "theme_exact": int(row["breakdown"].get("theme_exact") or 0),
+                    "soft_theme": int(row["breakdown"].get("soft_theme") or 0),
+                    "mood_overlap": list(row["breakdown"].get("mood_overlap") or []),
+                    "generic_festival": bool(
+                        row["breakdown"].get("generic_festival")
+                    ),
+                },
+            }
+            for row in sorted(
+                scored, key=lambda r: (-r["score"], r["candidate"]["file_name"])
+            )
+        ],
         "fallback_reason": fallback_reason,
         "score_breakdown": score_breakdown,
     }

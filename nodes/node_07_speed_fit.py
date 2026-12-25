@@ -32,35 +32,59 @@ from config import (
 from nodes._draft_io import find_video_track, jianying_running_tags, load_draft, write_draft
 from nodes.storyline._common import target_duration_ms
 from state import WorkflowState
+from storyline_capabilities.duration_policy import (
+    DURATION_STATUS_WITHIN,
+    resolve_duration_policy,
+    target_duration_ms_from_targets,
+)
 
 
 # ---------------------------------------------------------------------------
 # 公共工具:读/写 draft_content.json
 # ---------------------------------------------------------------------------
-#: 目标时长与实际草稿时长偏差告警阈值(微秒;第18期 §5.3 明确要求 >3s 告警)
+#: 兼容常量:默认偏差告警阈值(微秒;实际判定走 resolve_duration_policy)
 DURATION_GAP_WARN_US = 3_000_000
 
 
-def _append_duration_check_log(
-    log: list[str], target_us: int, actual_us: int
-) -> None:
-    """把"目标时长 vs 实际草稿时长"写入 status_log,偏差超过阈值时追加警告。
+def _resolve_speed_fit_policy(state: WorkflowState):
+    """节点 07 使用的统一时长策略(目标/容差/不可达口径与其它节点一致)。"""
+    configured_ms, explicit = target_duration_ms_from_targets(
+        state.get("storyline_targets")
+    )
+    target_ms = configured_ms if configured_ms > 0 else target_duration_ms(state)
+    return resolve_duration_policy(target_ms, target_explicit=explicit)
 
-    2026-12-22 第18期:console-5be26404f525 目标 35s 实际 24.664s 却无任何
-    留痕,排查只能反推 timeline_plan/voiceover。此处显式打印两者与差值,
-    偏差 >3s 时给出警告(不改变压缩行为,只做可观测性)。
+
+def _append_duration_check_log(
+    log: list[str], target_us: int, actual_us: int, *, policy=None
+) -> None:
+    """把"目标时长 vs 实际草稿时长"写入 status_log,超容差时追加警告。
+
+    第19期:阈值使用统一 ``DurationTolerancePolicy``(默认 ±3000ms);保留旧
+    ``node_07_duration_check:...`` 前缀与告警语义,并追加机器可读的
+    ``duration_status`` / ``min_ms`` / ``max_ms``。
     """
     target_us = int(target_us or 0)
     actual_us = int(actual_us or 0)
     diff_us = actual_us - target_us
+    if policy is None:
+        policy = resolve_duration_policy(
+            max(1, target_us // 1000), target_explicit=target_us > 0
+        )
+    actual_ms = actual_us // 1000
+    status = policy.classify(actual_ms)
     log.append(
         f"node_07_duration_check:target_ms={target_us // 1000},"
-        f"actual_ms={actual_us // 1000},diff_ms={diff_us // 1000}"
+        f"actual_ms={actual_ms},diff_ms={diff_us // 1000} "
+        f"duration_status={status} "
+        f"min_ms={policy.min_acceptable_duration_ms} "
+        f"max_ms={policy.max_acceptable_duration_ms}"
     )
-    if abs(diff_us) > DURATION_GAP_WARN_US:
+    if status != DURATION_STATUS_WITHIN:
         log.append(
-            f"[node_07] 警告:草稿实际时长 {actual_us // 1000}ms 与目标时长 "
-            f"{target_us // 1000}ms 相差 {diff_us // 1000}ms(超过 3000ms),"
+            f"[node_07] 警告:草稿实际时长 {actual_ms}ms 与目标时长 "
+            f"{target_us // 1000}ms 相差 {diff_us // 1000}ms"
+            f"(超过 {policy.tolerance_ms}ms 容差;duration_status={status}),"
             "请检查脚本字数/配音时长是否不足或 storyline_targets 是否被改写"
         )
 
@@ -186,7 +210,10 @@ def speed_fit(state: WorkflowState) -> dict:
     fps = video_track.get("fps", NODE_07_DEFAULT_FPS)
 
     # P1(决定 1 选 B):目标时长读 state(创建台输入框),毫秒 → 微秒;缺省 35s
-    target_us = target_duration_ms(state) * 1000
+    # 第19期:统一策略明确 node_07 仍把视频压到 target(不是 max_acceptable),
+    # 仅负责超目标压缩,不用慢放掩盖脚本不足。
+    policy = _resolve_speed_fit_policy(state)
+    target_us = policy.target_duration_ms * 1000
     min_speed = float(STORYLINE_MIN_CLIP_SPEED)
     changed = False
 
@@ -231,7 +258,7 @@ def speed_fit(state: WorkflowState) -> dict:
         retry["node_07"] = retry.get("node_07", 0) + 1
         log = list(state.get("status_log", []) or [])
         actual_us = int(draft.get("duration") or _compute_total_duration_us(video_track))
-        _append_duration_check_log(log, target_us, actual_us)
+        _append_duration_check_log(log, target_us, actual_us, policy=policy)
         _write_build_spec_snapshot(draft, draft_path, state, log)
         update: dict = {**state, "retry_counts": retry, "status_log": log}
         update["snapshot2_path"] = _produce_snapshot2(draft_path)
@@ -253,7 +280,7 @@ def speed_fit(state: WorkflowState) -> dict:
     )
     log = list(state.get("status_log", []) or [])
     log.extend(jianying_running_tags("node_07", (write_result,)))
-    _append_duration_check_log(log, target_us, int(draft.get("duration", 0)))
+    _append_duration_check_log(log, target_us, int(draft.get("duration", 0)), policy=policy)
 
     retry = dict(state.get("retry_counts") or {})
     retry["node_07"] = retry.get("node_07", 0) + 1

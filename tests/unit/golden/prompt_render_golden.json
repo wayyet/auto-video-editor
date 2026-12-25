@@ -1,8 +1,8 @@
 {
   "meta": {
     "note": "单 Loader golden 基线(2026-11-04 阶段2 重录):旧聊天运行时 open_storyline.utils.prompts 已删除,唯一 Loader 为 storyline_capabilities.prompts,数据目录 prompts/tasks/。sha_* 字段供后续重构逐文件复算比对。",
-    "base_commit": "109e5fbe7bad859989067b69c803d207036e0547",
-    "generated_at": "2026-12-21T12:58:15",
+    "base_commit": "unknown",
+    "generated_at": "2026-12-25T22:59:49",
     "file_count": 40
   },
   "files": [
@@ -273,9 +273,9 @@
       "kind": "group_clips",
       "lang": "en",
       "part": "system",
-      "sha_template": "d62fcc2fcf2fd5e2d58c7fac3f12df618dbb4b6e262d29ff13d8fd0fab26aa7d",
-      "sha_load_prompt": "d62fcc2fcf2fd5e2d58c7fac3f12df618dbb4b6e262d29ff13d8fd0fab26aa7d",
-      "sha_render_prompt": "d62fcc2fcf2fd5e2d58c7fac3f12df618dbb4b6e262d29ff13d8fd0fab26aa7d",
+      "sha_template": "3aaacb653fe256b9e90a26d2c0aff00500cd2380d7b8cb3867a29d1cfaf62c2c",
+      "sha_load_prompt": "3aaacb653fe256b9e90a26d2c0aff00500cd2380d7b8cb3867a29d1cfaf62c2c",
+      "sha_render_prompt": "3aaacb653fe256b9e90a26d2c0aff00500cd2380d7b8cb3867a29d1cfaf62c2c",
       "variable_count": 0,
       "variables": {}
     },
@@ -300,9 +300,9 @@
       "kind": "group_clips",
       "lang": "zh",
       "part": "system",
-      "sha_template": "1b673f7919a626d436e46fcc8137e6e3e1ca9cbf41cd7c54221ed5743c7fa7eb",
-      "sha_load_prompt": "1b673f7919a626d436e46fcc8137e6e3e1ca9cbf41cd7c54221ed5743c7fa7eb",
-      "sha_render_prompt": "1b673f7919a626d436e46fcc8137e6e3e1ca9cbf41cd7c54221ed5743c7fa7eb",
+      "sha_template": "2673294b8fa64f23f77265884666e961513490c0b6c454282c8e758fac9f3b14",
+      "sha_load_prompt": "2673294b8fa64f23f77265884666e961513490c0b6c454282c8e758fac9f3b14",
+      "sha_render_prompt": "2673294b8fa64f23f77265884666e961513490c0b6c454282c8e758fac9f3b14",
       "variable_count": 0,
       "variables": {}
     },

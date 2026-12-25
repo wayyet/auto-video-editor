@@ -49,6 +49,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import time
 import uuid
 from collections import deque
@@ -733,7 +734,13 @@ async def run_with_events(
         EVENT_RUN_RESUMED if is_resume else EVENT_RUN_STARTED,
         payload={
             "reason": "resume" if is_resume else "start",
-            "detail": {"stream_mode": list(stream_mode), "version": STREAM_VERSION},
+            "detail": {
+                "stream_mode": list(stream_mode),
+                "version": STREAM_VERSION,
+                "runtime_build_fingerprint": os.environ.get(
+                    "AVE_RUNTIME_BUILD_FINGERPRINT"
+                ),
+            },
         },
     )
 
@@ -951,7 +958,13 @@ def run_with_events_sync(
         EVENT_RUN_RESUMED if is_resume else EVENT_RUN_STARTED,
         payload={
             "reason": "resume" if is_resume else "start",
-            "detail": {"stream_mode": list(stream_mode), "version": STREAM_VERSION},
+            "detail": {
+                "stream_mode": list(stream_mode),
+                "version": STREAM_VERSION,
+                "runtime_build_fingerprint": os.environ.get(
+                    "AVE_RUNTIME_BUILD_FINGERPRINT"
+                ),
+            },
         },
     )
 

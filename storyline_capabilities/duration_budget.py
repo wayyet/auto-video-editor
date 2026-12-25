@@ -65,18 +65,20 @@ def build_group_budget_text(
     if str(lang).lower().startswith("zh"):
         return (
             f"成片目标总时长预算: {budget_sec:.1f} 秒;当前输入片段总时长约 {total_input_duration_sec:.1f} 秒。\n"
-            f"所有 group 的 duration 累加值不得超过预算的 110%(即 {budget_sec * 1.1:.1f} 秒)。"
+            f"所有 group 的 duration_ms 累加值不得超过预算的 110%(即 {budget_sec * 1.1:.1f} 秒)。"
             f"当素材总时长超出预算时,「全量使用」不再适用:请按叙事价值舍弃多余片段"
-            f"(优先舍弃与主题弱相关、画面重复的),被舍弃的 clip_id 不要出现在任何 group 中。"
+            f"(优先舍弃与主题弱相关、画面重复的),被舍弃的 clip_id 必须列入 dropped_clip_ids,"
+            f"且不得出现在任何 group 中;输入中每个 clip_id 都必须恰好出现在一个 group 或 dropped_clip_ids 中。"
         )
     return (
         f"Target total duration budget for the final video: {budget_sec:.1f}s; "
         f"the total duration of input clips is about {total_input_duration_sec:.1f}s.\n"
-        f"The summed `duration` of all groups must not exceed 110% of the budget "
+        f"The summed `duration_ms` of all groups must not exceed 110% of the budget "
         f"({budget_sec * 1.1:.1f}s). When the material total exceeds the budget, the "
         f"'use every clip' rule no longer applies: drop the least valuable clips "
-        f"(weakly related to the theme or visually redundant first), and dropped "
-        f"clip_ids must not appear in any group."
+        f"(weakly related to the theme or visually redundant first), list every dropped "
+        f"clip_id in `dropped_clip_ids` and never in any group; every input clip_id must "
+        f"appear exactly once across all groups and `dropped_clip_ids`."
     )
 
 

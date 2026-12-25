@@ -132,14 +132,62 @@ def test_done_event_carries_ms(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     events = _capture_writer(monkeypatch)
-    plan = _write_timeline(tmp_path, timeline_out_ms=5000)
+    plan = _write_timeline(tmp_path, timeline_out_ms=35000)
     delta = qa_gate_mod.storyline_qa_gate_node(_make_state(storyline_timeline_plan=plan))
 
     assert delta["storyline_qa_route_signal"] == "storyline_qa_done"
+    assert delta["storyline_qa_duration_status"] == "within_tolerance"
     assert len(events) == 1
     detail = _assert_event_shape(events[0], "storyline_qa_done")
-    assert detail["actual_ms"] == 5000
+    assert detail["actual_ms"] == 35000
     assert detail["target_ms"] == 35000
+    assert detail["duration_status"] == "within_tolerance"
+
+
+def test_too_short_retries_then_marks_unreachable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """第19期 P0-1:实际 26.675s / 目标 35s / 容差 ±3s → too_short 不得静默通过。"""
+    events = _capture_writer(monkeypatch)
+    plan = _write_timeline(tmp_path, timeline_out_ms=26675)
+    # 还有重试次数 → retry,事件带 too_short 与上下限
+    delta = qa_gate_mod.storyline_qa_gate_node(
+        _make_state(storyline_timeline_plan=plan, storyline_qa_retry_count=0)
+    )
+    assert delta["storyline_qa_route_signal"] == "storyline_qa_retry"
+    assert delta["storyline_qa_retry_count"] == 1
+    assert delta["storyline_qa_duration_status"] == "too_short"
+    detail = _assert_event_shape(events[0], "storyline_qa_retry")
+    assert detail["reason"] == "总时长不足"
+    assert detail["min_acceptable_duration_ms"] == 32000
+    assert detail["max_acceptable_duration_ms"] == 38000
+
+    # 重试耗尽 → done 但带不可达状态与显式 status 标签
+    events2 = _capture_writer(monkeypatch)
+    delta2 = qa_gate_mod.storyline_qa_gate_node(
+        _make_state(storyline_timeline_plan=plan, storyline_qa_retry_count=3)
+    )
+    assert delta2["storyline_qa_route_signal"] == "storyline_qa_done"
+    assert delta2["storyline_qa_duration_status"] == "too_short"
+    assert delta2["storyline_qa_duration_check"]["min_acceptable_duration_ms"] == 32000
+    assert any(
+        tag.startswith("storyline_qa_duration_unreachable:too_short")
+        for tag in delta2["status_log"]
+    )
+    detail2 = _assert_event_shape(events2[0], "storyline_qa_done")
+    assert detail2["duration_status"] == "too_short"
+
+
+def test_duration_tolerance_is_configurable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """容差集中配置:STORYLINE_DURATION_TOLERANCE_MS 可调整上下限。"""
+    _capture_writer(monkeypatch)
+    monkeypatch.setenv("STORYLINE_DURATION_TOLERANCE_MS", "1000")
+    plan = _write_timeline(tmp_path, timeline_out_ms=33500)
+    delta = qa_gate_mod.storyline_qa_gate_node(_make_state(storyline_timeline_plan=plan))
+    assert delta["storyline_qa_duration_status"] == "too_short"
+    assert delta["storyline_qa_duration_check"]["min_acceptable_duration_ms"] == 34000
 
 
 def test_writer_failure_never_breaks_node(

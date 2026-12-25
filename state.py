@@ -358,6 +358,9 @@ class WorkflowState(TypedDict, total=False):
     # warning)都会让路由静默跳过重试。路由以本字段为准;旧 checkpoint 缺字段时
     # 回退旧判据(qa_gate.route_after_storyline_qa 内处理)。
     storyline_qa_route_signal: NotRequired[Optional[str]]
+    # 第19期 P0-1:qa_gate 双向时长判定结果(actual/target/容差/状态与是否可达)
+    storyline_qa_duration_status: NotRequired[Optional[str]]
+    storyline_qa_duration_check: NotRequired[Optional[dict]]
     # storyline_targets:{ target_duration_ms, ratio, ... },qa_gate 用
     storyline_targets: NotRequired[Optional[dict]]
 

@@ -160,11 +160,28 @@ def storyline_generate_script_node(state: WorkflowState) -> dict:
     if directives.get("warnings"):
         # 解析诊断只进产物文件,不进 status_log(「提示词不进监控事件」契约)
         result["user_directives_warnings"] = list(directives.get("warnings") or [])
-    # 第18期 §5.3:目标时长 ↔ 文案字数预计朗读时长校验(偏差 >3s 写 status_log 告警)
+    # 第19期 P0-1:目标时长 ↔ 文案字数预计朗读时长校验;带 groups 传入以按
+    # GroupPlan 的 duration_ms 逐组计算预算;重写后仍超容差 → 标 unreachable
+    # (保留原分类到 estimated_duration_status)交 QA gate / 交付 QA 裁决。
     duration_check = validate_script_duration(
-        result, target_duration_ms(state), resolve_lang(state)
+        result, target_duration_ms(state), resolve_lang(state), groups=groups
     )
+    raw_script_status = duration_check.get("duration_status")
+    if (
+        int(target_duration_ms(state) or 0) > 0
+        and duration_check.get("total_chars", 0) > 0
+        and not duration_check.get("ok")
+    ):
+        duration_check["estimated_duration_status"] = raw_script_status
+        duration_check["duration_status"] = "unreachable"
+        duration_check["unreachable"] = True
+        duration_check["unreachable_reason"] = (
+            f"script_{raw_script_status}_after_rewrite"
+        )
+    else:
+        duration_check["unreachable"] = False
     result["duration_budget_check"] = duration_check
+    result["duration_status"] = duration_check.get("duration_status")
     out_path.write_text(
         json.dumps(result, ensure_ascii=False, default=str), encoding="utf-8"
     )
@@ -183,6 +200,11 @@ def storyline_generate_script_node(state: WorkflowState) -> dict:
     status_log = append_status_tag(state, "storyline_generate_script_done")
     if duration_check.get("warning"):
         status_log.append(f"storyline_script_duration_warning:{duration_check['warning']}")
+    if duration_check.get("unreachable"):
+        status_log.append(
+            "storyline_script_duration_unreachable:"
+            f"{duration_check.get('unreachable_reason')}"
+        )
     update = {
         "storyline_script_artifact": str(out_path),
         "status_log": status_log,

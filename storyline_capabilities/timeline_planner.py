@@ -25,6 +25,8 @@ import logging
 import math
 from typing import Any, Optional
 
+from storyline_capabilities.duration_policy import resolve_duration_policy
+
 logger = logging.getLogger(__name__)
 
 
@@ -67,12 +69,16 @@ class TimeLine:
                "voiceover_id_map": {group_id: voiceover_id}}``
         """
         warnings: list[str] = []
-        target_ms = int(targets.get("target_duration_ms") or 0)
+        raw_target_ms = int(targets.get("target_duration_ms") or 0)
+        target_ms = raw_target_ms
         min_clip = int(
             targets.get("min_clip_duration_ms") or self.DEFAULT_MIN_CLIP_DURATION_MS
         )
         if target_ms <= 0:
             target_ms = self.DEFAULT_MAX_DURATION_MS
+        policy = resolve_duration_policy(
+            target_ms, target_explicit=raw_target_ms > 0
+        )
 
         # 1. 拉平所有 clip,记录 group 边界(供 plan_timeline_pro 加 audio_meta)
         flat_clips: list[dict[str, Any]] = []
@@ -197,12 +203,22 @@ class TimeLine:
             )
             t += d
 
-        # 4. 校验:1.05 阈值(plan §4.2 qa_gate 用同一阈值)
+        # 4. 校验:使用与 qa_gate / node_07 / 交付 QA 同一份 DurationTolerancePolicy
         total_ms = t
-        if target_ms and total_ms > target_ms * 1.05:
+        duration_status = policy.classify(total_ms)
+        if duration_status == "too_long":
             warnings.append(
-                f"timeline {total_ms}ms exceeds target {target_ms}ms by > 5%; "
+                f"timeline {total_ms}ms exceeds target {target_ms}ms by > "
+                f"{policy.tolerance_ms}ms tolerance (duration_status=too_long, "
+                f"max_acceptable={policy.max_acceptable_duration_ms}ms); "
                 f"qa_gate may retry group_clips."
+            )
+        elif duration_status == "too_short" and policy.target_explicit:
+            warnings.append(
+                f"timeline {total_ms}ms is shorter than target {target_ms}ms by > "
+                f"{policy.tolerance_ms}ms tolerance (duration_status=too_short, "
+                f"min_acceptable={policy.min_acceptable_duration_ms}ms); "
+                "qa_gate will retry/mark unreachable."
             )
         if target_ms and material_budget_ms is not None and material_budget_ms < target_ms:
             # 阶段3:总素材在允许慢动作下都填不满目标时长 —— 必须显式告警,
@@ -219,6 +235,8 @@ class TimeLine:
             "method": method,
             "warnings": warnings,
             "voiceover_id_map": voiceover_id_map,
+            "duration_status": duration_status,
+            "duration_policy": policy.to_dict(),
         }
 
     # ------------------------------------------------------------------

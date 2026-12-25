@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
 from typing import Any, Optional
 
@@ -354,6 +355,81 @@ def generate_initial_jianying_draft(
             _emit_monitor_event(
                 "draft.publish_failed", detail={"reason": publish_error[:200]}
             )
+
+    # 4a-2. 第19期 P0-3:草稿最终时长不变量(发布前 staging + 发布后只读回读)。
+    # 独立 QA 产物 drafts/draft_duration_invariant.json;偏差不在此阻断(由
+    # QA gate / 交付 QA 依统一策略裁决),但必须留痕、可供人工核对具体差值。
+    try:
+        from draft_ops.duration_invariant import (
+            evaluate_state_duration_invariant,
+            write_duration_invariant_artifact,
+        )
+
+        inv_root = storyline_outputs_root() / str(job_id or "unknown") / "drafts"
+        inv_path = inv_root / "draft_duration_invariant.json"
+        staging_draft_file = draft_dir / "draft_content.json"
+        staging_inv = evaluate_state_duration_invariant(
+            state,
+            {"zh": draft_content},
+            draft_paths={"zh": str(staging_draft_file)},
+        )
+        staging_inv["phase"] = "staging"
+        published_inv: dict | None = None
+        if published_dir is not None:
+            try:
+                published_content = json.loads(draft_file.read_text(encoding="utf-8"))
+            except Exception as exc:  # noqa: BLE001
+                published_content = None
+                errors.append(f"[node_05] 发布后草稿回读失败(不阻断): {exc!r}")
+            if isinstance(published_content, dict):
+                published_inv = evaluate_state_duration_invariant(
+                    state,
+                    {"zh": published_content},
+                    draft_paths={"zh": str(draft_file)},
+                )
+                published_inv["phase"] = "published_readback"
+                if published_inv.get("duration_status") != staging_inv.get(
+                    "duration_status"
+                ) or published_inv.get("actual_duration_ms") != staging_inv.get(
+                    "actual_duration_ms"
+                ):
+                    log_tags.append(
+                        "draft.duration_readback_mismatch:"
+                        f"staging={staging_inv.get('actual_duration_ms')}ms:"
+                        f"published={published_inv.get('actual_duration_ms')}ms"
+                    )
+        final_inv = published_inv or staging_inv
+        write_duration_invariant_artifact(
+            inv_path,
+            {
+                "schema_version": 1,
+                "phase": final_inv.get("phase"),
+                "target_duration_ms": final_inv.get("target_duration_ms"),
+                "target_explicit": final_inv.get("target_explicit"),
+                "tolerance_ms": final_inv.get("tolerance_ms"),
+                "final": final_inv,
+                "staging": staging_inv,
+                "published": published_inv,
+            },
+        )
+        log_tags.append(
+            "draft.duration_invariant:"
+            f"{final_inv.get('duration_status')}:"
+            f"actual_ms={final_inv.get('actual_duration_ms')}:"
+            f"target_ms={final_inv.get('target_duration_ms')}:"
+            f"tolerance_ms={final_inv.get('tolerance_ms')}"
+        )
+        if bool(final_inv.get("target_explicit")) and final_inv.get(
+            "duration_status"
+        ) not in ("within_tolerance", "unknown"):
+            log_tags.append(
+                "draft.duration_unreachable:"
+                f"{final_inv.get('duration_status')}:"
+                f"actual_ms={final_inv.get('actual_duration_ms')}:"
+                f"target_ms={final_inv.get('target_duration_ms')}"
+            )
+    except Exception as exc:  # noqa: BLE001 — 审计绝不阻断草稿生成
+        errors.append(f"[node_05] 草稿时长不变量计算失败(不阻断): {exc!r}")
 
     # 4b. P1-7:消费最终计划后回写影响链(mapped_draft_sha256 + consumer
     # contribution;审计性,任何失败不阻断)

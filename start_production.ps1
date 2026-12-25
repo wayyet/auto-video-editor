@@ -504,7 +504,11 @@ if ($null -eq $rawStorylineWebTopicMcFallback) {
 } elseif ([string]::IsNullOrWhiteSpace($rawStorylineWebTopicMcFallback)) {
     $ResolvedStorylineWebTopicMcFallback = ''
     $StorylineWebTopicMcFallbackSource = 'explicit-empty-disabled'
-    Write-PhaseWarn 'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 原值为空/纯空白:平台回退已显式关闭(平台链仅 xhs,检索失败直接回退 Bing)。调用方环境将在脚本退出时恢复。'
+    Write-PhaseWarn 'FALLBACK_CHAIN_DISABLED_EXPLICITLY: STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 原值为空/纯空白(兼容旧部署),平台回退已显式关闭(平台链仅主平台,检索失败直接回退 Bing)。推荐改用 none 明确表达关闭。调用方环境将在脚本退出时恢复。'
+} elseif ($rawStorylineWebTopicMcFallback.Trim().ToLowerInvariant() -eq 'none') {
+    $ResolvedStorylineWebTopicMcFallback = ''
+    $StorylineWebTopicMcFallbackSource = 'explicit-none-disabled'
+    Write-PhaseWarn 'FALLBACK_CHAIN_DISABLED_EXPLICITLY: STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS=none,平台回退已显式关闭(平台链仅主平台,检索失败直接回退 Bing)。调用方环境将在脚本退出时恢复。'
 } else {
     $ResolvedStorylineWebTopicMcFallback = $rawStorylineWebTopicMcFallback.Trim()
     $StorylineWebTopicMcFallbackSource = 'process-environment'
@@ -999,7 +1003,7 @@ if ($wtEngine -eq 'mediacrawler') {
     $mcHeadless = if ($env:STORYLINE_WEB_TOPIC_MC_HEADLESS) { $env:STORYLINE_WEB_TOPIC_MC_HEADLESS } else { '0' }
     Write-PhaseOk ("网页话题登录闸门: engine={0}, gate=enabled(mandatory), platform_chain={1}→{2}, fallback_source={3}, headless={4}" -f $wtEngine, $mcPrimary, $mcFallback, $StorylineWebTopicMcFallbackSource, $mcHeadless)
     if ([string]::IsNullOrEmpty($mcFallback)) {
-        Write-PhaseWarn ("STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 为空:平台回退已关闭,platform_chain 仅 {0}(检索失败将直接回退 Bing)" -f $mcPrimary)
+        Write-PhaseWarn ("FALLBACK_CHAIN_DISABLED_EXPLICITLY: STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 为空/已显式设 none(source={0}):平台回退已关闭,platform_chain 仅 {1}(检索失败将直接回退 Bing)" -f $StorylineWebTopicMcFallbackSource, $mcPrimary)
     }
 }
 
@@ -1277,6 +1281,58 @@ Write-Phase ('=' * 60) 'Magenta'
     $webTopicQueryEnMaxChars = if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS)) { '160' } else { $env:STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS.Trim() }
     $webTopicQueryMaxKeywords = if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS)) { '12' } else { $env:STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS.Trim() }
     $webTopicQueryLlmRefine = if ($null -eq $env:STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE) { 'true' } elseif ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE)) { 'false' } else { $env:STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE.Trim().ToLowerInvariant() }
+    # 第19期 P1-4:代码版本指纹(Git SHA + dirty + 关键模块文件 hash),
+    # 与运行时配置指纹一起纳入 expectedFp,启动日志/PID 记录/进程环境
+    # (AVE_RUNTIME_BUILD_FINGERPRINT)回显同一值,避免"改了代码但复用旧进程"。
+    $codeFingerprintFiles = @(
+        'config.py',
+        'start_production.ps1',
+        'storyline_capabilities/duration_policy.py',
+        'storyline_capabilities/group_clips.py',
+        'storyline_capabilities/generate_script.py',
+        'storyline_capabilities/duration_budget.py',
+        'storyline_capabilities/timeline_planner.py',
+        'storyline_capabilities/plan_timeline_pro.py',
+        'storyline_capabilities/search_web_topic.py',
+        'storyline_capabilities/bgm_directory_rotation.py',
+        'nodes/storyline/qa_gate.py',
+        'nodes/storyline/node_group_clips.py',
+        'nodes/storyline/node_generate_script.py',
+        'draft_ops/draft_integrity.py',
+        'draft_ops/duration_invariant.py',
+        'nodes/node_05_generate_draft.py',
+        'nodes/node_join_before_delivery.py'
+    )
+    $codeFileHashes = @()
+    foreach ($relPath in $codeFingerprintFiles) {
+        $fullCodePath = Join-Path $RepoRoot $relPath
+        if (Test-Path -LiteralPath $fullCodePath) {
+            $fileHash = (Get-FileHash -LiteralPath $fullCodePath -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 16)
+            $codeFileHashes += "${relPath}:$fileHash"
+        } else {
+            $codeFileHashes += "${relPath}:missing"
+        }
+    }
+    $gitSha = 'unknown'
+    $gitDirty = 'unknown'
+    try {
+        $gitCmd = Get-Command git -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($null -ne $gitCmd) {
+            $shaOutput = & $gitCmd.Source -C $RepoRoot rev-parse HEAD 2>$null
+            if ($LASTEXITCODE -eq 0 -and $shaOutput) {
+                $gitSha = ([string]($shaOutput | Select-Object -First 1)).Trim()
+            }
+            $dirtyOutput = & $gitCmd.Source -C $RepoRoot status --porcelain 2>$null
+            if ($LASTEXITCODE -eq 0) {
+                $gitDirty = if ([string]::IsNullOrWhiteSpace(($dirtyOutput -join "`n"))) { 'clean' } else { 'dirty' }
+            }
+        }
+    } catch {
+        $gitSha = 'unknown'
+        $gitDirty = 'unknown'
+    }
+    $webTopicCodeFingerprint = "git=$gitSha;dirty=$gitDirty;files=" + ($codeFileHashes -join ',')
+    Write-Phase ("运行代码指纹: git={0} dirty={1} files_count={2}" -f $gitSha, $gitDirty, $codeFingerprintFiles.Count)
     $webTopicRuntimeFingerprint = @(
         "engine=$ResolvedStorylineWebTopicEngine",
         "mc_login_gate=$(if ($null -eq $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE) { 'true' } else { $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE.Trim() })",
@@ -1289,10 +1345,13 @@ Write-Phase ('=' * 60) 'Magenta'
         "web_topic_query_max_chars=$webTopicQueryMaxChars",
         "web_topic_query_en_max_chars=$webTopicQueryEnMaxChars",
         "web_topic_query_max_keywords=$webTopicQueryMaxKeywords",
-        "web_topic_query_llm_refine=$webTopicQueryLlmRefine"
+        "web_topic_query_llm_refine=$webTopicQueryLlmRefine",
+        "code_fingerprint=$webTopicCodeFingerprint"
     ) -join ';'
     $gateConfigFingerprint = "$gateConfigFingerprint|web_topic=$webTopicRuntimeFingerprint"
     $expectedFp = Get-WebConfigFingerprint -Uri $PostgresUri -LlmBackend $env:CONSOLE_LLM_BACKEND -BindHost $MonitorHost -GateConfig $gateConfigFingerprint
+    $env:AVE_RUNTIME_BUILD_FINGERPRINT = $expectedFp
+    Write-PhaseOk ("运行时构建指纹(config+code): {0}" -f $expectedFp)
 
     if ($webPortOpen) {
         if (-not (Test-WebHealthy -Url $webUrl -TimeoutSec 5)) {
@@ -1332,6 +1391,7 @@ Write-Phase ('=' * 60) 'Magenta'
                 web_cmd_pid = $null
                 web_log     = $null
                 config_fingerprint = $expectedFp
+                runtime_build_fingerprint = $expectedFp
                 reused_from = $owner.source_file
             }
             $pidObj | ConvertTo-Json | Set-Content -Path $MonitorPidFile -Encoding UTF8
@@ -1430,6 +1490,7 @@ set PYTHONUNBUFFERED=1
             web_cmd_pid = $webProc.Id
             web_log     = $MonitorLog
             config_fingerprint = $expectedFp
+            runtime_build_fingerprint = $expectedFp
         }
         $pidObj | ConvertTo-Json | Set-Content -Path $MonitorPidFile -Encoding UTF8
         Write-PhaseOk ("PID 文件: {0}" -f $MonitorPidFile)

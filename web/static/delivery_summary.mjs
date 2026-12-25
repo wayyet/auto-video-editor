@@ -108,8 +108,15 @@ export function deliveryEffectsRow(categories) {
       continue;
     }
     if (st === "degraded") degraded += 1;
+    const explicitBlocking = entry && typeof entry === "object" ? entry.blocking : undefined;
     const req = entry && typeof entry === "object" ? entry.required : undefined;
-    if (req !== true && req !== false) {
+    let isBlocking;
+    if (explicitBlocking === true || explicitBlocking === false) {
+      // 第19期:后端 blocking 为权威阻断口径
+      isBlocking = explicitBlocking;
+    } else if (req === true || req === false) {
+      isBlocking = req;
+    } else {
       unknownRequired.push(key);
       continue;
     }
@@ -118,7 +125,7 @@ export function deliveryEffectsRow(categories) {
       continue;
     }
     // 走到这里只可能是 failed / degraded
-    if (req) {
+    if (isBlocking) {
       blockedFailed += 1;
       blocking.push(key);
     } else {

@@ -138,6 +138,35 @@ def _flower_state_fingerprint(draft: dict[str, Any] | None) -> dict[str, str]:
     return {"effects_sha": effects_sha, "refs_sha": refs_sha}
 
 
+def _draft_duration_us_for_audit(doc: dict[str, Any] | None) -> int | None:
+    """草稿最终时长(微秒):优先轨道最大终点,缺失时退回顶层 duration。"""
+    if not isinstance(doc, dict):
+        return None
+    best: int | None = None
+    for track in doc.get("tracks") or []:
+        if not isinstance(track, dict):
+            continue
+        for seg in track.get("segments") or []:
+            if not isinstance(seg, dict):
+                continue
+            tr = seg.get("target_timerange")
+            if not isinstance(tr, dict):
+                continue
+            try:
+                end = int(tr.get("start") or 0) + int(tr.get("duration") or 0)
+            except (TypeError, ValueError):
+                continue
+            if best is None or end > best:
+                best = end
+    if best is None:
+        try:
+            raw = int(doc.get("duration") or 0)
+        except (TypeError, ValueError):
+            raw = 0
+        return raw if raw > 0 else None
+    return best
+
+
 def build_draft_mutation_record(
     node_id: str,
     draft_path: Path | str,
@@ -160,12 +189,23 @@ def build_draft_mutation_record(
     # 花字指纹(2026-11-21,审查 R-08):同数量内容变化/refs 变化的桶级可观测
     flower_fp_before = _flower_state_fingerprint(before)
     flower_fp_after = _flower_state_fingerprint(after)
+    duration_before = _draft_duration_us_for_audit(before)
+    duration_after = _draft_duration_us_for_audit(after)
     return {
         "node_id": node_id,
         "draft_role": draft_role_of(draft_path),
         "draft_path": str(draft_path),
         "sha256_before": (sha_before or {}).get("draft_content.json"),
         "sha256_after": (sha_after or {}).get("draft_content.json"),
+        # 第19期 P0-3:变更记录保存 before/after duration(微秒)与 sha
+        "duration_before_us": duration_before,
+        "duration_after_us": duration_after,
+        "duration_before_ms": (
+            duration_before // 1000 if duration_before is not None else None
+        ),
+        "duration_after_ms": (
+            duration_after // 1000 if duration_after is not None else None
+        ),
         "changed": bool(changed_counts) or (
             (sha_before or {}).get("draft_content.json")
             != (sha_after or {}).get("draft_content.json")

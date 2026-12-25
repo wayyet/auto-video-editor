@@ -860,6 +860,7 @@ REQUIRED_FEATURE_KEYS: tuple[str, ...] = (
 CATEGORY_KEYS: tuple[str, ...] = REQUIRED_FEATURE_KEYS + (
     "video_effects",
     "effect_rotation",
+    "duration_target",
     "covers",
     "srt",
     "draft_integrity",
@@ -880,6 +881,7 @@ CATEGORY_LABELS: dict[str, str] = {
     "volume_fades": "音量淡入淡出",
     "video_effects": "视频特效",
     "effect_rotation": "效果轮换",
+    "duration_target": "目标时长",
     "covers": "封面",
     "srt": "英文字幕文件",
     "draft_integrity": "草稿结构",
@@ -1968,22 +1970,119 @@ def build_qa_categories(
             "英文分支未生成" if not en_checked else "legacy 分支不启用隔离检查"
         )
 
+    # 13) duration_target(第19期 P0-3):草稿最终时长不变量 + 统一容差判定。
+    #     仅当 state 显式设置目标时长时 required;实际短于 min_acceptable 必须
+    #     too_short,不得显示"时长符合目标";来源不一致给具体差值与来源。
+    duration_inv: dict[str, Any] | None = None
+    try:
+        from draft_ops.duration_invariant import evaluate_state_duration_invariant
+
+        inv_drafts: dict[str, dict[str, Any]] = {}
+        inv_paths: dict[str, str] = {}
+        if isinstance(zh_draft, dict) and zh_draft:
+            inv_drafts["zh"] = zh_draft
+            if state.get("draft_path"):
+                inv_paths["zh"] = str(state.get("draft_path"))
+        if isinstance(en_draft, dict) and en_draft:
+            inv_drafts["en"] = en_draft
+            en_dir_raw = state.get("draft_dir_en_branch")
+            if en_dir_raw:
+                inv_paths["en"] = str(Path(str(en_dir_raw)) / "draft_content.json")
+        duration_inv = evaluate_state_duration_invariant(
+            state, inv_drafts, draft_paths=inv_paths
+        )
+    except Exception as exc:  # noqa: BLE001 — 计算失败降级为 issue,不崩溃
+        duration_inv = None
+        categories["duration_target"]["status"] = CAT_FAILED
+        categories["duration_target"]["note"] = f"时长不变量计算失败: {exc!r}"
+
+    duration_explicit = bool(
+        duration_inv and duration_inv.get("target_explicit")
+    )
+    if duration_inv is not None:
+        categories["duration_target"]["counts"] = {
+            "actual_ms": duration_inv.get("actual_duration_ms"),
+            "target_ms": duration_inv.get("target_duration_ms"),
+            "deviation_ms": (
+                int(duration_inv.get("actual_duration_ms") or 0)
+                - int(duration_inv.get("target_duration_ms") or 0)
+            ),
+            "tolerance_ms": duration_inv.get("tolerance_ms"),
+            "min_acceptable_duration_ms": duration_inv.get("min_acceptable_duration_ms"),
+            "max_acceptable_duration_ms": duration_inv.get("max_acceptable_duration_ms"),
+            "duration_status": duration_inv.get("duration_status"),
+            "sources": duration_inv.get("sources") or {},
+            "consistent": bool(duration_inv.get("consistent")),
+            "source_mismatch_count": len(duration_inv.get("warnings") or []),
+        }
+        if not duration_explicit:
+            categories["duration_target"]["status"] = CAT_NOT_APPLICABLE
+            categories["duration_target"]["note"] = "未设置目标时长"
+        else:
+            dur_status = str(duration_inv.get("duration_status") or "unknown")
+            actual_ms = int(duration_inv.get("actual_duration_ms") or 0)
+            target_ms = int(duration_inv.get("target_duration_ms") or 0)
+            tolerance_ms = int(duration_inv.get("tolerance_ms") or 0)
+            deviation_ms = actual_ms - target_ms
+            policy_name = str(
+                duration_inv.get("unreachable_policy") or "block"
+            )
+            if dur_status == "within_tolerance":
+                categories["duration_target"]["note"] = (
+                    f"实际 {actual_ms}ms 在目标 {target_ms}ms ±{tolerance_ms}ms 内"
+                )
+            elif dur_status == "unknown":
+                _append_issue(
+                    "duration_target",
+                    "目标时长",
+                    "设置了目标时长但未能从草稿计算出有效时长",
+                    severity=SEV_WARNING,
+                )
+            else:
+                direction = "短于" if deviation_ms < 0 else "长于"
+                _append_issue(
+                    "duration_target",
+                    "目标时长",
+                    f"实际时长 {actual_ms}ms {direction}目标 {target_ms}ms"
+                    f"(偏差 {deviation_ms}ms,超过 ±{tolerance_ms}ms 容差;"
+                    f"duration_status={dur_status})",
+                    severity=(
+                        SEV_WARNING if policy_name == "warning" else SEV_ERROR
+                    ),
+                )
+            for detail in duration_inv.get("issues") or []:
+                _append_issue(
+                    "duration_target", "时长一致性", str(detail), severity=SEV_ERROR
+                )
+            for detail in duration_inv.get("warnings") or []:
+                _append_issue(
+                    "duration_target", "时长一致性", str(detail), severity=SEV_WARNING
+                )
+
     # 11) required 但 required 类别 still passed 的,不额外处理;
     #     未 required 的类别即使 failed 也保持 failed(展示用),gate 只看 required。
     # 例外(2026-11-17 P0):voice_language_isolation 是 v2 分支的结构不变量,
     # 在 gate 判定中**无条件视为必需**(不受 required_features 配置关闭);
     # legacy / 未生成分支该类别为 not_applicable,永不阻断。
-    gate_failed = any(
-        required.get(key) and categories[key]["status"] in (CAT_FAILED, CAT_DEGRADED)
-        for key in REQUIRED_FEATURE_KEYS
-    ) or categories["voice_language_isolation"]["status"] in (CAT_FAILED, CAT_DEGRADED)
-
-    # required_features 回显进报告(创建台展示判定依据)
+    # required_features 回显进报告(创建台展示判定依据),并输出权威 blocking:
+    # blocking = 该类别当前是否实际阻断交付(必需且 failed/degraded)。
+    # 前端以 blocking 为权威口径;旧事件缺该字段时按 required 回退。
     for key in CATEGORY_KEYS:
         if key == "voice_language_isolation":
             categories[key]["required"] = bool(en_checked and en_policy == EN_BRANCH_AUDIO_POLICY_V2)
+        elif key == "duration_target":
+            categories[key]["required"] = bool(duration_explicit)
         else:
             categories[key]["required"] = bool(required.get(key)) if key in REQUIRED_FEATURE_KEYS else False
+        categories[key].setdefault("note", None)
+        categories[key].setdefault("counts", {})
+        categories[key]["blocking"] = bool(
+            categories[key]["required"]
+            and categories[key]["status"] in (CAT_FAILED, CAT_DEGRADED)
+        )
+    gate_failed = any(
+        bool(categories[key].get("blocking")) for key in CATEGORY_KEYS
+    )
 
     return categories, new_issues, gate_failed
 

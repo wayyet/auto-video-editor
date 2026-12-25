@@ -314,7 +314,7 @@ def test_group_clips_three_clips_per_group(tmp_path: Path) -> None:
 
 
 def test_group_clips_output_has_no_voiceover_hint() -> None:
-    """2026-12-20(文档 9.3 序号 2):voiceover_hint 无任何消费方,已从产物与 LLM schema 删除。"""
+    """第19期 P0-2:GroupPlan schema v2;voiceover_hint 无消费方已删除。"""
     clips = [
         {
             "clip_id": f"c{i}",
@@ -330,12 +330,150 @@ def test_group_clips_output_has_no_voiceover_hint() -> None:
     class _Client:
         def chat(self, *, system_prompt: str, user_prompt: str, json_schema=None, **_kw) -> str:
             seen["schema"] = json_schema
-            return json.dumps({"themes": ["城市漫游"], "voiceover_hints": ["无关"]})
+            return json.dumps(
+                {
+                    "schema_version": 2,
+                    "groups": [
+                        {
+                            "group_id": "group_0001",
+                            "summary": "城市漫游",
+                            "clip_ids": ["c0", "c1", "c2"],
+                            "duration_ms": 3000,
+                        }
+                    ],
+                    "dropped_clip_ids": [],
+                    "total_planned_duration_ms": 3000,
+                    "voiceover_hints": ["无关"],
+                }
+            )
 
     res = group_clips(filtered_clips=clips, group_size=3, client=_Client())
-    assert seen["schema"]["properties"] == {"themes": {"type": "array"}}
+    assert set(seen["schema"]["properties"]) == {
+        "schema_version",
+        "groups",
+        "dropped_clip_ids",
+        "total_planned_duration_ms",
+    }
     assert "voiceover_hint" not in json.dumps(res, ensure_ascii=False)
-    assert res["groups"][0]["theme"] == "城市漫游"
+    assert res["method"] == "llm_group_plan"
+    assert res["schema_version"] == 2
+    assert res["groups"][0]["summary"] == "城市漫游"
+    assert res["groups"][0]["theme"] == "城市漫游"  # 兼容别名
+    assert res["groups"][0]["duration_ms"] == 3000
+
+
+def test_group_clips_invalid_plan_degrades_to_fixed_grouping_with_trace() -> None:
+    """第19期 P0-2:非法 clip_id/时长不一致 → 显式降级 fixed_grouping + trace。"""
+    clips = [
+        {
+            "clip_id": f"c{i}",
+            "media_id": "media_0001",
+            "source_in_ms": i * 1000,
+            "source_out_ms": (i + 1) * 1000,
+            "caption": f"clip {i}",
+        }
+        for i in range(3)
+    ]
+
+    class _BadClient:
+        def chat(self, *, system_prompt: str, user_prompt: str, json_schema=None, **_kw) -> str:
+            return json.dumps(
+                {
+                    "schema_version": 2,
+                    "groups": [
+                        {
+                            "group_id": "g1",
+                            "summary": "x",
+                            "clip_ids": ["c0", "ghost"],
+                            "duration_ms": 2000,
+                        }
+                    ],
+                    "dropped_clip_ids": [],
+                    "total_planned_duration_ms": 2000,
+                }
+            )
+
+    res = group_clips(filtered_clips=clips, group_size=3, client=_BadClient())
+    assert res["method"] == "fixed_grouping"
+    assert res["grouping_plan_discarded"] is True
+    assert "unknown_clip_id" in (res.get("discard_reason") or "")
+    assert "llm_group_plan_raw" in res
+    assert len(res["groups"]) == 1
+    assert res["groups"][0]["duration_ms"] == 3000
+
+
+def test_group_clips_duration_mismatch_degrades() -> None:
+    """第19期 P0-2:模型时长与真实片段时长不一致 → 丢弃并固定切片。"""
+    clips = [
+        {
+            "clip_id": f"c{i}",
+            "media_id": "media_0001",
+            "source_in_ms": 0,
+            "source_out_ms": 2000,
+            "caption": f"clip {i}",
+        }
+        for i in range(2)
+    ]
+
+    class _Client:
+        def chat(self, *, system_prompt: str, user_prompt: str, json_schema=None, **_kw) -> str:
+            return json.dumps(
+                {
+                    "schema_version": 2,
+                    "groups": [
+                        {
+                            "group_id": "g1",
+                            "summary": "x",
+                            "clip_ids": ["c0", "c1"],
+                            "duration_ms": 9000,
+                        }
+                    ],
+                    "dropped_clip_ids": [],
+                    "total_planned_duration_ms": 9000,
+                }
+            )
+
+    res = group_clips(filtered_clips=clips, group_size=2, client=_Client())
+    assert res["method"] == "fixed_grouping"
+    assert res["grouping_plan_discarded"] is True
+    assert "duration_mismatch" in (res.get("discard_reason") or "")
+
+
+def test_group_clips_accepts_dropped_clip_ids() -> None:
+    """第19期 P0-2:预算舍弃的 clip 必须列入 dropped_clip_ids 且不出现在组内。"""
+    clips = [
+        {
+            "clip_id": f"c{i}",
+            "media_id": "media_0001",
+            "source_in_ms": 0,
+            "source_out_ms": 2000,
+            "caption": f"clip {i}",
+        }
+        for i in range(3)
+    ]
+
+    class _Client:
+        def chat(self, *, system_prompt: str, user_prompt: str, json_schema=None, **_kw) -> str:
+            return json.dumps(
+                {
+                    "schema_version": 2,
+                    "groups": [
+                        {
+                            "group_id": "group_0001",
+                            "summary": "保留",
+                            "clip_ids": ["c0", "c1"],
+                            "duration_ms": 4000,
+                        }
+                    ],
+                    "dropped_clip_ids": ["c2"],
+                    "total_planned_duration_ms": 4000,
+                }
+            )
+
+    res = group_clips(filtered_clips=clips, group_size=3, client=_Client())
+    assert res["method"] == "llm_group_plan"
+    assert res["dropped_clip_ids"] == ["c2"]
+    assert res["groups"][0]["clip_ids"] == ["c0", "c1"]
 
 
 # ---------------------------------------------------------------------------
@@ -395,14 +533,14 @@ def test_generate_script_groups_block_renders_captions_summary_budget() -> None:
     assert (
         "[group_id=group_0001]\n"
         "summary: 海天之间的地标奇观\n"
-        "script_chars_budget: 42~70\n"
+        "script_chars_budget: 51~86\n"
         "clips:\n"
         "- 阴天海岸线上，白色清真寺耸立水中\n"
         "- 游客在桥上走动拍照"
     ) in block
     # theme 为空 / 无画面描述 → 显式占位,不留悬空字段
     assert (
-        "[group_id=group_0002]\nsummary: （无）\nscript_chars_budget: 42~70\n"
+        "[group_id=group_0002]\nsummary: （无）\nscript_chars_budget: 51~86\n"
         "clips:\n- （无画面描述）"
     ) in block
     # 旧格式(theme= / clips=数量)不再出现
@@ -435,15 +573,15 @@ def test_generate_script_injected_group_text_is_sanitized() -> None:
 
 
 def test_generate_script_chars_budget_equal_split_of_target() -> None:
-    """按目标总时长均摊:上限 = 每组秒数 × 语速,下限 = 上限 × 0.6(均向下取整)。"""
-    assert build_chars_budget(35000, 2, "zh") == (42, 70)      # 17.5 秒 × 4 字/秒
+    """第19期 P0-1:按统一语速档案(中文实测中位 4.96 字/秒)均摊字数预算。"""
+    assert build_chars_budget(35000, 2, "zh") == (51, 86)      # 17.5 秒 × 4.96 字/秒
     assert build_chars_budget(35000, 2, "en") == (126, 210)    # 17.5 秒 × 12 字符/秒
-    assert build_chars_budget(60000, 3, "zh") == (48, 80)      # 20 秒 × 4 字/秒
+    assert build_chars_budget(60000, 3, "zh") == (59, 99)      # 20 秒 × 4.96 字/秒
     # 目标时长缺省 → 回退时间线规划器的 35 秒兜底值
-    assert build_chars_budget(0, 2, "zh") == (42, 70)
+    assert build_chars_budget(0, 2, "zh") == (51, 86)
     # 组数非法按 1 组;极短预算不出现 0
-    assert build_chars_budget(35000, 0, "zh") == (84, 140)
-    assert build_chars_budget(25000, 50, "zh") == (1, 2)      # 每组 0.5 秒 × 4 = 2
+    assert build_chars_budget(35000, 0, "zh") == (103, 173)
+    assert build_chars_budget(25000, 50, "zh") == (1, 2)      # 每组 0.5 秒 × 4.96 ≈ 2
     assert build_chars_budget(200, 50, "zh") == (1, 1)        # 每组 4 毫秒 → 下限钳到 1
 
 
@@ -461,6 +599,8 @@ def test_validate_script_duration_flags_console_5be26404f525_shortfall() -> None
     assert check["estimated_duration_ms"] == int(130 / 4.96 * 1000)
     assert check["diff_ms"] < -3000
     assert check["ok"] is False
+    assert check["duration_status"] == "too_short"
+    assert check["min_acceptable_duration_ms"] == 32000
     assert check["warning"] and "短于目标" in check["warning"]
 
 
@@ -468,7 +608,66 @@ def test_validate_script_duration_passes_when_close_to_target() -> None:
     result = {"group_scripts": [{"narration": "甲" * 70}, {"narration": "乙" * 70}]}
     check = validate_script_duration(result, 28000, "zh")
     assert check["ok"] is True
+    assert check["duration_status"] == "within_tolerance"
     assert check["warning"] is None
+
+
+def test_generate_script_rewrites_once_when_duration_out_of_tolerance() -> None:
+    """第19期 P0-1:预计时长过短 → 最多 1 次定向扩写重写,只接受更接近目标的版本。"""
+    groups = [
+        {"group_id": "g1", "theme": "a", "duration_ms": 17500},
+        {"group_id": "g2", "theme": "b", "duration_ms": 17500},
+    ]
+    short_payload = json.dumps(
+        {"group_scripts": [{"raw_text": "短" * 20}, {"raw_text": "短" * 20}]},
+        ensure_ascii=False,
+    )
+    fixed_payload = json.dumps(
+        {"group_scripts": [{"raw_text": "长" * 85}, {"raw_text": "长" * 85}]},
+        ensure_ascii=False,
+    )
+
+    class _RewriteClient:
+        def __init__(self) -> None:
+            self.prompts: list[str] = []
+
+        def chat(self, *, system_prompt: str, user_prompt: str, **_kw) -> str:
+            self.prompts.append(user_prompt)
+            return short_payload if len(self.prompts) == 1 else fixed_payload
+
+    client = _RewriteClient()
+    res = generate_script(
+        groups=groups, client=client, target_duration_ms=35000, lang="zh"
+    )
+    assert len(client.prompts) == 2
+    assert "时长纠偏" in client.prompts[1]
+    assert "script_chars_budget: 51~86" in client.prompts[0]
+    assert res["duration_budget_check"]["ok"] is True
+    assert res["duration_status"] == "within_tolerance"
+    assert res["llm_trace"]["duration_rewrite"]["attempted"] is True
+    assert res["llm_trace"]["duration_rewrite"]["accepted"] is True
+    assert res["duration_budget_check"]["total_chars"] == 170
+
+
+def test_speech_rate_profile_marks_english_uncalibrated_and_calibration() -> None:
+    """第19期 P0-1:中文有实测样本、英文标记未校准;校准取中位数并保留保守值。"""
+    from storyline_capabilities.generate_script import (
+        calibrate_speech_rate_profile,
+        speech_rate_profile,
+    )
+
+    zh = speech_rate_profile("zh")
+    assert zh.calibrated is True
+    assert zh.sample_count == 29
+    assert zh.chars_per_second == 4.96
+    en = speech_rate_profile("en")
+    assert en.calibrated is False
+    assert en.source == "uncalibrated_default"
+    cal = calibrate_speech_rate_profile([4.2, 5.0, 5.4], lang="zh")
+    assert cal.calibrated is True
+    assert cal.median_chars_per_second == 5.0
+    assert cal.slowest_chars_per_second == 4.2
+    assert cal.sample_count == 3
 
 
 def test_recommend_transition_no_input() -> None:

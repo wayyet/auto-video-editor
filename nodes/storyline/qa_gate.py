@@ -32,6 +32,11 @@ from storyline.contract import (
     ContractInvalid,
     StorylineErrorCode,
 )
+from storyline_capabilities.duration_policy import (
+    DURATION_STATUS_WITHIN,
+    resolve_duration_policy,
+    target_duration_ms_from_targets,
+)
 from nodes.storyline._common import append_status_tag, target_duration_ms
 
 
@@ -186,37 +191,84 @@ def storyline_qa_gate_node(state: WorkflowState) -> dict:
         }
 
     actual_ms = int(canonical.clips[-1].timeline_out_ms)
-    target_ms = _target_ms(state)
+    configured_target_ms, was_explicit = target_duration_ms_from_targets(
+        state.get("storyline_targets")
+    )
+    target_ms = configured_target_ms if configured_target_ms > 0 else _target_ms(state)
+    policy = resolve_duration_policy(target_ms, target_explicit=was_explicit)
+    duration_status = policy.classify(actual_ms)
     retry = int(state.get("storyline_qa_retry_count", 0) or 0)
+    duration_check = {
+        "actual_duration_ms": actual_ms,
+        "target_duration_ms": target_ms,
+        "tolerance_ms": policy.tolerance_ms,
+        "min_acceptable_duration_ms": policy.min_acceptable_duration_ms,
+        "max_acceptable_duration_ms": policy.max_acceptable_duration_ms,
+        "duration_status": duration_status,
+        "target_explicit": was_explicit,
+        "unreachable_policy": policy.unreachable_policy,
+        "retry_limit": policy.retry_limit,
+        "retry_count": retry,
+    }
 
-    # 1.05 容忍阈值:与 node_07 已有 "1.0 + 1e-3" 类似,允许少量 overshoot
-    if actual_ms > target_ms * 1.05 and retry < 3:
+    # 第19期 P0-1:双向时长判定(统一 DurationTolerancePolicy):
+    # 过长 → 重试/升级;过短(且目标显式) → 重试/标记不可达;区间内 → 通过。
+    retry_reason: str | None = None
+    if retry < policy.retry_limit:
+        if duration_status == "too_long":
+            retry_reason = "总时长超限"
+        elif duration_status == "too_short" and was_explicit:
+            retry_reason = "总时长不足"
+    if retry_reason is not None:
         _emit_route_event(
             "storyline_qa_retry",
             detail={
-                "reason": "总时长超限",
+                "reason": retry_reason,
                 "actual_ms": actual_ms,
                 "target_ms": target_ms,
                 "retry_count": retry + 1,
+                "duration_status": duration_status,
+                "min_acceptable_duration_ms": policy.min_acceptable_duration_ms,
+                "max_acceptable_duration_ms": policy.max_acceptable_duration_ms,
             },
         )
         return {
             "status_log": append_status_tag(state, "storyline_qa_retry"),
             "storyline_qa_retry_count": retry + 1,
             "storyline_qa_route_signal": "storyline_qa_retry",
+            "storyline_qa_duration_status": duration_status,
+            "storyline_qa_duration_check": duration_check,
         }
 
-    # 通过 / 重试耗尽(强制走 join)
+    # 通过 / 重试耗尽(强制走 join);超容差目标显式时留下明确不可达记录,
+    # 最终交付 QA 仍会再次裁决(不能静默通过)。
+    status_log = append_status_tag(
+        state,
+        f"storyline_qa_done: actual_ms={actual_ms} target_ms={target_ms} "
+        f"duration_status={duration_status}",
+    )
+    if was_explicit and duration_status != DURATION_STATUS_WITHIN:
+        status_log.append(
+            "storyline_qa_duration_unreachable:"
+            f"{duration_status}:actual_ms={actual_ms}:target_ms={target_ms}:"
+            f"tolerance_ms={policy.tolerance_ms}:retry_count={retry}"
+        )
     _emit_route_event(
         "storyline_qa_done",
-        detail={"actual_ms": actual_ms, "target_ms": target_ms, "retry_count": retry},
+        detail={
+            "actual_ms": actual_ms,
+            "target_ms": target_ms,
+            "retry_count": retry,
+            "duration_status": duration_status,
+            "min_acceptable_duration_ms": policy.min_acceptable_duration_ms,
+            "max_acceptable_duration_ms": policy.max_acceptable_duration_ms,
+        },
     )
     return {
-        "status_log": append_status_tag(
-            state,
-            f"storyline_qa_done: actual_ms={actual_ms} target_ms={target_ms}",
-        ),
+        "status_log": status_log,
         "storyline_qa_route_signal": "storyline_qa_done",
+        "storyline_qa_duration_status": duration_status,
+        "storyline_qa_duration_check": duration_check,
     }
 
 

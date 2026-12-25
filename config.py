@@ -143,20 +143,23 @@ def _parse_mc_platform_chain(
     raw_value: str, whitelist: tuple[str, ...], primary_platform: str
 ) -> tuple[str, ...]:
     """解析平台回退链(2026-11-21 审查修订版 P2/§4.1/§6.2):逗号分隔、strip、
-    小写化;空串 = () 关闭回退;空项/未验证平台/重复/主平台重复一律在导入期
-    ValueError(配置错误不延迟到任务运行时)。顺序即实际执行顺序。
+    小写化;``none`` = () 显式关闭回退;空串为兼容旧部署同样视为关闭(启动期
+    由 start_production.ps1 输出 FALLBACK_CHAIN_DISABLED_EXPLICITLY 醒目告警);
+    空项/未验证平台/重复/主平台重复一律在导入期 ValueError。顺序即实际执行顺序。
     """
     items: list[str] = []
     seen: set[str] = set()
     raw = str(raw_value or "").strip()
     if not raw:
-        return ()  # 空串显式关闭平台回退(回滚=xhs→Bing 现行为)
+        return ()  # 兼容旧部署:空串显式关闭平台回退(启动期有醒目告警)
+    if raw.lower() == "none":
+        return ()  # 第19期:推荐用 none 明确关闭平台回退
     for chunk in raw.split(","):
         platform = chunk.strip().lower()
         if not platform:
             raise ValueError(
                 f"STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS={raw_value!r} "
-                "含空项(逗号间不得留空;关闭平台回退请设空串)"
+                "含空项(逗号间不得留空;关闭平台回退请设 none)"
             )
         if platform not in whitelist:
             raise ValueError(

@@ -182,6 +182,23 @@ test("deliveryEffectsRow:必需类别 degraded 也按阻断失败处理", () => 
   assert.match(row.note, /阻断类别：subtitles_zh/);
 });
 
+test("deliveryEffectsRow:后端 blocking 为权威阻断口径(优先于 required)", () => {
+  const fail = deliveryEffectsRow({
+    duration_target: { status: "failed", required: true, blocking: true },
+    subtitles_zh: { status: "failed", required: true, blocking: false },
+  });
+  assert.equal(fail.state, "fail");
+  assert.match(fail.note, /阻断失败 1/);
+  assert.match(fail.note, /阻断类别：duration_target/);
+  assert.match(fail.note, /非阻断问题：subtitles_zh/);
+
+  const warn = deliveryEffectsRow({
+    duration_target: { status: "degraded", required: false, blocking: true },
+  });
+  assert.equal(warn.state, "fail");
+  assert.match(warn.note, /阻断类别：duration_target/);
+});
+
 test("deliveryEffectsRow:旧事件缺 required 保守显示 warn,不记通过也不记不适用", () => {
   const row = deliveryEffectsRow({
     subtitles_zh: { status: "passed" },

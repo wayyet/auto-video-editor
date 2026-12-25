@@ -136,6 +136,64 @@ def _candidate_qc_path(state: WorkflowState, out_dir: Path, ctx: RunContext) -> 
     issues.extend(qc_checks["issues"])
     binding = qc_checks["binding"]
 
+    # ---- 2b. 第19期 P0-3:候选草稿最终时长不变量(统一 duration_policy)----
+    try:
+        from draft_ops.duration_invariant import (
+            _timeline_end_ms,
+            _voiceover_total_ms,
+            evaluate_draft_duration_invariant,
+        )
+        from storyline_capabilities.duration_policy import (
+            target_duration_ms_from_targets,
+        )
+
+        target_ms, explicit = target_duration_ms_from_targets(
+            state.get("storyline_targets")
+        )
+        if explicit:
+            inv = evaluate_draft_duration_invariant(
+                draft_info.get("draft_content") or {},
+                target_duration_ms=target_ms,
+                target_explicit=True,
+                timeline_end_ms=_timeline_end_ms(state),
+                voiceover_total_ms=_voiceover_total_ms(state),
+                draft_label="candidate",
+            )
+            if inv.get("duration_status") not in ("within_tolerance", "unknown"):
+                issues.append(
+                    {
+                        "severity": "error",
+                        "code": "duration_mismatch",
+                        "check": "候选时长不变量",
+                        "message": (
+                            f"候选草稿实际时长 {inv.get('actual_duration_ms')}ms 与目标 "
+                            f"{inv.get('target_duration_ms')}ms 偏差 "
+                            f"{inv.get('deviation_ms')}ms(状态 "
+                            f"{inv.get('duration_status')},超过 ±{inv.get('tolerance_ms')}ms)"
+                        ),
+                    }
+                )
+            for detail in inv.get("issues") or []:
+                issues.append(
+                    {
+                        "severity": "error",
+                        "code": "duration_mismatch",
+                        "check": "候选时长不变量",
+                        "message": str(detail),
+                    }
+                )
+            for detail in inv.get("warnings") or []:
+                issues.append(
+                    {
+                        "severity": "warning",
+                        "code": "duration_mismatch",
+                        "check": "候选时长不变量",
+                        "message": str(detail),
+                    }
+                )
+    except Exception:  # noqa: BLE001 — 时长审计异常不阻断候选 QC 主链
+        pass
+
     # ---- 3. timeline 投影校验(沿用 validate_timeline)----
     # 纪律(P1-6 排障修正):投影层的 ffprobe/素材探测问题(如素材文件缺失)
     # 属 preview_issue(**非结构性**)—— 候选自身的结构完整性由第 2 步

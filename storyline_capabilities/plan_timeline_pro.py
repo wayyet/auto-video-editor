@@ -25,9 +25,16 @@ import logging
 from pathlib import Path
 from typing import Any, Optional
 
+from storyline_capabilities.duration_policy import resolve_duration_policy
 from storyline_capabilities.timeline_planner import TimeLine
 
 logger = logging.getLogger(__name__)
+
+
+def _duration_policy_dict(targets: Optional[dict[str, Any]]) -> dict[str, Any]:
+    raw_target = int((targets or {}).get("target_duration_ms") or 0)
+    policy = resolve_duration_policy(raw_target, target_explicit=raw_target > 0)
+    return policy.to_dict()
 
 
 def plan_timeline_pro(
@@ -203,6 +210,19 @@ def plan_timeline_pro(
             "enable_voiceover": bool(tts_res),
             "max_duration_ms": int(targets.get("target_duration_ms") or 0)
             or 35_000,
+            **{
+                k: v
+                for k, v in _duration_policy_dict(targets).items()
+                if k
+                in {
+                    "target_duration_ms",
+                    "tolerance_ms",
+                    "min_acceptable_duration_ms",
+                    "max_acceptable_duration_ms",
+                    "unreachable_policy",
+                    "target_explicit",
+                }
+            },
         },
         # 扩展字段:mapper 不读,联调时方便人查
         "method": timeline["method"],
