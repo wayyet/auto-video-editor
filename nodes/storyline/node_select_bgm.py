@@ -12,9 +12,10 @@
 保证跨多次运行也不会选中与上次相同的曲目;目录为空、或只剩 1 首且恰好是上次
 选中的那首(无法满足不重复要求)时,按既有 stub/error_log 纪律报告明确错误。
 本文件仍沿用 ``select_bgm`` 这个本地别名 —— 调用方式、下游消费的
-``storyline_bgm_selection`` 字段契约都不变;下方聚合的 ``user_request`` /
-``groups`` / ``narration_text`` / ``lang`` 不再参与选曲决策,只是按兼容形态
-继续传入(新实现会原样忽略)。
+``storyline_bgm_selection`` 字段契约都不变。第19期 BGM 重构起,下方聚合的
+``user_request`` 与 ``narration_text`` 参与分层主题评分(显式要求 > 旁白软信号,
+christmas/winter_solstice/new_year 独立子主题不再折叠为 festival);``groups``
+与 ``lang`` 仍按兼容形态传入并忽略。
 
 输入:
 - ``storyline_groups_artifact`` (JSON 路径,含 ``groups`` 数组)
@@ -117,6 +118,7 @@ def storyline_select_bgm_node(state: WorkflowState) -> dict:
             narration_text=narration_text,
             voiceover_total_ms=voiceover_total_ms,
             lang=resolve_lang(state),
+            thread_id=str(state.get("thread_id") or ""),
         )
     except Exception as e:  # noqa: BLE001
         logger.warning(f"select_bgm capability exception: {e!r}")

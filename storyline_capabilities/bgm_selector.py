@@ -70,6 +70,17 @@ _MOOD_KEYWORDS: dict[str, list[str]] = {
     "winter_solstice": ["冬至", "二十四节气", "winter solstice"],
 }
 
+#: 第19期 BGM 重构:节日独立子主题的内置识别词(不写入可维护关键词表,
+#: 避免与收割动态分类/静态标签契约冲突;仅用于曲名推导与文案子主题识别)。
+_SUBTAG_HINT_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "christmas": (
+        "圣诞", "圣诞节", "圣诞快乐", "平安夜", "christmas", "jingle bell",
+        "merry christmas",
+    ),
+    "winter_solstice": ("冬至", "二十四节气", "winter solstice"),
+    "new_year": ("新年", "元旦", "跨年", "new year", "new year's day"),
+}
+
 #: 收割新增曲名追加到关键词表时使用的分类(不污染既有情绪标签)
 HARVESTED_TAG = "harvested"
 #: 对外展示用的关键词分类中文名(UI 维护关键词表)
@@ -104,8 +115,9 @@ _REPO_ROOT = Path(__file__).resolve().parent.parent
 TAG_SLUG_RE = re.compile(r"^[a-z][a-z0-9_]{0,31}$")
 
 #: 展示 tag -> 选曲器可识别的 mood/tag(第18期 D7/R9)。
-#: 主题子分类关键词命中后,``_match_mood_tags`` 会归一化到这里的受支持 mood;
-#: 未在映射表中的动态 tag 仅作为 UI 展示分类,不假装参与选曲打分。
+#: 第19期:``_match_mood_tags`` 同时保留原始 tag 并追加映射 tag(如
+#: christmas → christmas + festival),不再完全折叠子主题;未在映射表中的
+#: 动态 tag 仅作为 UI 展示分类,不假装参与选曲打分。
 TAG_MATCH_TAGS: dict[str, str] = {
     "christmas": "festival",
     "new_year": "festival",
@@ -116,6 +128,21 @@ TAG_MATCH_TAGS: dict[str, str] = {
     "rock": "energetic",
 }
 SUPPORTED_MOOD_TAGS: frozenset[str] = frozenset(_MOOD_KEYWORDS.keys())
+
+#: 第19期 BGM 主题分层评分:festival 为主类,以下为独立子主题(映射时保留原标签)
+FESTIVAL_TAG = "festival"
+FESTIVAL_SUBTAGS: tuple[str, ...] = ("christmas", "winter_solstice", "new_year")
+GENERIC_MOOD_TAGS: frozenset[str] = frozenset(
+    tag for tag in SUPPORTED_MOOD_TAGS if tag != FESTIVAL_TAG and tag not in FESTIVAL_SUBTAGS
+)
+
+#: 分层评分权重:用户显式指定曲目 > 显式节日子主题 > 旁白子主题 > 通用情绪 > 通用节日主类
+THEME_SCORE_EXPLICIT_TRACK = 1000
+THEME_SCORE_EXPLICIT_SUBTAG = 200
+THEME_SCORE_SOFT_SUBTAG = 40
+THEME_SCORE_MOOD_OVERLAP = 10
+THEME_SCORE_FESTIVAL_CLASS = 1
+THEME_SCORE_HARVESTED_NAME = 2
 
 
 def default_keyword_table_path() -> Path:
@@ -547,12 +574,23 @@ def keyword_table_for_ui(
 
 
 def derive_mood_tags(text: str) -> list[str]:
-    """按内置关键词表顺序从曲名/文案推导 mood 标签(去重、稳定顺序)。"""
+    """按内置关键词表顺序从曲名/文案推导 mood 标签(去重、稳定顺序)。
+
+    第19期:额外追加独立节日子主题(christmas/new_year 等)标签,不折叠为
+    festival;已有标签顺序保持不变(既有标签前缀稳定)。
+    """
     if not text:
         return []
     lowered = str(text).lower()
     out: list[str] = []
     for tag, kws in _MOOD_KEYWORDS.items():
+        for kw in kws:
+            if kw and kw.lower() in lowered:
+                out.append(tag)
+                break
+    for tag, kws in _SUBTAG_HINT_KEYWORDS.items():
+        if tag in out:
+            continue
         for kw in kws:
             if kw and kw.lower() in lowered:
                 out.append(tag)
@@ -564,8 +602,11 @@ def _match_mood_tags(text: str) -> set[str]:
     """从 user_request / script narration 文本里抽出 mood tag(含维护表追加项)。
 
     第18期 D7/R9:动态展示分类(如 ``christmas``)命中后按 ``TAG_MATCH_TAGS``
-    归一到选曲器支持的 mood(如 ``festival``);未映射的动态 tag 保持原样,
-    仅作为展示分类,不会与曲目 mood 相交得分。
+    归一到选曲器支持的 mood(如 ``festival``)。
+
+    第19期 BGM 重构:保留原始标签的同时再追加映射标签 —— 例如 ``christmas``
+    同时产出 ``christmas``(子主题)与 ``festival``(主类),分层评分才能区分
+    「明确的圣诞主题」与「泛节日氛围」,不再完全折叠。
     """
     if not text:
         return set()
@@ -576,9 +617,130 @@ def _match_mood_tags(text: str) -> set[str]:
             continue
         for kw in kws:
             if kw and kw.lower() in lowered:
+                mapped = TAG_MATCH_TAGS.get(tag, tag)
+                if tag in _SUBTAG_HINT_KEYWORDS:
+                    # 节日子主题:保留原标签 + 追加主类映射(如 christmas + festival)
+                    out.add(tag)
+                    out.add(mapped)
+                else:
+                    out.add(mapped)
+                break
+    # 维护关键词表尚未收录该子主题词时,内置识别词兜底(保证全新环境也能识别)
+    for tag, kws in _SUBTAG_HINT_KEYWORDS.items():
+        if tag in out and TAG_MATCH_TAGS.get(tag, tag) in out:
+            continue
+        for kw in kws:
+            if kw and kw.lower() in lowered:
+                out.add(tag)
                 out.add(TAG_MATCH_TAGS.get(tag, tag))
                 break
     return out
+
+
+def festival_subtags_of(tags: Iterable[str]) -> set[str]:
+    """从 tag 集合中取出节日子主题标签(不含 festival 主类)。"""
+    allowed = set(FESTIVAL_SUBTAGS)
+    return {str(tag) for tag in tags if str(tag) in allowed}
+
+
+_TRACK_QUOTE_PAIRS: tuple[tuple[str, str], ...] = (
+    ("《", "》"), ("“", "”"), ("「", "」"), ('"', '"'), ("'", "'"),
+)
+
+
+def _matched_track_token_len(token: str, text: str) -> int:
+    """曲名 token 在用户要求中的匹配长度;2 字短名须带引号/书名号避免误命中通用词。"""
+    if not token or token not in text:
+        return 0
+    if len(token) >= 3:
+        return len(token)
+    for left, right in _TRACK_QUOTE_PAIRS:
+        if f"{left}{token}{right}" in text:
+            return len(token)
+    return 0
+
+
+def find_explicit_track_files(
+    candidates: Iterable[dict[str, Any]], user_request: str
+) -> set[str]:
+    """在 ``user_request`` 中查找用户明确指定的曲目(返回 file_name 集合)。
+
+    仅当曲名/文件名去前缀后的曲名/music_id 原样出现在用户要求里才命中;
+    多条命中时取最长匹配 token,避免短曲名误伤更精确的指定。
+    """
+    text = str(user_request or "").strip().lower()
+    if not text:
+        return set()
+    matched_lengths: dict[str, int] = {}
+    for cand in candidates:
+        if not isinstance(cand, dict):
+            continue
+        file_name = str(cand.get("file_name") or "")
+        if not file_name:
+            continue
+        tokens: set[str] = set()
+        music_name = str(cand.get("music_name") or "").strip().lower()
+        if len(music_name) >= 2:
+            tokens.add(music_name)
+        stem = Path(file_name).stem.lower()
+        if len(stem) >= 2:
+            tokens.add(stem)
+            tail = stem.split("_", 1)[1] if "_" in stem else ""
+            if len(tail) >= 2:
+                tokens.add(tail)
+        matched = max((_matched_track_token_len(t, text) for t in tokens), default=0)
+        music_id = str(cand.get("music_id") or cand.get("bgm_id") or "").strip().lower()
+        if len(music_id) >= 6 and music_id in text:
+            matched = max(matched, len(music_id))
+        if matched > 0:
+            matched_lengths[file_name] = matched
+    if not matched_lengths:
+        return set()
+    best = max(matched_lengths.values())
+    return {name for name, length in matched_lengths.items() if length == best}
+
+
+def score_library_entry_for_theme(
+    entry: dict[str, Any],
+    *,
+    all_tags: set[str],
+    explicit_subtags: set[str],
+    explicit_track: bool = False,
+    text: str = "",
+) -> dict[str, Any]:
+    """第19期 BGM 分层评分:返回总分与可审计的拆分字段(不是黑盒整数)。"""
+    entry_moods = {str(m) for m in (entry.get("mood") or []) if str(m)}
+    all_subtags = festival_subtags_of(all_tags)
+    exact_hits = sorted(explicit_subtags & entry_moods)
+    soft_hits = sorted((all_subtags - explicit_subtags) & entry_moods)
+    mood_hits = sorted((all_tags & GENERIC_MOOD_TAGS) & entry_moods)
+    festival_class = bool(FESTIVAL_TAG in all_tags and FESTIVAL_TAG in entry_moods)
+    harvested = 0
+    if text:
+        lowered = text.lower()
+        name = str(entry.get("music_name") or entry.get("name") or "").lower()
+        for kw in load_keyword_table().get(HARVESTED_TAG, []):
+            if kw and kw.lower() in lowered and kw.lower() in name:
+                harvested += 1
+    score = (
+        (THEME_SCORE_EXPLICIT_TRACK if explicit_track else 0)
+        + THEME_SCORE_EXPLICIT_SUBTAG * len(exact_hits)
+        + THEME_SCORE_SOFT_SUBTAG * len(soft_hits)
+        + THEME_SCORE_MOOD_OVERLAP * len(mood_hits)
+        + (THEME_SCORE_FESTIVAL_CLASS if festival_class else 0)
+        + THEME_SCORE_HARVESTED_NAME * harvested
+    )
+    return {
+        "score": score,
+        "explicit_track": bool(explicit_track),
+        "theme_exact": len(exact_hits),
+        "theme_exact_tags": exact_hits,
+        "soft_theme": len(soft_hits),
+        "soft_theme_tags": soft_hits,
+        "mood_overlap": mood_hits,
+        "generic_festival": festival_class,
+        "harvested": harvested,
+    }
 
 
 def _score_library_entry(
@@ -887,16 +1049,27 @@ def _select_fallback(
 
 __all__ = [
     "DEFAULT_KEYWORD_TABLE_RELPATH",
+    "FESTIVAL_SUBTAGS",
+    "FESTIVAL_TAG",
+    "GENERIC_MOOD_TAGS",
     "HARVESTED_TAG",
     "KEYWORD_TABLE_ENV",
     "MOOD_TAG_LABELS",
     "SUPPORTED_MOOD_TAGS",
     "TAG_MATCH_TAGS",
     "TAG_SLUG_RE",
+    "THEME_SCORE_EXPLICIT_SUBTAG",
+    "THEME_SCORE_EXPLICIT_TRACK",
+    "THEME_SCORE_FESTIVAL_CLASS",
+    "THEME_SCORE_HARVESTED_NAME",
+    "THEME_SCORE_MOOD_OVERLAP",
+    "THEME_SCORE_SOFT_SUBTAG",
     "append_harvested_keywords",
     "compute_beats_ms",
     "default_keyword_table_path",
     "derive_mood_tags",
+    "festival_subtags_of",
+    "find_explicit_track_files",
     "is_valid_tag_slug",
     "keyword_key",
     "keyword_table_for_ui",
@@ -906,4 +1079,5 @@ __all__ = [
     "merge_harvest_keywords",
     "rank_candidates",
     "rank_candidates_with_llm",
+    "score_library_entry_for_theme",
 ]

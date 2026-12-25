@@ -30,17 +30,31 @@ import datetime
 import json
 import logging
 import random
+import threading
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Optional
 
 from storyline_capabilities.bgm_selector import (
+    FESTIVAL_SUBTAGS,
+    _atomic_write_json,
     _match_mood_tags,
-    _score_library_entry,
     compute_beats_ms,
     derive_mood_tags,
+    festival_subtags_of,
+    find_explicit_track_files,
+    score_library_entry_for_theme,
 )
 
 logger = logging.getLogger(__name__)
+
+#: 第19期 BGM 选曲策略版本与审计上限(产物/历史均稳定可追溯)
+SELECTION_POLICY = "theme_hierarchy_v1"
+SELECTION_HISTORY_LIMIT = 20
+SCORE_BREAKDOWN_TOP_N = 10
+
+#: 进程内线程互斥(RLock);跨进程由同目录 <state>.lock 文件锁串联
+_SELECTION_LOCAL_LOCK = threading.RLock()
 
 #: 认可的背景音乐音频后缀(与 scripts/backup_bgm_audio.py 收割产物一致,留出扩展余量)
 AUDIO_EXTENSIONS: tuple[str, ...] = (".mp3", ".wav", ".m4a", ".flac", ".aac")
@@ -178,39 +192,126 @@ def scan_bgm_directory(bgms_dir: Optional[Path] = None) -> list[dict[str, Any]]:
     return candidates
 
 
-def _read_last_selection(state_path: Path) -> Optional[str]:
-    """读取上一次选择记录(按 file_name 匹配);文件不存在/解析失败按"无记录"处理。"""
+def _read_state(state_path: Path) -> dict[str, Any]:
+    """读取选曲状态文档;文件不存在/解析失败/非对象按空文档处理(不抛异常)。"""
     if not state_path.is_file():
-        return None
+        return {}
     try:
         obj = json.loads(state_path.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
-        return None
-    if not isinstance(obj, dict):
-        return None
-    v = obj.get("last_file_name")
+        return {}
+    return obj if isinstance(obj, dict) else {}
+
+
+def _read_last_selection(state_path: Path) -> Optional[str]:
+    """读取上一次选择记录(按 file_name 匹配);文件不存在/解析失败按"无记录"处理。"""
+    v = _read_state(state_path).get("last_file_name")
     return str(v) if v else None
 
 
-def _write_last_selection(state_path: Path, file_name: str, bgm_id: str) -> None:
-    """落盘本次选择,供下一次运行读取防重复;写失败只记日志,不中断选曲流程。"""
-    try:
-        state_path.parent.mkdir(parents=True, exist_ok=True)
-        state_path.write_text(
-            json.dumps(
-                {
-                    "last_file_name": file_name,
-                    "last_bgm_id": bgm_id,
-                    "selected_at": datetime.datetime.now(
-                        datetime.timezone.utc
-                    ).isoformat(),
-                },
-                ensure_ascii=False,
-            ),
-            encoding="utf-8",
+def _read_selection_history(state_path: Path) -> list[dict[str, Any]]:
+    """读取最近选择历史(旧单槽状态自动视为一条历史);只读用于审计/测试。"""
+    raw = _read_state(state_path)
+    history = raw.get("history")
+    out = [h for h in history if isinstance(h, dict)] if isinstance(history, list) else []
+    last_name = str(raw.get("last_file_name") or "")
+    if not out and last_name:
+        out.append(
+            {
+                "file_name": last_name,
+                "music_id": str(raw.get("last_bgm_id") or ""),
+                "selected_at": str(raw.get("selected_at") or ""),
+                "thread_id": "",
+                "requested_theme_tags": [],
+                "selected_theme_tags": [],
+            }
         )
-    except OSError as e:
+    return out
+
+
+def _write_last_selection(
+    state_path: Path,
+    file_name: str,
+    bgm_id: str,
+    *,
+    thread_id: str = "",
+    requested_theme_tags: Optional[list[str]] = None,
+    selected_theme_tags: Optional[list[str]] = None,
+) -> None:
+    """原子落盘本次选择并追加历史(第19期:tmp+fsync+os.replace,失败只记日志)。
+
+    顶层保留 ``last_file_name`` / ``last_bgm_id`` / ``selected_at`` 兼容旧读取方;
+    ``history`` 保留最近 ``SELECTION_HISTORY_LIMIT`` 条(time/thread/music/theme)。
+    """
+    try:
+        existing = _read_state(state_path)
+        history = [
+            h
+            for h in (existing.get("history") if isinstance(existing.get("history"), list) else [])
+            if isinstance(h, dict)
+        ]
+        legacy_name = str(existing.get("last_file_name") or "")
+        if not history and legacy_name:
+            history.append(
+                {
+                    "file_name": legacy_name,
+                    "music_id": str(existing.get("last_bgm_id") or ""),
+                    "selected_at": str(existing.get("selected_at") or ""),
+                    "thread_id": "",
+                    "requested_theme_tags": [],
+                    "selected_theme_tags": [],
+                }
+            )
+        selected_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        history.append(
+            {
+                "file_name": file_name,
+                "music_id": bgm_id,
+                "selected_at": selected_at,
+                "thread_id": str(thread_id or ""),
+                "requested_theme_tags": list(requested_theme_tags or []),
+                "selected_theme_tags": list(selected_theme_tags or []),
+            }
+        )
+        _atomic_write_json(
+            state_path,
+            {
+                "last_file_name": file_name,
+                "last_bgm_id": bgm_id,
+                "selected_at": selected_at,
+                "history": history[-SELECTION_HISTORY_LIMIT:],
+            },
+        )
+    except Exception as e:  # noqa: BLE001 - 写失败不中断选曲流程
         logger.warning("bgm_directory_rotation: 写入上一次选择记录失败: %r", e)
+
+
+@contextmanager
+def _selection_lock(state_path: Path, *, lock_timeout: float = 10.0):
+    """读-选-写临界区:进程内 RLock + 跨进程文件锁;获取失败 fail-soft 仅告警。"""
+    with _SELECTION_LOCAL_LOCK:
+        lock = None
+        try:
+            from jy_common.jianying_bgm_harvest import InterProcessLock
+
+            lock_path = state_path.with_name(state_path.name + ".lock")
+            lock = InterProcessLock(
+                lock_path, owner="bgm_selection", timeout=lock_timeout
+            )
+            lock.acquire()
+        except Exception as exc:  # noqa: BLE001 - 锁失败降级不中断选曲
+            logger.warning(
+                "bgm_directory_rotation: 获取选曲状态锁失败(降级为无锁): %r", exc
+            )
+            lock = None
+        try:
+            yield lock is not None
+        finally:
+            if lock is not None:
+                try:
+                    lock.release()
+                except Exception:  # noqa: BLE001
+                    pass
 
 
 def _error_result(reason: str, voiceover_total_ms: int) -> dict[str, Any]:
@@ -238,14 +339,20 @@ def select_bgm_by_directory_rotation(
     voiceover_total_ms: int = 0,
     user_request: str = "",
     narration_text: str = "",
+    thread_id: str = "",
     **_compat_kwargs: Any,
 ) -> dict[str, Any]:
-    """node④ storyline_select_bgm 的选曲实现:目录扫描 + 主题优先 + 跨运行防重复。
+    """node④ storyline_select_bgm 的选曲实现:目录扫描 + 分层主题评分 + 跨运行防重复。
 
-    2026-12-22 冬至主题修复:先按 ``user_request`` + ``narration_text`` 抽取
-    mood 标签(``bgm_selector`` 关键词表,含 festival/winter_solstice),在候选
-    中优先取最高分的主题匹配池,再在池内做"排除上次选择 + 随机";无任何主题
-    命中时保持原"全目录排除上次后随机"行为(向后兼容)。
+    第19期 BGM 重构(console-1813e48d3ed9):区分用户 ``user_request`` 的显式
+    主题要求与 ``narration_text`` 的旁白软信号,节日子主题(christmas /
+    winter_solstice / new_year)独立于 festival 主类参与分层评分:
+      用户明确指定曲目 > 显式节日子主题 > 旁白子主题(高权重不硬过滤)
+      > 通用情绪标签 > 通用 festival 主类。
+    池内仍"排除上次选择 + 随机";无同主题曲时明确降级到通用节日/情绪池并记录
+    ``fallback_reason``;结果携带评分拆分、候选计数、主题标签等可审计字段。
+    状态落盘改为原子写 + 最近历史(含 thread_id/时间/主题标签),读选取写全程持
+    进程内 + 跨进程文件锁,避免并发任务选到同一首。
 
     Args:
         bgms_dir: 背景音乐素材目录;None 时用 ``DEFAULT_BGMS_DIR``
@@ -255,7 +362,8 @@ def select_bgm_by_directory_rotation(
         rng: 注入的随机数生成器(单测用);None 时用全局 ``random`` 模块。
         voiceover_total_ms: 透传字段,不参与选曲,仅为保持
             ``storyline_bgm_selection.voiceover_total_ms`` 输出契约不变。
-        user_request / narration_text: 主题文本(供节日/情绪标签匹配)。
+        user_request / narration_text: 主题文本(显式要求 / 旁白软信号)。
+        thread_id: 可选线程标识,仅写入选择历史供审计,不参与选曲。
 
     Returns:
         与 ``storyline_bgm_selection`` 既有字段契约兼容的 dict;任何情况都返回
@@ -276,59 +384,154 @@ def select_bgm_by_directory_rotation(
     if not candidates:
         return _error_result(f"目录中没有可用背景音乐文件: {d}", vo_total)
 
-    theme_text = f"{user_request or ''}\n{narration_text or ''}".strip()
-    matched_moods = _match_mood_tags(theme_text)
-    pool = candidates
-    theme_note = ""
-    if matched_moods:
-        scored = [
-            (_score_library_entry(c, matched_moods, theme_text), c)
-            for c in candidates
-        ]
-        best_score = max(s for s, _c in scored)
-        if best_score > 0:
-            pool = [c for s, c in scored if s == best_score]
-            theme_note = (
-                f"主题匹配 {','.join(sorted(matched_moods))} 命中{len(pool)}首"
-                f"(最高分{best_score}),"
-            )
+    request_text = str(user_request or "")
+    narration = str(narration_text or "")
+    theme_text = f"{request_text}\n{narration}".strip()
+    all_tags = _match_mood_tags(theme_text)
+    request_tags = _match_mood_tags(request_text) if request_text.strip() else set()
+    explicit_subtags = festival_subtags_of(request_tags)
+    soft_subtags = festival_subtags_of(all_tags) - explicit_subtags
+    explicit_track_files = find_explicit_track_files(candidates, request_text)
 
-    last_file_name = _read_last_selection(state_path)
-    remaining = [c for c in pool if c["file_name"] != last_file_name]
-    theme_fallback = False
-    if not remaining and pool is not candidates:
-        # 主题池里唯一候选恰好是上次选择 → 回退全目录剩余,优先保证不重复
-        remaining = [c for c in candidates if c["file_name"] != last_file_name]
-        theme_fallback = bool(remaining)
+    scored: list[dict[str, Any]] = []
+    for cand in candidates:
+        breakdown = score_library_entry_for_theme(
+            cand,
+            all_tags=all_tags,
+            explicit_subtags=explicit_subtags,
+            explicit_track=cand["file_name"] in explicit_track_files,
+            text=theme_text,
+        )
+        scored.append(
+            {"score": breakdown["score"], "breakdown": breakdown, "candidate": cand}
+        )
+    best_score = max((row["score"] for row in scored), default=0)
 
-    if not remaining:
-        if len(candidates) == 1:
-            reason = (
-                f"目录中只有 1 首可用背景音乐({candidates[0]['file_name']}),"
-                "与上一次选择相同,无法满足“不能与上一次选择相同”的要求;"
-                "请向目录中添加至少 1 首新的背景音乐文件后重试"
-            )
+    def _rows_for(predicate) -> list[dict[str, Any]]:
+        return [row for row in scored if predicate(row["breakdown"])]
+
+    def _top_of(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if not rows:
+            return []
+        top = max(row["score"] for row in rows)
+        return [row for row in rows if row["score"] == top]
+
+    theme_source: Optional[str] = None
+    fallback_reason: Optional[str] = None
+    pool_rows: list[dict[str, Any]] = scored
+
+    if explicit_track_files:
+        rows = _rows_for(lambda b: bool(b["explicit_track"]))
+        if rows:
+            pool_rows = rows
+            theme_source = "explicit_track"
+    if theme_source is None and explicit_subtags:
+        theme_source = "explicit_request"
+        rows = _rows_for(lambda b: b["theme_exact"] > 0)
+        if rows:
+            pool_rows = rows
         else:
-            reason = (
-                f"排除上一次选择({last_file_name})后没有剩余可用背景音乐,"
-                "无法满足不重复要求"
-            )
-        return _error_result(reason, vo_total)
+            # 明确子主题但曲库没有同主题曲:记录原因并明确降级
+            fallback_reason = "no_candidate_for_requested_theme"
+            festival_rows = _rows_for(lambda b: bool(b["generic_festival"]))
+            if festival_rows:
+                pool_rows = _top_of(festival_rows)
+                theme_source = "fallback_festival_class"
+            else:
+                theme_source = "fallback_general"
+                pool_rows = _top_of(scored) if best_score > 0 else scored
+    elif theme_source is None and soft_subtags:
+        # 仅旁白出现节日子主题:高权重优先,但不做硬过滤
+        theme_source = "narrative_soft"
+        pool_rows = _top_of(scored) if best_score > 0 else scored
+    elif theme_source is None:
+        if best_score > 0:
+            pool_rows = _top_of(scored)
+            if all_tags:
+                theme_source = "generic_theme"
+        elif all_tags:
+            fallback_reason = "no_candidate_matched_theme_tags"
+            pool_rows = scored
 
-    chosen = picker.choice(remaining)
+    top_score = max((row["score"] for row in pool_rows), default=0)
+    pool_candidates = [row["candidate"] for row in pool_rows]
+    requested_theme_tags = sorted(explicit_subtags or soft_subtags)
 
-    duration_ms = int(chosen.get("duration_ms") or 0)
-    beats = (
-        compute_beats_ms(duration_ms=duration_ms, beat_period_ms=1000)
-        if duration_ms > 0
-        else []
-    )
+    with _selection_lock(state_path):
+        last_file_name = _read_last_selection(state_path)
+        excluded_previous = bool(
+            last_file_name
+            and any(c["file_name"] == last_file_name for c in pool_candidates)
+        )
+        remaining = [c for c in pool_candidates if c["file_name"] != last_file_name]
+        theme_fallback = False
+        if not remaining and len(pool_candidates) < len(candidates):
+            # 主题池唯一候选恰好是上次选择 → 回退全目录剩余,优先保证不重复
+            remaining = [c for c in candidates if c["file_name"] != last_file_name]
+            theme_fallback = bool(remaining)
+            if theme_fallback and fallback_reason is None:
+                fallback_reason = "theme_pool_exhausted_by_last_selection"
 
-    _write_last_selection(state_path, chosen["file_name"], chosen["bgm_id"])
+        if not remaining:
+            if len(candidates) == 1:
+                reason = (
+                    f"目录中只有 1 首可用背景音乐({candidates[0]['file_name']}),"
+                    "与上一次选择相同,无法满足“不能与上一次选择相同”的要求;"
+                    "请向目录中添加至少 1 首新的背景音乐文件后重试"
+                )
+            else:
+                reason = (
+                    f"排除上一次选择({last_file_name})后没有剩余可用背景音乐,"
+                    "无法满足不重复要求"
+                )
+            return _error_result(reason, vo_total)
+
+        chosen = picker.choice(remaining)
+        chosen_moods = {str(m) for m in (chosen.get("mood") or []) if str(m)}
+        selected_theme_tags = sorted(chosen_moods & set(FESTIVAL_SUBTAGS))
+
+        duration_ms = int(chosen.get("duration_ms") or 0)
+        beats = (
+            compute_beats_ms(duration_ms=duration_ms, beat_period_ms=1000)
+            if duration_ms > 0
+            else []
+        )
+
+        _write_last_selection(
+            state_path,
+            chosen["file_name"],
+            chosen["bgm_id"],
+            thread_id=thread_id,
+            requested_theme_tags=requested_theme_tags,
+            selected_theme_tags=selected_theme_tags,
+        )
+
+    theme_note = ""
+    if all_tags:
+        theme_note = (
+            f"主题匹配 {','.join(sorted(all_tags))} 命中{len(pool_candidates)}首"
+            f"(最高分{top_score}),"
+        )
+    top_breakdown_rows = sorted(
+        scored, key=lambda row: (-row["score"], row["candidate"]["file_name"])
+    )[:SCORE_BREAKDOWN_TOP_N]
+    score_breakdown = {
+        row["candidate"]["file_name"]: {
+            "explicit_track": row["breakdown"]["explicit_track"],
+            "theme_exact": row["breakdown"]["theme_exact"],
+            "soft_theme": row["breakdown"]["soft_theme"],
+            "mood_overlap": list(row["breakdown"]["mood_overlap"]),
+            "generic_festival": row["breakdown"]["generic_festival"],
+            "harvested": row["breakdown"]["harvested"],
+            "score": row["score"],
+        }
+        for row in top_breakdown_rows
+    }
 
     result: dict[str, Any] = {
         "bgm_ref": chosen["bgm_id"],
         "bgm_path": chosen["path"],
+        "bgm_file": chosen["file_name"],
         "beats": beats,
         "duration_ms": duration_ms,
         "tempo": chosen.get("tempo") or "unknown",
@@ -338,6 +541,7 @@ def select_bgm_by_directory_rotation(
             f"{theme_note}"
             f"排除上次选择后{len(remaining)}首可选"
             + (",主题池仅剩上次选择已回退全目录" if theme_fallback else "")
+            + (f",主题回退:{fallback_reason}" if fallback_reason else "")
             + ")"
         ),
         "method": "directory_rotation",
@@ -347,6 +551,17 @@ def select_bgm_by_directory_rotation(
         "selection_source": "directory_rotation",
         "music_id": chosen["bgm_id"],
         "music_name": chosen.get("music_name") or chosen["file_name"],
+        "selection_policy": SELECTION_POLICY,
+        "theme_source": theme_source,
+        "requested_theme_tags": requested_theme_tags,
+        "matched_moods": sorted(all_tags),
+        "selected_theme_tags": selected_theme_tags,
+        "candidate_count": len(candidates),
+        "top_score": int(top_score),
+        "top_pool_count": len(pool_candidates),
+        "excluded_previous": excluded_previous,
+        "fallback_reason": fallback_reason,
+        "score_breakdown": score_breakdown,
     }
     if chosen.get("category_name"):
         result["category_name"] = chosen["category_name"]

@@ -982,6 +982,42 @@ def text_animation_resources_available(
     return False
 
 
+def text_flower_resource_summary(
+    cache_root: str | os.PathLike[str] | None = None,
+) -> dict[str, Any]:
+    """只读盘点花字资源池(第19期:区分「无可用资源」与「上游未计划」)。
+
+    与 ``nodes._text_flower._pick_flower`` 同口径:只有 ``flower_entry_status``
+    返回 ``ready``(verified + 剪映客户端缓存 + manifest 校验通过)才算可用。
+    """
+    import config as _config
+    from nodes._text_flower import flower_entry_status
+
+    root = cache_root if cache_root is not None else getattr(
+        _config, "JIANYING_ARTIST_EFFECT_CACHE_ROOT", ""
+    )
+    lib_path = (
+        Path(__file__).resolve().parent.parent
+        / "templates"
+        / "text_flower_resource_library.json"
+    )
+    try:
+        raw = json.loads(lib_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"total": 0, "verified": 0, "ready": 0, "available": False}
+    rows = raw.get("flowers") if isinstance(raw, dict) else raw
+    if not isinstance(rows, list):
+        rows = []
+    total = len(rows)
+    verified = sum(1 for r in rows if isinstance(r, dict) and r.get("verified"))
+    ready = sum(
+        1
+        for r in rows
+        if isinstance(r, dict) and flower_entry_status(r, root) == "ready"
+    )
+    return {"total": total, "verified": verified, "ready": ready, "available": ready > 0}
+
+
 def resolve_required_features(state: dict[str, Any]) -> dict[str, bool]:
     """解析本次运行的必需功能集:显式声明覆盖推导默认,键之外忽略。"""
     resolved = default_required_features()
@@ -1772,19 +1808,22 @@ def build_qa_categories(
             flower_deg_count = sum(
                 len(st["flower_degradations"]) for _l, st, _f in td_states
             )
-            categories["text_flower"]["counts"] = {
+            flower_counts = categories["text_flower"]["counts"] = {
                 "planned_flowers": planned_flowers,
                 "planned_subtitles": total_subs,
                 "flowers_applied": applied_flowers,
                 "degraded": flower_deg_count,
                 "source": "sdk_compile",
                 "flower_enabled": flower_enabled,
+                "flower_state": "planned" if planned_flowers > 0 else None,
             }
             if total_subs == 0:
+                flower_counts["flower_state"] = "no_subtitles"
                 if _status_of("text_flower") == CAT_PASSED:
                     categories["text_flower"]["status"] = CAT_NOT_APPLICABLE
                     categories["text_flower"]["note"] = "spec 无字幕计划"
             elif not flower_enabled and planned_flowers == 0:
+                flower_counts["flower_state"] = "disabled"
                 if _status_of("text_flower") == CAT_PASSED:
                     categories["text_flower"]["status"] = CAT_NOT_APPLICABLE
                     categories["text_flower"]["note"] = "花字功能关闭"
@@ -1798,21 +1837,42 @@ def build_qa_categories(
                             draft=lang,
                         )
                 if planned_flowers == 0:
+                    # 第19期(方案 C):开关开启但零计划时区分「资源池无可用项」与
+                    # 「资源可用但上游未计划」——不自动关闭开关伪装成主动关闭。
+                    pool = text_flower_resource_summary()
+                    flower_counts["resource_total"] = int(pool["total"])
+                    flower_counts["resource_verified"] = int(pool["verified"])
+                    flower_counts["resource_ready"] = int(pool["ready"])
+                    no_resource = not pool["available"]
+                    flower_counts["flower_state"] = (
+                        "no_available_resource" if no_resource else "upstream_not_planned"
+                    )
                     if required.get("text_flower"):
                         _append_issue(
                             "text_flower",
                             "字幕花字",
-                            "必需花字但 spec 无任何花字计划(资源不可用或上游跳过)",
+                            "必需花字但 spec 无任何花字计划"
+                            + (
+                                "(花字资源池无可用项: verified/缓存校验未通过)"
+                                if no_resource
+                                else "(花字资源池可用但上游未计划)"
+                            ),
                         )
                     elif flower_enabled:
                         _append_issue(
                             "text_flower",
                             "字幕花字",
-                            "花字开关开启但本轮未选择任何花字资源(无可用项或上游跳过);"
-                            "未判定为流水线已应用",
+                            (
+                                "花字开关开启但资源池无可用项(verified/缓存校验未通过),"
+                                "本轮未选择任何花字资源;未判定为流水线已应用"
+                                if no_resource
+                                else "花字开关开启且存在可用花字资源,但上游未计划花字"
+                                "(spec planned_flowers=0);未判定为流水线已应用"
+                            ),
                             severity=SEV_WARNING,
                         )
                     elif _status_of("text_flower") == CAT_PASSED:
+                        flower_counts["flower_state"] = "disabled"
                         categories["text_flower"]["status"] = CAT_NOT_APPLICABLE
                         categories["text_flower"]["note"] = "花字功能关闭"
                 else:

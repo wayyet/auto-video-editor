@@ -36,6 +36,7 @@ from config import (
 from jy_common.effect_identity import (
     KIND_TEXT_FLOWER,
     identity_key,
+    is_identity_excluded,
     make_identity,
 )
 from jy_common.native_fx import flower_effect_cache_available
@@ -327,7 +328,8 @@ def _pick_flower(
     remaining_ids = {
         id(row)
         for row in rows
-        if id(row) in usable_ids and identity_key(_flower_identity(row)) not in excluded
+        if id(row) in usable_ids
+        and not is_identity_excluded(_flower_identity(row), excluded)
     }
     audit["remaining_ready_count"] = len(remaining_ids)
     if rotation_active and excluded and not remaining_ids:
@@ -372,7 +374,7 @@ def _pick_flower(
             candidate = rows[(start + offset) % len(rows)]
             if id(candidate) not in usable_ids:
                 continue
-            if identity_key(_flower_identity(candidate)) in excluded:
+            if is_identity_excluded(_flower_identity(candidate), excluded):
                 continue
             audit["selected_index"] = (start + offset) % len(rows)
             audit["fallback_offset"] = offset
@@ -413,7 +415,9 @@ def _pick_flower(
         None,
     )
     fixed_usable = fixed_row is not None and id(fixed_row) in usable_ids
-    fixed_excluded = bool(fixed_usable) and fixed_key in excluded
+    fixed_excluded = bool(fixed_usable) and is_identity_excluded(
+        _flower_identity(fixed_row), excluded
+    )
     if fixed_usable and not fixed_excluded:
         audit["selected_index"] = next(
             (i for i, r in enumerate(rows) if identity_key(_flower_identity(r)) == fixed_key),
@@ -446,7 +450,7 @@ def _pick_flower(
     for idx, row in enumerate(rows):
         if id(row) not in usable_ids:
             continue
-        if rotation_active and identity_key(_flower_identity(row)) in excluded:
+        if rotation_active and is_identity_excluded(_flower_identity(row), excluded):
             continue
         audit["selected_index"] = idx
         if rotation_active:

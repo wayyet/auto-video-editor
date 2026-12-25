@@ -439,7 +439,7 @@ foreach ($name in @(
     'AUTO_VIDEO_EDITOR_PREFLIGHT_SKIP_POSTGRES_START',
     'STORYLINE_WEB_TOPIC_ENGINE',# 预热期临时切 bing_html(仅预热子进程,Phase 2 设/删);备份+还原防污染调用方会话
     'STORYLINE_LOGIN_HUMAN_GATE',# 第14期人工登录关卡模式(required/auto_on_fail/off);预热期临时 off(仅预热子进程),防启动即弹浏览器;备份+还原
-    'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS', # 20261121 扩链:ks/bili 准入已过,显式启用(console-1d98fe3a7bec 定案;config 默认仍仅 dy)
+    'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS', # 第19期:唯一解析点统一默认 dy(与 config.py 一致);显式配置才扩展/关闭
     'STORYLINE_ENABLE_WEB_TOPIC_EN', # 英文检索开关(空串在下方规范化→1;smoke 档临时关闭仅预热子进程;备份+还原防污染)
     'ASSEMBLY_QC_GATE_ENABLED'       # Assembly QC 开关(空串在下方规范化→1;smoke 档临时关闭仅预热子进程;备份+还原防污染)
 )) {
@@ -480,6 +480,38 @@ if ($null -eq $rawStorylineWebTopicEngine) {
 # 非空配置值;调用方原值(含空串)由 finally 精确恢复,不做永久删除。
 $env:STORYLINE_WEB_TOPIC_ENGINE = $ResolvedStorylineWebTopicEngine
 Write-Phase ("STORYLINE_WEB_TOPIC_ENGINE: {0} (source={1})" -f $ResolvedStorylineWebTopicEngine, $StorylineWebTopicEngineSource)
+
+# ---------------------------------------------------------------
+# 第19期修复:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 唯一解析点。
+#   事故根因:config.py 默认仅 dy,而本脚本旧默认 dy,ks,bili 且用
+#   `$null -eq` 就地赋默认值;调用方继承环境后,直接启动与生产脚本获得不同
+#   回退链,且启动日志无法区分来源。第19期按分阶段准入统一默认 = dy。
+#   解析规则(与 config.py 默认值一致,不削弱显式配置语义):
+#     未设置            → dy(source=default-unset)
+#     空串 / 纯空白     → ''(source=explicit-empty-disabled,醒目告警)
+#                         显式空串是合法「关闭平台回退」,不得静默改成默认值
+#     合法非空值        → trim 后保留(source=process-environment)
+#   必须在 $envBackup 快照之后、任何子进程创建之前执行。
+# ---------------------------------------------------------------
+$rawStorylineWebTopicMcFallback = [Environment]::GetEnvironmentVariable(
+    'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS',
+    [EnvironmentVariableTarget]::Process
+)
+
+if ($null -eq $rawStorylineWebTopicMcFallback) {
+    $ResolvedStorylineWebTopicMcFallback = 'dy'
+    $StorylineWebTopicMcFallbackSource = 'default-unset'
+} elseif ([string]::IsNullOrWhiteSpace($rawStorylineWebTopicMcFallback)) {
+    $ResolvedStorylineWebTopicMcFallback = ''
+    $StorylineWebTopicMcFallbackSource = 'explicit-empty-disabled'
+    Write-PhaseWarn 'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 原值为空/纯空白:平台回退已显式关闭(平台链仅 xhs,检索失败直接回退 Bing)。调用方环境将在脚本退出时恢复。'
+} else {
+    $ResolvedStorylineWebTopicMcFallback = $rawStorylineWebTopicMcFallback.Trim()
+    $StorylineWebTopicMcFallbackSource = 'process-environment'
+}
+
+$env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS = $ResolvedStorylineWebTopicMcFallback
+Write-Phase ("STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS: {0} (source={1})" -f $ResolvedStorylineWebTopicMcFallback, $StorylineWebTopicMcFallbackSource)
 
 # ---------------------------------------------------------------
 # 2026-12-22 修复:STORYLINE_LOGIN_HUMAN_GATE 唯一解析点。
@@ -615,12 +647,10 @@ if (-not $env:TTS_BACKEND) { $env:TTS_BACKEND = 'jianying' }
 # generate_voiceover 按 provider_name 取 params_schema 让 LLM 推断音色,
 # 取不到块名时 provider 折叠成 "stub",QA 会把配音误判 degraded。
 if (-not $env:STORYLINE_TTS_PROVIDER) { $env:STORYLINE_TTS_PROVIDER = 'jianying' }
-# MC 平台回退链(2026-11-21 console-1d98fe3a7bec 定案):ks/bili 准入已过
-# (源码核查+单测+真机),但"白名单=可配置域,≠生产链已启用"(config.py 注释),
-# 生产链启用须显式配置。默认扩为 dy,ks,bili;调用方显式设过则尊重其值。
-# 注意用 $null -eq 而非 -not:config.py 约定"空串=关闭平台回退"(回 xhs→Bing),
-# 显式空串是合法配置,不得被默认值覆盖。
-if ($null -eq $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS) { $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS = 'dy,ks,bili' }
+# MC 平台回退链(第19期):已在唯一解析点(见上方 STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS)
+# 统一默认值为 dy(与 config.py 一致,分阶段准入)并注入子进程;显式空串保留为
+# 「关闭平台回退」合法操作,不再在此就地覆盖。
+
 # STORYLINE_MODE 显式清除(human 模式已删;防调用方残留值让 config import 即报错)
 Remove-Item Env:STORYLINE_MODE -ErrorAction SilentlyContinue
 $env:THREAD_ID      = $ThreadId
@@ -965,9 +995,12 @@ if ($wtEngine -eq 'mediacrawler' -and $mcGateOff) {
 }
 if ($wtEngine -eq 'mediacrawler') {
     $mcPrimary = if ($env:STORYLINE_WEB_TOPIC_MC_PLATFORM) { $env:STORYLINE_WEB_TOPIC_MC_PLATFORM } else { 'xhs' }
-    $mcFallback = if ($null -ne $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS) { $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS } else { 'dy,ks,bili' }
+    $mcFallback = $ResolvedStorylineWebTopicMcFallback
     $mcHeadless = if ($env:STORYLINE_WEB_TOPIC_MC_HEADLESS) { $env:STORYLINE_WEB_TOPIC_MC_HEADLESS } else { '0' }
-    Write-PhaseOk ("网页话题登录闸门: engine={0}, gate=enabled(mandatory), platform_chain={1}→{2}, headless={3}" -f $wtEngine, $mcPrimary, $mcFallback, $mcHeadless)
+    Write-PhaseOk ("网页话题登录闸门: engine={0}, gate=enabled(mandatory), platform_chain={1}→{2}, fallback_source={3}, headless={4}" -f $wtEngine, $mcPrimary, $mcFallback, $StorylineWebTopicMcFallbackSource, $mcHeadless)
+    if ([string]::IsNullOrEmpty($mcFallback)) {
+        Write-PhaseWarn ("STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 为空:平台回退已关闭,platform_chain 仅 {0}(检索失败将直接回退 Bing)" -f $mcPrimary)
+    }
 }
 
 # ---------------------------------------------------------------
@@ -1230,22 +1263,33 @@ Write-Phase ('=' * 60) 'Magenta'
     #   否则引擎变更后,旧 monitor 进程仍会被误判"配置一致"而复用,继续带着旧
     #   engine 环境服务。默认值与 config.py 保持一致:
     #     mc_login_gate 未设 = true;mc_platform 未设 = xhs;
-    #     mc_fallback_platforms 仅在**未设置**时默认 dy,ks,bili(显式空串 =
-    #     关闭平台回退,是合法配置,必须与未设置区分,不得合并);
+    #     mc_fallback_platforms 与 config.py 默认一致 = dy;唯一解析点已把未设/显式
+    #     空串/外部值统一注入 $ResolvedStorylineWebTopicMcFallback(日志/注入/指纹同口径),
+    #     显式空串 = 关闭平台回退,与默认 dy 在指纹中天然可区分;
     #     login_human_gate 已在上方唯一解析点把未设/空白规范化为 required 并注入,
     #     这里直接复用 $ResolvedStorylineLoginHumanGate(日志/注入/指纹同一口径);
     #     login_gate_platforms 未设/空白 = 完整检索平台链(与 config.py 空值语义一致)。
+    #   第19期:四项检索词配置(字符预算/关键词数/LLM 提炼开关)纳入指纹,避免修改后
+    #     复用仍在旧常量上的 monitor 进程。
     #   注意:STORYLINE_LOGIN_GATE_PLATFORMS / STORYLINE_WEB_TOPIC_MC_PLATFORM
     #   不在 envBackup 名单内(本脚本不注入),这里只读不写,不影响 finally 恢复。
+    $webTopicQueryMaxChars = if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS)) { '120' } else { $env:STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS.Trim() }
+    $webTopicQueryEnMaxChars = if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS)) { '160' } else { $env:STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS.Trim() }
+    $webTopicQueryMaxKeywords = if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS)) { '12' } else { $env:STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS.Trim() }
+    $webTopicQueryLlmRefine = if ($null -eq $env:STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE) { 'true' } elseif ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE)) { 'false' } else { $env:STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE.Trim().ToLowerInvariant() }
     $webTopicRuntimeFingerprint = @(
         "engine=$ResolvedStorylineWebTopicEngine",
         "mc_login_gate=$(if ($null -eq $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE) { 'true' } else { $env:STORYLINE_WEB_TOPIC_MC_LOGIN_GATE.Trim() })",
         "mc_platform=$(if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_MC_PLATFORM)) { 'xhs' } else { $env:STORYLINE_WEB_TOPIC_MC_PLATFORM.Trim() })",
-        "mc_fallback_platforms=$(if ($null -eq $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS) { 'dy,ks,bili' } else { $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS.Trim() })",
+        "mc_fallback_platforms=$ResolvedStorylineWebTopicMcFallback",
         "login_human_gate=$ResolvedStorylineLoginHumanGate",
         "login_gate_platforms=$(if ($null -eq $env:STORYLINE_LOGIN_GATE_PLATFORMS) { '' } else { $env:STORYLINE_LOGIN_GATE_PLATFORMS.Trim() })",
         "enable_web_topic_en=$ResolvedStorylineEnableWebTopicEn",
-        "assembly_qc_gate_enabled=$ResolvedAssemblyQcGateEnabled"
+        "assembly_qc_gate_enabled=$ResolvedAssemblyQcGateEnabled",
+        "web_topic_query_max_chars=$webTopicQueryMaxChars",
+        "web_topic_query_en_max_chars=$webTopicQueryEnMaxChars",
+        "web_topic_query_max_keywords=$webTopicQueryMaxKeywords",
+        "web_topic_query_llm_refine=$webTopicQueryLlmRefine"
     ) -join ';'
     $gateConfigFingerprint = "$gateConfigFingerprint|web_topic=$webTopicRuntimeFingerprint"
     $expectedFp = Get-WebConfigFingerprint -Uri $PostgresUri -LlmBackend $env:CONSOLE_LLM_BACKEND -BindHost $MonitorHost -GateConfig $gateConfigFingerprint

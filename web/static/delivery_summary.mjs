@@ -78,20 +78,70 @@ export function shaNote(sha) {
   return parts.length ? ` [SHA ${parts.join(" / ")}]` : "";
 }
 
-/** QA 类别结果 → 效果落盘行(通过/降级/失败/不适用 聚合;计划 §8 阶段 6 任务 5)。 */
+const QA_KNOWN_STATUSES = new Set(["passed", "degraded", "failed", "not_applicable"]);
+
+/**
+ * QA 类别结果 → 效果落盘行(第19期:质量状态 + 必需性双维度聚合)。
+ *
+ * 规则(与后端 draft_integrity gate 口径一致):
+ * - required=true 且 failed/degraded → 阻断失败,行状态 fail;
+ * - required=false 且 failed/degraded → 非阻断问题,行状态 warn 并列出类别名;
+ * - 旧事件缺 required 字段(无法区分非必需/未知)→ 必需性未知,保守显示 warn,
+ *   不当作通过,也不当作不适用;
+ * - 未知 status 单独计 unknown,不落入 not_applicable。
+ */
 export function deliveryEffectsRow(categories) {
-  let ok = 0, degraded = 0, failed = 0, na = 0;
-  for (const k of Object.keys(categories || {})) {
-    const st = categories[k] && categories[k].status;
-    if (st === "passed") ok += 1;
-    else if (st === "degraded") degraded += 1;
-    else if (st === "failed") failed += 1;
-    else na += 1;
+  let ok = 0, degraded = 0, blockedFailed = 0, nonBlockingFailed = 0, na = 0;
+  let unknownStatus = 0;
+  const blocking = [];
+  const nonBlocking = [];
+  const unknownRequired = [];
+  const entries = categories && typeof categories === "object" ? Object.entries(categories) : [];
+  for (const [key, entry] of entries) {
+    const st = entry && typeof entry === "object" ? entry.status : undefined;
+    if (!QA_KNOWN_STATUSES.has(st)) {
+      unknownStatus += 1;
+      continue;
+    }
+    if (st === "not_applicable") {
+      na += 1;
+      continue;
+    }
+    if (st === "degraded") degraded += 1;
+    const req = entry && typeof entry === "object" ? entry.required : undefined;
+    if (req !== true && req !== false) {
+      unknownRequired.push(key);
+      continue;
+    }
+    if (st === "passed") {
+      ok += 1;
+      continue;
+    }
+    // 走到这里只可能是 failed / degraded
+    if (req) {
+      blockedFailed += 1;
+      blocking.push(key);
+    } else {
+      if (st === "failed") nonBlockingFailed += 1;
+      nonBlocking.push(key);
+    }
   }
-  const total = ok + degraded + failed + na;
+  const total = entries.length;
+  const parts = [
+    `通过 ${ok} / 降级 ${degraded} / 阻断失败 ${blockedFailed} / 非阻断失败 ${nonBlockingFailed} / 不适用 ${na}`,
+  ];
+  if (unknownStatus) parts.push(`未知状态 ${unknownStatus}`);
+  if (unknownRequired.length) parts.push(`必需性未知 ${unknownRequired.length}`);
+  if (blocking.length) parts.push(`阻断类别：${blocking.join("、")}`);
+  if (nonBlocking.length) parts.push(`非阻断问题：${nonBlocking.join("、")}`);
+  if (unknownRequired.length) parts.push(`必需性未知类别：${unknownRequired.join("、")}`);
+  let state = "skip";
+  if (blocking.length) state = "fail";
+  else if (nonBlocking.length || unknownRequired.length || unknownStatus || degraded) state = "warn";
+  else if (ok) state = "ok";
   return {
-    state: failed ? "fail" : degraded ? "warn" : (ok ? "ok" : "skip"),
-    note: total ? `通过 ${ok} / 降级 ${degraded} / 失败 ${failed} / 不适用 ${na}` : "",
+    state,
+    note: total ? parts.join("；") : "",
     issues: [],
   };
 }

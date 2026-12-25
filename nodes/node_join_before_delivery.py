@@ -319,13 +319,19 @@ def _voiceover_digest(summary: Any) -> dict[str, Any]:
 
 
 def _categories_digest(categories: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """categories → 事件载荷摘要(状态+计数;issue 全量走 state/明细列)。"""
+    """categories → 事件载荷摘要(状态+必需性+计数;issue 全量走 state/明细列)。
+
+    第19期:每个类别始终显式输出 ``required`` 布尔值 —— 旧实现只在 True 时写入,
+    消费端无法区分「非必需(false)」与「旧事件未提供(缺失)」,导致 UI 只能把所有
+    failed 一律当作阻断失败。
+    """
     digest: dict[str, dict[str, Any]] = {}
     for key in CATEGORY_KEYS:
         cat = categories.get(key) or {}
-        entry: dict[str, Any] = {"status": cat.get("status")}
-        if cat.get("required"):
-            entry["required"] = True
+        entry: dict[str, Any] = {
+            "status": cat.get("status"),
+            "required": bool(cat.get("required")),
+        }
         if cat.get("counts"):
             entry["counts"] = cat["counts"]
         if cat.get("note"):

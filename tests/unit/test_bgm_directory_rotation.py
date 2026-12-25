@@ -8,6 +8,8 @@
 from __future__ import annotations
 
 import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -390,3 +392,219 @@ def test_select_prefers_winter_solstice_theme_over_non_theme_tracks(tmp_path: Pa
     assert "冬至" in result["music_name"]
     assert "主题匹配" in result["reason"]
     assert "festival" in result["reason"] and "winter_solstice" in result["reason"]
+
+
+# ---------------------------------------------------------------------------
+# 第19期 BGM 重构:分层主题评分 / 审计字段 / 历史 / 并发
+# ---------------------------------------------------------------------------
+def _write_bgm_info(d: Path, entries: list[dict]) -> None:
+    (d / "bgm_info.json").write_text(
+        json.dumps(entries, ensure_ascii=False), encoding="utf-8"
+    )
+
+
+def test_christmas_explicit_theme_beats_winter_solstice_tier(tmp_path: Path) -> None:
+    """明确圣诞主题:圣诞候选优先,冬至曲不能仅靠 festival+warm 与其平级。"""
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_冬至快乐.mp3")
+    _touch_mp3(bgms_dir, "222_圣诞狂欢.mp3")
+    _touch_mp3(bgms_dir, "333_暖心日常.mp3")
+    _write_bgm_info(bgms_dir, [
+        {"name": "冬至快乐", "music_id": "111", "mood": ["warm", "festival", "winter_solstice"],
+         "file_path": "resource/bgms/111_冬至快乐.mp3"},
+        {"name": "圣诞狂欢", "music_id": "222", "mood": ["warm", "festival", "christmas"],
+         "file_path": "resource/bgms/222_圣诞狂欢.mp3"},
+        {"name": "暖心日常", "music_id": "333", "mood": ["warm"],
+         "file_path": "resource/bgms/333_暖心日常.mp3"},
+    ])
+    last_path = tmp_path / "last_selection.json"
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir,
+        last_selection_path=last_path,
+        rng=_FirstChoiceRng(),
+        # 用户明确要求圣诞;旁白顺带提冬至,但显式主题优先级必须更高
+        user_request="视频主题:圣诞节装饰与圣诞老人氛围",
+        narration_text="冬至也快到了,圣诞节一起过",
+    )
+    assert result["stub"] is False
+    assert result["music_id"] == "222"
+    assert result["selection_policy"] == "theme_hierarchy_v1"
+    assert result["theme_source"] == "explicit_request"
+    assert result["requested_theme_tags"] == ["christmas"]
+    assert "christmas" in result["selected_theme_tags"]
+    assert result["top_pool_count"] == 1
+    assert result["fallback_reason"] is None
+    assert result["excluded_previous"] is False
+    assert "christmas" in result["matched_moods"]
+    breakdown = result["score_breakdown"]["222_圣诞狂欢.mp3"]
+    assert breakdown["theme_exact"] == 1
+    assert breakdown["score"] >= 200
+    assert result["candidate_count"] == 3
+
+
+def test_explicit_theme_without_same_theme_track_falls_back_with_reason(
+    tmp_path: Path,
+) -> None:
+    """明确圣诞但曲库没有圣诞曲 → 明确降级到 festival 池并记录 fallback_reason。"""
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_冬至快乐.mp3")
+    _touch_mp3(bgms_dir, "333_暖心日常.mp3")
+    last_path = tmp_path / "last_selection.json"
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir,
+        last_selection_path=last_path,
+        rng=_FirstChoiceRng(),
+        user_request="必须使用圣诞节主题背景音乐",
+    )
+    assert result["stub"] is False
+    assert result["music_id"] == "111"  # festival 兜底池,不是仅 warm 的 333
+    assert result["fallback_reason"] == "no_candidate_for_requested_theme"
+    assert result["theme_source"] == "fallback_festival_class"
+    assert result["requested_theme_tags"] == ["christmas"]
+    assert "主题回退:no_candidate_for_requested_theme" in result["reason"]
+    assert result["selected_theme_tags"] == ["winter_solstice"]
+
+
+def test_generic_festival_request_does_not_force_christmas_subtag(
+    tmp_path: Path,
+) -> None:
+    """通用节日氛围无子主题时:圣诞/冬至同为 festival 候选,不强行只选圣诞。"""
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_冬至快乐.mp3")
+    _touch_mp3(bgms_dir, "222_圣诞狂欢.mp3")
+    last_path = tmp_path / "last_selection.json"
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir,
+        last_selection_path=last_path,
+        rng=_FirstChoiceRng(),
+        user_request="节日氛围日常记录",
+    )
+    assert result["stub"] is False
+    assert result["music_id"] == "111"
+    assert result["theme_source"] == "generic_theme"
+    assert result["requested_theme_tags"] == []
+    assert result["fallback_reason"] is None
+    assert result["top_pool_count"] == 2
+
+
+def test_narration_only_subtag_is_soft_weight_not_hard_filter(tmp_path: Path) -> None:
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_冬至快乐.mp3")
+    _touch_mp3(bgms_dir, "222_圣诞狂欢.mp3")
+    _touch_mp3(bgms_dir, "333_暖心日常.mp3")
+    last_path = tmp_path / "last_selection.json"
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir,
+        last_selection_path=last_path,
+        rng=_FirstChoiceRng(),
+        user_request="做一期冬日生活视频",
+        narration_text="画面是圣诞节街景的温暖日常",
+    )
+    assert result["stub"] is False
+    assert result["music_id"] == "222"
+    assert result["theme_source"] == "narrative_soft"
+    assert result["requested_theme_tags"] == ["christmas"]
+    assert result["fallback_reason"] is None
+    # 软权重:圣诞候选因旁白子主题 +40 胜过 festival 主类 +1,但不硬过滤掉其他候选
+    breakdown = result["score_breakdown"]
+    assert breakdown["222_圣诞狂欢.mp3"]["soft_theme"] == 1
+    assert breakdown["111_冬至快乐.mp3"]["score"] < breakdown["222_圣诞狂欢.mp3"]["score"]
+
+
+def test_explicit_track_name_in_user_request_wins(tmp_path: Path) -> None:
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_冬至快乐.mp3")
+    _touch_mp3(bgms_dir, "222_圣诞狂欢.mp3")
+    _touch_mp3(bgms_dir, "333_暖心宣传.mp3")
+    _write_bgm_info(bgms_dir, [
+        {"name": "冬至快乐", "music_id": "111", "mood": ["festival", "winter_solstice"],
+         "file_path": "resource/bgms/111_冬至快乐.mp3"},
+        {"name": "圣诞狂欢", "music_id": "222", "mood": ["festival", "christmas"],
+         "file_path": "resource/bgms/222_圣诞狂欢.mp3"},
+        {"name": "暖心宣传", "music_id": "333", "mood": ["warm"],
+         "file_path": "resource/bgms/333_暖心宣传.mp3"},
+    ])
+    last_path = tmp_path / "last_selection.json"
+    result = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir,
+        last_selection_path=last_path,
+        rng=_FirstChoiceRng(),
+        user_request="背景音乐用《暖心宣传》,圣诞节主题",
+    )
+    assert result["stub"] is False
+    assert result["music_id"] == "333"
+    assert result["theme_source"] == "explicit_track"
+    assert result["score_breakdown"]["333_暖心宣传.mp3"]["explicit_track"] is True
+    assert result["score_breakdown"]["333_暖心宣传.mp3"]["score"] >= 1000
+
+
+def test_selection_history_records_threads_and_theme_tags(tmp_path: Path) -> None:
+    from storyline_capabilities.bgm_directory_rotation import _read_selection_history
+
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_圣诞快乐.mp3")
+    _touch_mp3(bgms_dir, "222_圣诞狂欢.mp3")
+    last_path = tmp_path / "last_selection.json"
+
+    first = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir,
+        last_selection_path=last_path,
+        rng=_FirstChoiceRng(),
+        user_request="圣诞节主题",
+        thread_id="thread-A",
+    )
+    second = select_bgm_by_directory_rotation(
+        bgms_dir=bgms_dir,
+        last_selection_path=last_path,
+        rng=_FirstChoiceRng(),
+        user_request="圣诞节主题",
+        thread_id="thread-B",
+    )
+    assert first["stub"] is False and second["stub"] is False
+    assert first["music_id"] != second["music_id"]
+    assert second["excluded_previous"] is True
+    assert second["requested_theme_tags"] == ["christmas"]
+    history = _read_selection_history(last_path)
+    assert len(history) == 2
+    assert history[0]["thread_id"] == "thread-A"
+    assert history[0]["file_name"] == first["bgm_file"]
+    assert history[1]["thread_id"] == "thread-B"
+    assert history[1]["file_name"] == second["bgm_file"]
+    assert history[1]["selected_theme_tags"] == ["christmas"]
+    assert history[0]["selected_at"] and history[1]["selected_at"]
+    raw = json.loads(last_path.read_text(encoding="utf-8"))
+    assert raw["last_file_name"] == second["bgm_file"]
+    assert isinstance(raw["history"], list) and len(raw["history"]) == 2
+
+
+def test_concurrent_selections_do_not_pick_same_track(tmp_path: Path) -> None:
+    """两个任务并发读改写同一选择状态:锁保护下不得都选到同一首。"""
+    bgms_dir = tmp_path / "bgms"
+    bgms_dir.mkdir()
+    _touch_mp3(bgms_dir, "111_圣诞快乐.mp3")
+    _touch_mp3(bgms_dir, "222_圣诞狂欢.mp3")
+    _touch_mp3(bgms_dir, "333_圣诞颂歌.mp3")
+    last_path = tmp_path / "last_selection.json"
+    barrier = threading.Barrier(2)
+
+    def worker() -> dict:
+        barrier.wait(timeout=10)
+        return select_bgm_by_directory_rotation(
+            bgms_dir=bgms_dir,
+            last_selection_path=last_path,
+            rng=_FirstChoiceRng(),
+            user_request="圣诞节主题",
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(lambda _i: worker(), range(2)))
+    assert all(r["stub"] is False for r in results)
+    assert len({r["music_id"] for r in results}) == 2
+    raw = json.loads(last_path.read_text(encoding="utf-8"))
+    assert len(raw["history"]) == 2

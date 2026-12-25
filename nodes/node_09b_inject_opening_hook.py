@@ -40,6 +40,7 @@ from jy_common import effect_rotation
 from jy_common.effect_identity import (
     KIND_OPENING_HOOK_EFFECT,
     identity_key,
+    is_identity_excluded,
     make_identity,
 )
 from jy_common.hook_title import (
@@ -250,7 +251,7 @@ def _select_hook_effect(
         audit["selected"] = _hook_identity(chosen)
         return chosen, audit
     remaining = [
-        c for c in available if identity_key(_hook_identity(c)) not in excluded
+        c for c in available if not is_identity_excluded(_hook_identity(c), excluded)
     ]
     audit["remaining_count"] = len(remaining)
     if not remaining:

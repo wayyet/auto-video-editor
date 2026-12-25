@@ -82,6 +82,38 @@ def identity_key(identity: Mapping[str, Any] | None) -> tuple[str, str, str, str
     return (kind, eid, rid, digest)
 
 
+def is_identity_excluded(
+    identity: Mapping[str, Any] | None,
+    excluded_keys: Iterable[tuple[str, str, str, str]] | None,
+) -> bool:
+    """候选身份是否命中轮换排除集(第19期:md5 缺失兼容)。
+
+    剪映最终草稿对视频特效/开场钩子等素材可能不落 ``md5``(``md5_missing=true``),
+    而资源库候选带真实 md5。两侧 ``(kind, effect_id, resource_id)`` 相同时只要
+    任一侧 md5 缺失,仍必须视为同一效果,否则 strict 不复用被 md5 差异绕过,
+    跨任务碰撞即由此产生(console-1813e48d3ed9)。
+    """
+    key = identity_key(identity)
+    if key is None or not excluded_keys:
+        return False
+    keys = excluded_keys if isinstance(excluded_keys, (set, frozenset)) else set(excluded_keys)
+    if key in keys:
+        return True
+    kind, eid, rid, digest = key
+    if (kind, eid, rid, "") in keys:
+        return True
+    if not digest:
+        return any(
+            isinstance(k, (tuple, list))
+            and len(k) >= 3
+            and k[0] == kind
+            and k[1] == eid
+            and k[2] == rid
+            for k in keys
+        )
+    return False
+
+
 def _dedupe_identities(identities: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
     seen: set[tuple[str, str, str, str]] = set()
     out: list[dict[str, Any]] = []
@@ -458,6 +490,7 @@ __all__ = [
     "extract_final_draft_fingerprint",
     "extract_generated_fingerprint",
     "identity_key",
+    "is_identity_excluded",
     "make_identity",
     "merge_fingerprint_patch",
     "merge_identity_sets",

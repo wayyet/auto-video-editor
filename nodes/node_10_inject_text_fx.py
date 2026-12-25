@@ -63,6 +63,7 @@ from jy_common.effect_identity import (
     KIND_TEXT_ANIMATION_OUTRO,
     KIND_TEXT_FLOWER,
     identity_key,
+    is_identity_excluded,
     make_identity,
 )
 from jy_common.job_identity import resolve_job_id
@@ -176,7 +177,7 @@ def _pick_text_animation_pool(
         id(row)
         for row in rows
         if id(row) in usable_ids
-        and identity_key(_animation_identity(row, kind)) not in excluded
+        and not is_identity_excluded(_animation_identity(row, kind), excluded)
     }
     audit["remaining_usable_count"] = len(remaining_ids)
 
@@ -229,7 +230,7 @@ def _pick_text_animation_pool(
             candidate = rows[(start + offset) % len(rows)]
             if id(candidate) not in usable_ids:
                 continue
-            if identity_key(_animation_identity(candidate, kind)) in excluded:
+            if is_identity_excluded(_animation_identity(candidate, kind), excluded):
                 continue
             audit["selected_index"] = (start + offset) % len(rows)
             audit["fallback_offset"] = offset
@@ -261,7 +262,7 @@ def _pick_text_animation_pool(
         if anim is None or not _animation_usable(anim):
             continue
         fixed_candidate = anim
-        fixed_excluded = identity_key(_animation_identity(anim, kind)) in excluded
+        fixed_excluded = is_identity_excluded(_animation_identity(anim, kind), excluded)
         if not fixed_excluded:
             audit["selected_index"] = next(
                 (i for i, r in enumerate(rows) if r.get("name") == anim.get("name")),
@@ -293,7 +294,7 @@ def _pick_text_animation_pool(
             return None, audit
     # fixed 兜底:可用子集按池序第一个(不再无条件回退 rows[0] —— 它可能不可用)
     for idx, row in enumerate(rows):
-        if id(row) in usable_ids and identity_key(_animation_identity(row, kind)) not in excluded:
+        if id(row) in usable_ids and not is_identity_excluded(_animation_identity(row, kind), excluded):
             audit["selected_index"] = idx
             if rotation_active:
                 audit["rotation_status"] = "rotated" if excluded else "previous_unknown"

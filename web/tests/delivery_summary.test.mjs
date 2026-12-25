@@ -57,10 +57,10 @@ test("reduceDeliveryCard:draft 生成/发布/发布失败 三态", () => {
 test("reduceDeliveryCard:QA 三态 + sha 摘要 + 效果落盘行", () => {
   const s = cardState();
   const categories = {
-    subtitles_zh: { status: "passed" },
-    transitions: { status: "failed" },
-    stickers: { status: "degraded" },
-    bgm: { status: "not_applicable" },
+    subtitles_zh: { status: "passed", required: true },
+    transitions: { status: "failed", required: true },
+    stickers: { status: "degraded", required: false },
+    bgm: { status: "not_applicable", required: false },
   };
   let next = reduceDeliveryCard(s, {
     event: "delivery.qa_passed", skipped: false,
@@ -69,9 +69,10 @@ test("reduceDeliveryCard:QA 三态 + sha 摘要 + 效果落盘行", () => {
   });
   assert.equal(next.delivery_qa.state, "ok");
   assert.ok(next.delivery_qa.note.includes("[SHA zh:"));
-  // 效果落盘行 = 类别聚合:1 通过 1 降级 1 失败 1 不适用
+  // 第19期:必需失败 → 阻断失败 fail;并保留类别名
   assert.equal(next.effects.state, "fail");
-  assert.ok(next.effects.note.includes("通过 1 / 降级 1 / 失败 1 / 不适用 1"));
+  assert.ok(next.effects.note.includes("通过 1 / 降级 1 / 阻断失败 1 / 非阻断失败 0 / 不适用 1"));
+  assert.ok(next.effects.note.includes("阻断类别：transitions"));
 
   next = reduceDeliveryCard(next, { event: "delivery.qa_passed", skipped: true });
   assert.equal(next.delivery_qa.state, "skip");
@@ -141,16 +142,70 @@ test("交付快照摘要:QA 报告与导出状态可归约", () => {
 
 test("deliveryEffectsRow 与 shaNote 子构造器", () => {
   const row = deliveryEffectsRow({
-    a: { status: "passed" }, b: { status: "passed" }, c: { status: "degraded" },
+    a: { status: "passed", required: true },
+    b: { status: "passed", required: false },
+    c: { status: "degraded", required: false },
   });
   assert.equal(row.state, "warn");
-  assert.equal(row.note, "通过 2 / 降级 1 / 失败 0 / 不适用 0");
+  assert.equal(
+    row.note,
+    "通过 2 / 降级 1 / 阻断失败 0 / 非阻断失败 0 / 不适用 0；非阻断问题：c",
+  );
   assert.deepEqual(deliveryEffectsRow({}).note, "");
   assert.equal(shaNote(null), "");
   assert.equal(
     shaNote({ zh: { "draft_content.json": "ab".repeat(32) }, en: { "draft_content.json": "cd".repeat(32) } }),
     ` [SHA zh:${"ab".repeat(6)}… / en:${"cd".repeat(6)}…]`,
   );
+});
+
+test("deliveryEffectsRow:非必需失败降级为 warn 并列出类别(不显示阻断失败)", () => {
+  const categories = {
+    subtitles_zh: { status: "passed", required: true },
+    text_flower: { status: "degraded", required: false },
+    effect_rotation: { status: "failed", required: false },
+    stickers: { status: "not_applicable", required: false },
+  };
+  const row = deliveryEffectsRow(categories);
+  assert.equal(row.state, "warn");
+  assert.match(row.note, /通过 1 \/ 降级 1 \/ 阻断失败 0 \/ 非阻断失败 1 \/ 不适用 1/);
+  assert.match(row.note, /非阻断问题：text_flower、effect_rotation/);
+});
+
+test("deliveryEffectsRow:必需类别 degraded 也按阻断失败处理", () => {
+  const row = deliveryEffectsRow({
+    subtitles_zh: { status: "degraded", required: true },
+    bgm: { status: "passed", required: false },
+  });
+  assert.equal(row.state, "fail");
+  assert.match(row.note, /阻断失败 1/);
+  assert.match(row.note, /阻断类别：subtitles_zh/);
+});
+
+test("deliveryEffectsRow:旧事件缺 required 保守显示 warn,不记通过也不记不适用", () => {
+  const row = deliveryEffectsRow({
+    subtitles_zh: { status: "passed" },
+    transitions: { status: "failed" },
+    bgm: { status: "not_applicable" },
+  });
+  assert.equal(row.state, "warn");
+  assert.match(row.note, /通过 0 /);
+  assert.match(row.note, /不适用 1/);
+  assert.match(row.note, /必需性未知 2/);
+  assert.match(row.note, /必需性未知类别：subtitles_zh、transitions/);
+  // 未知必需性不得当成阻断失败
+  assert.match(row.note, /阻断失败 0/);
+});
+
+test("deliveryEffectsRow:未知状态单独计 unknown,不计入不适用", () => {
+  const row = deliveryEffectsRow({
+    a: { status: "passed", required: true },
+    b: { status: "mystery", required: true },
+    c: null,
+  });
+  assert.equal(row.state, "warn");
+  assert.match(row.note, /不适用 0/);
+  assert.match(row.note, /未知状态 2/);
 });
 
 

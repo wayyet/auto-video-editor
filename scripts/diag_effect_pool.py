@@ -32,7 +32,7 @@ from jy_common.effect_identity import (  # noqa: E402
     KIND_VIDEO_EFFECTS,
     ROTATION_KINDS,
     collect_identity_keys,
-    identity_key,
+    is_identity_excluded,
     make_identity,
 )
 from jy_common.hook_title import HOOK_EFFECT_CANDIDATES  # noqa: E402
@@ -114,18 +114,22 @@ def build_report(scope_key: str) -> dict[str, Any]:
     remaining_flower = [
         e
         for e in flower_ready
-        if identity_key(
+        if not is_identity_excluded(
             make_identity(
                 KIND_TEXT_FLOWER, e["effect_id"], e["resource_id"], e["md5"], e["name"]
-            )
+            ),
+            excluded[KIND_TEXT_FLOWER],
         )
-        not in excluded[KIND_TEXT_FLOWER]
     ]
     categories[KIND_TEXT_FLOWER] = {
         "total": len(flower_rows),
         "available": len(flower_ready),
+        "verified_count": sum(1 for r in flower_rows if r.get("verified")),
+        "cache_hit_count": len(flower_ready),
+        "excluded_available": len(flower_ready) - len(remaining_flower),
         "missing": flower_missing,
         "excluded_by_rotation": len(excluded[KIND_TEXT_FLOWER]),
+        "excluded_identities": [list(k) for k in sorted(excluded[KIND_TEXT_FLOWER])],
         "remaining_after_exclusion": len(remaining_flower),
         "remaining_candidates": [e["name"] for e in remaining_flower],
     }
@@ -153,19 +157,23 @@ def build_report(scope_key: str) -> dict[str, Any]:
         remaining = [
             e
             for e in usable
-            if identity_key(
+            if not is_identity_excluded(
                 make_identity(
                     kind_key, e["effect_id"], e["resource_id"], e["md5"], e["name"]
-                )
+                ),
+                excluded[kind_key],
             )
-            not in excluded[kind_key]
         ]
         categories[kind_key] = {
             "total": len(rows),
             "available": len(usable),
+            "verified_count": sum(1 for e in rows if e.get("verified")),
+            "cache_hit_count": len(usable),
+            "excluded_available": len(usable) - len(remaining),
             "missing": [e for e in missing if e["verified"]],
             "unverified_count": sum(1 for e in missing if not e["verified"]),
             "excluded_by_rotation": len(excluded[kind_key]),
+            "excluded_identities": [list(k) for k in sorted(excluded[kind_key])],
             "remaining_after_exclusion": len(remaining),
             "remaining_candidates": [e["name"] for e in remaining],
         }
@@ -190,22 +198,26 @@ def build_report(scope_key: str) -> dict[str, Any]:
     remaining_vfx = [
         e
         for e in resolved
-        if identity_key(
+        if not is_identity_excluded(
             make_identity(
                 KIND_VIDEO_EFFECTS,
                 e["effect_id"],
                 e["resource_id"],
                 e["md5"],
                 e["name"],
-            )
+            ),
+            excluded[KIND_VIDEO_EFFECTS],
         )
-        not in excluded[KIND_VIDEO_EFFECTS]
     ]
     categories[KIND_VIDEO_EFFECTS] = {
         "total": len(whitelist),
         "available": len(resolved),
+        "verified_count": len(resolved),
+        "cache_hit_count": len(resolved),
+        "excluded_available": len(resolved) - len(remaining_vfx),
         "missing": unresolved,
         "excluded_by_rotation": len(excluded[KIND_VIDEO_EFFECTS]),
+        "excluded_identities": [list(k) for k in sorted(excluded[KIND_VIDEO_EFFECTS])],
         "remaining_after_exclusion": len(remaining_vfx),
         "remaining_candidates": [e["name"] for e in remaining_vfx],
     }
@@ -229,22 +241,28 @@ def build_report(scope_key: str) -> dict[str, Any]:
     remaining_hook = [
         e
         for e in hook_available
-        if identity_key(
+        if not is_identity_excluded(
             make_identity(
                 KIND_OPENING_HOOK_EFFECT,
                 e["effect_id"],
                 e["resource_id"],
                 e["md5"],
                 e["name"],
-            )
+            ),
+            excluded[KIND_OPENING_HOOK_EFFECT],
         )
-        not in excluded[KIND_OPENING_HOOK_EFFECT]
     ]
     categories[KIND_OPENING_HOOK_EFFECT] = {
         "total": len(HOOK_EFFECT_CANDIDATES),
         "available": len(hook_available),
+        "verified_count": len(hook_available),
+        "cache_hit_count": len(hook_available),
+        "excluded_available": len(hook_available) - len(remaining_hook),
         "missing": hook_missing,
         "excluded_by_rotation": len(excluded[KIND_OPENING_HOOK_EFFECT]),
+        "excluded_identities": [
+            list(k) for k in sorted(excluded[KIND_OPENING_HOOK_EFFECT])
+        ],
         "remaining_after_exclusion": len(remaining_hook),
         "remaining_candidates": [e["name"] for e in remaining_hook],
     }

@@ -305,7 +305,7 @@ def test_concurrent_processes_preserve_all_appends(tmp_path):
 
 
 def test_match_tag_maps_theme_to_supported_mood(monkeypatch):
-    # 新增 christmas 分类关键词(含英文独有词),文案命中后应归一化到 festival
+    # 第19期:christmas 命中后同时保留子主题标签与 festival 主类映射(不再完全折叠)
     res = bgm_selector.merge_harvest_keywords(
         ["新曲"],
         [{
@@ -319,7 +319,7 @@ def test_match_tag_maps_theme_to_supported_mood(monkeypatch):
     assert res["error"] is None
     tags = bgm_selector._match_mood_tags("Merry Yuletide")
     assert "festival" in tags
-    assert "christmas" not in tags
+    assert "christmas" in tags
     library = [
         {"bgm_id": "festival_track", "mood": ["festival"], "name": "节日曲"},
         {"bgm_id": "sad_track", "mood": ["sad"], "name": "伤感曲"},

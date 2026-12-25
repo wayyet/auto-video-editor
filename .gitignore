@@ -97,6 +97,8 @@ runtime/bgm_harvest_backups/
 # BGM 目录扫描防重复选曲的"上一次选择记录"(node④ storyline_select_bgm 2026-12-21 新增;
 # 纯本机运行时状态,不入库)
 runtime/bgm_last_selection.local.json
+# BGM 选曲读-选-写临界区的进程锁(PID+owner,纯本机运行时产物,不入库)
+runtime/bgm_last_selection.local.json.lock
 runtime/bgm_keyword_table.local.json
 # BGM 关键词表并发写锁(PID+标识,纯本机运行时产物,不入库)
 runtime/bgm_keyword_table.local.json.lock

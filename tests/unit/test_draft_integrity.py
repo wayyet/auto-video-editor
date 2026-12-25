@@ -1020,6 +1020,79 @@ def test_build_qa_categories_text_flower_enabled_no_plan_degraded_not_gate(
     assert gate_failed is False
 
 
+def test_build_qa_categories_text_flower_disabled_na(tmp_path, monkeypatch) -> None:
+    """第19期 方案C:开关关闭 → not_applicable + flower_state=disabled(不是 degraded)。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", False)
+    draft_dir = _compiled_text_draft(_sdk_compiled_draft_dir(tmp_path))
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": False},
+        ),
+        zh_draft=_sdk_texts_draft(), en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_flower"]
+    assert cat["status"] == CAT_NOT_APPLICABLE, cat
+    assert cat["note"] == "花字功能关闭"
+    assert cat["counts"]["flower_state"] == "disabled"
+    assert not any(i["category"] == "text_flower" for i in new_issues)
+    assert gate_failed is False
+
+
+def test_build_qa_categories_text_flower_enabled_no_resource_degraded(
+    tmp_path, monkeypatch
+) -> None:
+    """第19期 方案C:开关开启但资源池无可用项 → degraded + 明确原因。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", True)
+    monkeypatch.setattr(
+        "draft_ops.draft_integrity.text_flower_resource_summary",
+        lambda *a, **k: {"total": 2, "verified": 2, "ready": 0, "available": False},
+    )
+    draft_dir = _compiled_text_draft(_sdk_compiled_draft_dir(tmp_path))
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": False},
+        ),
+        zh_draft=_sdk_texts_draft(), en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_flower"]
+    assert cat["status"] == CAT_DEGRADED, cat
+    assert cat["counts"]["flower_state"] == "no_available_resource"
+    assert cat["counts"]["resource_ready"] == 0
+    issue = next(i for i in new_issues if i["category"] == "text_flower")
+    assert "资源池无可用项" in issue["detail"]
+    assert "未判定为流水线已应用" in issue["detail"]
+    assert gate_failed is False
+
+
+def test_build_qa_categories_text_flower_enabled_resource_available_not_planned(
+    tmp_path, monkeypatch
+) -> None:
+    """第19期 方案C:资源池有可用项但上游零计划 → degraded 且原因区别于无资源。"""
+    monkeypatch.setattr("config.TEXT_FLOWER_ENABLED", True)
+    monkeypatch.setattr(
+        "draft_ops.draft_integrity.text_flower_resource_summary",
+        lambda *a, **k: {"total": 2, "verified": 2, "ready": 1, "available": True},
+    )
+    draft_dir = _compiled_text_draft(_sdk_compiled_draft_dir(tmp_path))
+    categories, new_issues, gate_failed = build_qa_categories(
+        _cat_state(
+            draft_path=str(draft_dir / "draft_content.json"),
+            required_features={"text_animation": False, "text_flower": False},
+        ),
+        zh_draft=_sdk_texts_draft(), en_draft=None, deep_issues=[],
+    )
+    cat = categories["text_flower"]
+    assert cat["status"] == CAT_DEGRADED, cat
+    assert cat["counts"]["flower_state"] == "upstream_not_planned"
+    assert cat["counts"]["resource_ready"] == 1
+    issue = next(i for i in new_issues if i["category"] == "text_flower")
+    assert "上游未计划花字" in issue["detail"]
+    assert "未判定为流水线已应用" in issue["detail"]
+    assert gate_failed is False
+
+
 def test_build_qa_categories_text_flower_planned_missing_material_failed(
     tmp_path, monkeypatch
 ) -> None:

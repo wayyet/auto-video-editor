@@ -1004,3 +1004,31 @@ def test_node09_and_node09b_rotation_end_to_end(
     effective = rotation_state["last_committed_fingerprint"]["effective"]
     assert effective["video_effects"][0]["effect_id"] == meta_b["effect_id"]
     assert effective["opening_hook_effect"][0]["effect_id"] == "4007303"
+
+
+def test_identity_excluded_matches_previous_md5_missing() -> None:
+    """第19期:上一份最终草稿 md5 缺失时,按 (kind,effect_id,resource_id) 仍须命中排除。"""
+    from jy_common.effect_identity import (
+        KIND_VIDEO_EFFECTS,
+        identity_key,
+        is_identity_excluded,
+        make_identity,
+    )
+
+    candidate = make_identity(
+        KIND_VIDEO_EFFECTS, "eff-1", "res-1", "a" * 32, "精致辉光"
+    )
+    previous_no_md5 = {
+        identity_key(make_identity(KIND_VIDEO_EFFECTS, "eff-1", "res-1", "", "精致辉光"))
+    }
+    assert is_identity_excluded(candidate, previous_no_md5) is True
+    # 精确四元组一致(既有行为)
+    assert is_identity_excluded(candidate, {identity_key(candidate)}) is True
+    # effect/resource 不同不得误判为碰撞
+    other = make_identity(KIND_VIDEO_EFFECTS, "eff-2", "res-2", "b" * 32, "其他")
+    assert is_identity_excluded(other, previous_no_md5) is False
+    # 候选侧 md5 缺失、排除侧带 md5(路径尾部解析出)也必须命中
+    no_md5_candidate = make_identity(KIND_VIDEO_EFFECTS, "eff-1", "res-1", "", "精致辉光")
+    assert is_identity_excluded(no_md5_candidate, {identity_key(candidate)}) is True
+    assert is_identity_excluded(None, previous_no_md5) is False
+    assert is_identity_excluded(candidate, set()) is False

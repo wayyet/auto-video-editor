@@ -784,3 +784,18 @@ def test_tail_chain_zero_transition_still_reports() -> None:
         draft, "zh", "中文主草稿", ai_transition_count=0
     )
     assert any(i["category"] == "transitions" and "缺失" in i["detail"] for i in issues)
+
+
+def test_categories_digest_always_emits_required_bool() -> None:
+    """第19期:事件类别摘要必须显式输出 required 布尔值(旧实现缺失 false 无法区分旧事件)。"""
+    from nodes.node_join_before_delivery import _categories_digest
+
+    digest = _categories_digest({
+        "transitions": {"status": "passed", "required": True},
+        "effect_rotation": {"status": "failed", "required": False},
+    })
+    assert digest["transitions"]["required"] is True
+    assert digest["effect_rotation"]["required"] is False
+    # 缺失/未声明的类别也显式 false,而不是省略字段
+    assert digest["bgm"]["required"] is False
+    assert digest["text_flower"]["required"] is False

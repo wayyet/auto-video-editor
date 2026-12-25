@@ -221,23 +221,83 @@ class TestFingerprint:
         assert '$gateConfigFingerprint = "$gateConfigFingerprint|web_topic=$webTopicRuntimeFingerprint"' in text
 
     def test_fingerprint_distinguishes_unset_vs_explicit_empty(self):
-        # mc_fallback_platforms:未设置 → dy,ks,bili;显式空串 = 关闭回退,必须区分
+        # 第19期:fallback 由唯一解析点注入(未设→dy;显式空串→''),指纹直接取生效值,
+        # 两种状态在指纹中天然可区分,不再在指纹表达式里重复默认分支。
         text = _text()
         fp_idx = text.index("webTopicRuntimeFingerprint")
-        segment = text[fp_idx : fp_idx + 1600]
-        assert "$null -eq $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS" in segment
+        segment = text[fp_idx : fp_idx + 2400]
+        assert '"mc_fallback_platforms=$ResolvedStorylineWebTopicMcFallback"' in segment
+        assert "STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS" in text
 
     def test_fingerprint_defaults_match_config_py(self):
         text = _text()
         fp_idx = text.index("webTopicRuntimeFingerprint")
-        segment = text[fp_idx : fp_idx + 1600]
+        segment = text[fp_idx : fp_idx + 2400]
         assert "'true'" in segment      # mc_login_gate
         assert "'xhs'" in segment       # mc_platform
-        assert "'dy,ks,bili'" in segment
         # 2026-12-22:login_human_gate 使用唯一解析点变量(与日志/注入同一口径)
         assert '"login_human_gate=$ResolvedStorylineLoginHumanGate"' in segment
         # 第15期:login_gate_platforms 未设置默认空串(完整检索平台链),与 config.py 一致
         assert "login_gate_platforms=$(if ($null -eq $env:STORYLINE_LOGIN_GATE_PLATFORMS) { '' }" in segment
+        # 第19期:四项检索词配置纳入指纹,默认值与 config.py 一致
+        assert "web_topic_query_max_chars=$webTopicQueryMaxChars" in segment
+        assert "web_topic_query_en_max_chars=$webTopicQueryEnMaxChars" in segment
+        assert "web_topic_query_max_keywords=$webTopicQueryMaxKeywords" in segment
+        assert "web_topic_query_llm_refine=$webTopicQueryLlmRefine" in segment
+        assert "$webTopicQueryMaxChars = if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_MAX_CHARS)) { '120' }" in text
+        assert "$webTopicQueryEnMaxChars = if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_EN_MAX_CHARS)) { '160' }" in text
+        assert "$webTopicQueryMaxKeywords = if ([string]::IsNullOrWhiteSpace($env:STORYLINE_WEB_TOPIC_QUERY_MAX_KEYWORDS)) { '12' }" in text
+        assert "$webTopicQueryLlmRefine = if ($null -eq $env:STORYLINE_WEB_TOPIC_QUERY_LLM_REFINE) { 'true' }" in text
+
+
+class TestFallbackChainResolution:
+    """第19期:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 唯一解析点契约。"""
+
+    def test_unset_resolves_to_dy_default_matching_config_py(self):
+        text = _text()
+        assert "$ResolvedStorylineWebTopicMcFallback = 'dy'" in text
+        assert "$StorylineWebTopicMcFallbackSource = 'default-unset'" in text
+        # 不得再出现旧默认值就地赋值
+        assert "$env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS = 'dy,ks,bili'" not in text
+
+    def test_explicit_empty_disables_fallback_with_prominent_warning(self):
+        text = _text()
+        assert "$ResolvedStorylineWebTopicMcFallback = ''" in text
+        assert "$StorylineWebTopicMcFallbackSource = 'explicit-empty-disabled'" in text
+        assert "平台回退已显式关闭" in text
+        assert "Write-PhaseWarn" in text
+        # 显式空串是合法关闭,不得被默认值覆盖
+        assert "if ($null -eq $rawStorylineWebTopicMcFallback)" in text
+
+    def test_valid_value_trimmed_and_kept(self):
+        text = _text()
+        assert "$ResolvedStorylineWebTopicMcFallback = $rawStorylineWebTopicMcFallback.Trim()" in text
+        assert "$StorylineWebTopicMcFallbackSource = 'process-environment'" in text
+
+    def test_resolution_reads_process_scope_after_backup(self):
+        text = _text()
+        backup_idx = text.index("GetEnvironmentVariable($name, 'Process')")
+        resolve_idx = text.index(
+            "GetEnvironmentVariable(\n    'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS',"
+        )
+        assert backup_idx < resolve_idx
+
+    def test_resolved_value_injected_before_preflight(self):
+        text = _text()
+        inject_idx = text.index(
+            "$env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS = $ResolvedStorylineWebTopicMcFallback"
+        )
+        preflight_idx = text.index("Python config 导入预检(强制,失败 exit 31)")
+        assert inject_idx < preflight_idx
+        assert '"STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS: {0} (source={1})"' in text
+
+    def test_login_gate_log_uses_resolved_value_and_warns_when_disabled(self):
+        text = _text()
+        gate_idx = text.index("网页话题登录闸门:")
+        segment = text[gate_idx : gate_idx + 1600]
+        assert "$mcFallback = $ResolvedStorylineWebTopicMcFallback" in text
+        assert "fallback_source={3}" in segment
+        assert "STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 为空:平台回退已关闭" in text
 
 
 class TestLoginHumanGateResolution:

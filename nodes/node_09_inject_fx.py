@@ -43,6 +43,7 @@ from jy_common import effect_rotation
 from jy_common.effect_identity import (
     KIND_VIDEO_EFFECTS,
     identity_key,
+    is_identity_excluded,
     make_identity,
 )
 from jy_common.job_identity import resolve_job_id
@@ -564,7 +565,7 @@ def _plan_fx_into(
     remaining = [
         item
         for item in candidates_with_identity
-        if identity_key(item[2]) not in excluded_keys
+        if not is_identity_excluded(item[2], excluded_keys)
     ]
     summary["video_effects_candidates_resolved"] = len(candidates_with_identity)
     summary["video_effects_excluded"] = len(candidates_with_identity) - len(remaining)
