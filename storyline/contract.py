@@ -169,6 +169,25 @@ class TimelineOptions(BaseModel):
     max_duration_ms: Optional[int] = Field(
         None, ge=0, description="目标总时长上限(整数毫秒),null/0 表示不限"
     )
+    # 第19期 P0-1/3:统一目标时长容差策略快照(与 duration_policy 同源)
+    target_duration_ms: Optional[int] = Field(
+        None, ge=0, description="统一目标时长策略的目标值(毫秒)"
+    )
+    tolerance_ms: Optional[int] = Field(
+        None, ge=0, description="统一目标时长策略的容差(毫秒)"
+    )
+    min_acceptable_duration_ms: Optional[int] = Field(
+        None, ge=0, description="可交付时长下限(毫秒)"
+    )
+    max_acceptable_duration_ms: Optional[int] = Field(
+        None, ge=0, description="可交付时长上限(毫秒)"
+    )
+    unreachable_policy: Optional[str] = Field(
+        None, description="目标时长不可达策略:block / warning / require_operator"
+    )
+    target_explicit: Optional[bool] = Field(
+        None, description="目标时长是否由用户显式设置"
+    )
 
 
 class AITransitionItem(BaseModel):

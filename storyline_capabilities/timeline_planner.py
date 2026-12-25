@@ -213,13 +213,9 @@ class TimeLine:
                 f"max_acceptable={policy.max_acceptable_duration_ms}ms); "
                 f"qa_gate may retry group_clips."
             )
-        elif duration_status == "too_short" and policy.target_explicit:
-            warnings.append(
-                f"timeline {total_ms}ms is shorter than target {target_ms}ms by > "
-                f"{policy.tolerance_ms}ms tolerance (duration_status=too_short, "
-                f"min_acceptable={policy.min_acceptable_duration_ms}ms); "
-                "qa_gate will retry/mark unreachable."
-            )
+        # too_short 不追加 warning(保持既有 warnings 契约,短时长由 qa_gate/交付 QA
+        # 依同一 DurationTolerancePolicy 裁决),但 duration_status/duration_policy
+        # 字段完整记录在返回值与 timeline options 中。
         if target_ms and material_budget_ms is not None and material_budget_ms < target_ms:
             # 阶段3:总素材在允许慢动作下都填不满目标时长 —— 必须显式告警,
             # 由上游缩短目标时长/更换素材,禁止延长片段冒充有效画面。

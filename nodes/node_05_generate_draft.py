@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
@@ -365,8 +367,9 @@ def generate_initial_jianying_draft(
             write_duration_invariant_artifact,
         )
 
-        inv_root = storyline_outputs_root() / str(job_id or "unknown") / "drafts"
-        inv_path = inv_root / "draft_duration_invariant.json"
+        job_key = str(job_id or "").strip()
+        inv_root = storyline_outputs_root() / job_key / "drafts" if job_key else None
+        inv_path = inv_root / "draft_duration_invariant.json" if inv_root else None
         staging_draft_file = draft_dir / "draft_content.json"
         staging_inv = evaluate_state_duration_invariant(
             state,
@@ -399,19 +402,53 @@ def generate_initial_jianying_draft(
                         f"published={published_inv.get('actual_duration_ms')}ms"
                     )
         final_inv = published_inv or staging_inv
-        write_duration_invariant_artifact(
-            inv_path,
-            {
-                "schema_version": 1,
-                "phase": final_inv.get("phase"),
-                "target_duration_ms": final_inv.get("target_duration_ms"),
-                "target_explicit": final_inv.get("target_explicit"),
-                "tolerance_ms": final_inv.get("tolerance_ms"),
-                "final": final_inv,
-                "staging": staging_inv,
-                "published": published_inv,
-            },
-        )
+        if inv_path is not None:
+            write_duration_invariant_artifact(
+                inv_path,
+                {
+                    "schema_version": 1,
+                    "phase": final_inv.get("phase"),
+                    "target_duration_ms": final_inv.get("target_duration_ms"),
+                    "target_explicit": final_inv.get("target_explicit"),
+                    "tolerance_ms": final_inv.get("tolerance_ms"),
+                    "final": final_inv,
+                    "staging": staging_inv,
+                    "published": published_inv,
+                },
+            )
+            # 第19期 P1-4 / §7.2:运行构建指纹落盘(run artifact 与启动日志/
+            # PID 记录回显同一 expectedFp;未经过 start_production 时为空)。
+            write_duration_invariant_artifact(
+                inv_root / "runtime_build_fingerprint.json",
+                {
+                    "schema_version": 1,
+                    "runtime_build_fingerprint": os.environ.get(
+                        "AVE_RUNTIME_BUILD_FINGERPRINT"
+                    ),
+                    "config_fingerprint": os.environ.get(
+                        "AVE_RUNTIME_BUILD_FINGERPRINT"
+                    ),
+                    "git_sha": os.environ.get("AVE_GIT_SHA"),
+                    "git_dirty": os.environ.get("AVE_GIT_DIRTY"),
+                    "code_fingerprint": os.environ.get("AVE_CODE_FINGERPRINT"),
+                    "platform_chain": {
+                        "engine": os.environ.get("STORYLINE_WEB_TOPIC_ENGINE"),
+                        "primary": os.environ.get("STORYLINE_WEB_TOPIC_MC_PLATFORM")
+                        or "xhs",
+                        "fallback": os.environ.get(
+                            "STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS"
+                        ),
+                        "fallback_source": os.environ.get(
+                            "AVE_WEB_TOPIC_FALLBACK_SOURCE"
+                        ),
+                    },
+                    "login_gate_platforms": os.environ.get(
+                        "STORYLINE_LOGIN_GATE_PLATFORMS"
+                    ),
+                    "captured_at": datetime.now(timezone.utc).isoformat(),
+                    "captured_by": "node_05_generate_draft",
+                },
+            )
         log_tags.append(
             "draft.duration_invariant:"
             f"{final_inv.get('duration_status')}:"

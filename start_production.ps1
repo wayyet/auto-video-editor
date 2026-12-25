@@ -441,7 +441,12 @@ foreach ($name in @(
     'STORYLINE_LOGIN_HUMAN_GATE',# 第14期人工登录关卡模式(required/auto_on_fail/off);预热期临时 off(仅预热子进程),防启动即弹浏览器;备份+还原
     'STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS', # 第19期:唯一解析点统一默认 dy(与 config.py 一致);显式配置才扩展/关闭
     'STORYLINE_ENABLE_WEB_TOPIC_EN', # 英文检索开关(空串在下方规范化→1;smoke 档临时关闭仅预热子进程;备份+还原防污染)
-    'ASSEMBLY_QC_GATE_ENABLED'       # Assembly QC 开关(空串在下方规范化→1;smoke 档临时关闭仅预热子进程;备份+还原防污染)
+    'ASSEMBLY_QC_GATE_ENABLED',      # Assembly QC 开关(空串在下方规范化→1;smoke 档临时关闭仅预热子进程;备份+还原防污染)
+    'AVE_WEB_TOPIC_FALLBACK_SOURCE', # 第19期:平台回退链来源标签(供 run artifact/启动日志同源回显)
+    'AVE_RUNTIME_BUILD_FINGERPRINT', # 第19期:配置+代码统一构建指纹(启动日志/PID/环境/run artifact 同值)
+    'AVE_GIT_SHA',                   # 第19期:代码版本指纹(Git SHA)
+    'AVE_GIT_DIRTY',                 # 第19期:工作区 dirty 状态
+    'AVE_CODE_FINGERPRINT'           # 第19期:关键模块文件 hash 清单
 )) {
     $envBackup[$name] = [Environment]::GetEnvironmentVariable($name, 'Process')
 }
@@ -515,6 +520,7 @@ if ($null -eq $rawStorylineWebTopicMcFallback) {
 }
 
 $env:STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS = $ResolvedStorylineWebTopicMcFallback
+$env:AVE_WEB_TOPIC_FALLBACK_SOURCE = $StorylineWebTopicMcFallbackSource
 Write-Phase ("STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS: {0} (source={1})" -f $ResolvedStorylineWebTopicMcFallback, $StorylineWebTopicMcFallbackSource)
 
 # ---------------------------------------------------------------
@@ -1332,6 +1338,9 @@ Write-Phase ('=' * 60) 'Magenta'
         $gitDirty = 'unknown'
     }
     $webTopicCodeFingerprint = "git=$gitSha;dirty=$gitDirty;files=" + ($codeFileHashes -join ',')
+    $env:AVE_GIT_SHA = $gitSha
+    $env:AVE_GIT_DIRTY = $gitDirty
+    $env:AVE_CODE_FINGERPRINT = $webTopicCodeFingerprint
     Write-Phase ("运行代码指纹: git={0} dirty={1} files_count={2}" -f $gitSha, $gitDirty, $codeFingerprintFiles.Count)
     $webTopicRuntimeFingerprint = @(
         "engine=$ResolvedStorylineWebTopicEngine",

@@ -40,6 +40,24 @@ from storyline_capabilities.duration_policy import (
 from nodes.storyline._common import append_status_tag, target_duration_ms
 
 
+def _script_duration_unreachable(state: WorkflowState) -> bool:
+    """脚本阶段已标注 duration_status=unreachable 时,避免无意义的整链重跑。"""
+    raw_path = state.get("storyline_script_artifact")
+    if not raw_path:
+        return False
+    try:
+        data = json.loads(Path(str(raw_path)).read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 — 只读证据缺失按未标注处理
+        return False
+    if not isinstance(data, dict):
+        return False
+    check = data.get("duration_budget_check")
+    return bool(
+        data.get("duration_status") == "unreachable"
+        or (isinstance(check, dict) and check.get("unreachable"))
+    )
+
+
 def _load_timeline_from_state(state: WorkflowState) -> CanonicalTimeline | None:
     """从 ``storyline_timeline_plan``(JSON 路径)读 CanonicalTimeline。"""
     path = state.get("storyline_timeline_plan")
@@ -217,7 +235,11 @@ def storyline_qa_gate_node(state: WorkflowState) -> dict:
     if retry < policy.retry_limit:
         if duration_status == "too_long":
             retry_reason = "总时长超限"
-        elif duration_status == "too_short" and was_explicit:
+        elif (
+            duration_status == "too_short"
+            and was_explicit
+            and not _script_duration_unreachable(state)
+        ):
             retry_reason = "总时长不足"
     if retry_reason is not None:
         _emit_route_event(

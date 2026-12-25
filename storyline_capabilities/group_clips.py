@@ -120,7 +120,9 @@ def _validate_group_plan(
     if not isinstance(llm_obj, dict):
         return None, [], "llm_output_not_object"
     schema_version = llm_obj.get("schema_version")
-    if schema_version is not None and str(schema_version) != str(GROUP_PLAN_SCHEMA_VERSION):
+    if schema_version is None:
+        return None, [], "schema_version_missing"
+    if str(schema_version) != str(GROUP_PLAN_SCHEMA_VERSION):
         return None, [], f"schema_version_unsupported:{schema_version!r}"
     raw_groups = llm_obj.get("groups")
     if not isinstance(raw_groups, list) or not raw_groups:

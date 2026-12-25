@@ -121,6 +121,38 @@ def test_node_lenient_when_narration_not_required(tmp_path: Path, monkeypatch) -
     assert "storyline_generate_script_done" in out["status_log"]
 
 
+def test_node_marks_duration_unreachable_after_rewrite(tmp_path: Path, monkeypatch) -> None:
+    """第19期 P0-1:重写后仍短于容差 → script.json 记 unreachable + 原因 + status tag。"""
+    class _ShortClient:
+        def chat(self, **_kw: Any) -> str:
+            return json.dumps(
+                {
+                    "group_scripts": [
+                        {"group_id": "group_0001", "raw_text": "太短" * 5},
+                        {"group_id": "group_0002", "raw_text": "太短" * 5},
+                    ]
+                },
+                ensure_ascii=False,
+            )
+
+    monkeypatch.setattr(
+        "storyline_capabilities.vlm_client._ACTIVE_CLIENT", _ShortClient()
+    )
+    out = storyline_generate_script_node(
+        _state(tmp_path, storyline_targets={"target_duration_ms": 35000})
+    )
+    script = json.loads(Path(out["storyline_script_artifact"]).read_text(encoding="utf-8"))
+    check = script["duration_budget_check"]
+    assert script["duration_status"] == "unreachable"
+    assert check["unreachable"] is True
+    assert check["estimated_duration_status"] == "too_short"
+    assert check["unreachable_reason"] == "script_too_short_after_rewrite"
+    assert any(
+        tag.startswith("storyline_script_duration_unreachable:")
+        for tag in out["status_log"]
+    )
+
+
 def test_node_reraises_capability_exception_with_trace(tmp_path: Path, monkeypatch) -> None:
     """能力层异常 → trace 落盘(node_exception)后 re-raise,不再吞。"""
     def _boom(**_kw: Any) -> dict:

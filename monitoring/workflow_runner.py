@@ -78,6 +78,36 @@ from monitoring.workflow_events import (
 
 logger = logging.getLogger(__name__)
 
+
+def _runtime_build_detail() -> dict[str, Any]:
+    """第19期 P1:运行事件回显构建指纹/平台链;仅当进程环境确实注入时输出。
+
+    避免测试/旧调用在未经过 start_production 时改变既有事件 detail 契约。
+    """
+    detail: dict[str, Any] = {}
+    if "AVE_RUNTIME_BUILD_FINGERPRINT" in os.environ:
+        detail["runtime_build_fingerprint"] = os.environ.get(
+            "AVE_RUNTIME_BUILD_FINGERPRINT"
+        )
+    mapping = (
+        ("STORYLINE_WEB_TOPIC_ENGINE", "web_topic_engine"),
+        ("STORYLINE_WEB_TOPIC_MC_PLATFORM", "web_topic_platform"),
+        (
+            "STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS",
+            "web_topic_fallback_platforms",
+        ),
+        ("AVE_WEB_TOPIC_FALLBACK_SOURCE", "web_topic_fallback_source"),
+        ("STORYLINE_LOGIN_GATE_PLATFORMS", "login_gate_platforms"),
+        ("AVE_GIT_SHA", "git_sha"),
+        ("AVE_GIT_DIRTY", "git_dirty"),
+        ("AVE_CODE_FINGERPRINT", "code_fingerprint"),
+    )
+    for env_name, key in mapping:
+        if env_name in os.environ:
+            detail[key] = os.environ.get(env_name)
+    return detail
+
+
 __all__ = [
     "DEFAULT_STREAM_MODE",
     "STREAM_VERSION",
@@ -737,9 +767,7 @@ async def run_with_events(
             "detail": {
                 "stream_mode": list(stream_mode),
                 "version": STREAM_VERSION,
-                "runtime_build_fingerprint": os.environ.get(
-                    "AVE_RUNTIME_BUILD_FINGERPRINT"
-                ),
+                **_runtime_build_detail(),
             },
         },
     )
@@ -961,9 +989,7 @@ def run_with_events_sync(
             "detail": {
                 "stream_mode": list(stream_mode),
                 "version": STREAM_VERSION,
-                "runtime_build_fingerprint": os.environ.get(
-                    "AVE_RUNTIME_BUILD_FINGERPRINT"
-                ),
+                **_runtime_build_detail(),
             },
         },
     )

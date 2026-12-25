@@ -127,6 +127,7 @@ def evaluate_draft_duration_invariant(
     ends = _track_ends_us(draft if isinstance(draft, dict) else {})
     all_track_end_ms = int(round(ends.get("all", 0) / 1000.0))
     video_track_end_ms = int(round(ends.get("video", 0) / 1000.0))
+    audio_track_end_ms = int(round(ends.get("audio", 0) / 1000.0))
     try:
         content_duration_ms = int(
             round(int((draft or {}).get("duration") or 0) / 1000.0)
@@ -159,6 +160,7 @@ def evaluate_draft_duration_invariant(
     sources = {
         "draft_content_duration_ms": content_duration_ms,
         "video_track_end_ms": video_track_end_ms,
+        "audio_track_end_ms": audio_track_end_ms,
         "all_track_end_ms": all_track_end_ms,
         "timeline_end_ms": int(timeline_end_ms or 0),
         "voiceover_total_ms": int(voiceover_total_ms or 0),
@@ -218,6 +220,7 @@ def evaluate_draft_duration_invariant(
         "unreachable_policy": policy.unreachable_policy,
         "actual_duration_ms": actual_ms,
         "deviation_ms": deviation_ms,
+        "duration_deviation_ms": deviation_ms,
         "duration_status": status,
         "policy": policy.to_dict(),
         "sources": sources,

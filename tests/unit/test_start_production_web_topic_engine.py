@@ -297,7 +297,15 @@ class TestFallbackChainResolution:
         segment = text[gate_idx : gate_idx + 1600]
         assert "$mcFallback = $ResolvedStorylineWebTopicMcFallback" in text
         assert "fallback_source={3}" in segment
-        assert "STORYLINE_WEB_TOPIC_MC_FALLBACK_PLATFORMS 为空:平台回退已关闭" in text
+        assert "FALLBACK_CHAIN_DISABLED_EXPLICITLY" in text
+        assert "平台回退已关闭" in text
+
+    def test_none_disables_fallback_explicitly(self):
+        """第19期 P1-2:none 是推荐的显式关闭值,来源标签 explicit-none-disabled。"""
+        text = _text()
+        assert "$rawStorylineWebTopicMcFallback.Trim().ToLowerInvariant() -eq 'none'" in text
+        assert "$StorylineWebTopicMcFallbackSource = 'explicit-none-disabled'" in text
+        assert "平台回退已显式关闭" in text
 
 
 class TestLoginHumanGateResolution:

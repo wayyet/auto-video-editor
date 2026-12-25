@@ -439,6 +439,99 @@ def test_group_clips_duration_mismatch_degrades() -> None:
     assert "duration_mismatch" in (res.get("discard_reason") or "")
 
 
+def test_group_clips_llm_three_groups_preserved() -> None:
+    """第19期 P0-2:LLM 通过校验返回 3 组时保持 3 组,不按 group_size 重切。"""
+    clips = [
+        {
+            "clip_id": f"c{i}",
+            "media_id": "media_0001",
+            "source_in_ms": 0,
+            "source_out_ms": 2000,
+            "caption": f"clip {i}",
+        }
+        for i in range(6)
+    ]
+
+    class _Client:
+        def chat(self, *, system_prompt: str, user_prompt: str, json_schema=None, **_kw) -> str:
+            return json.dumps(
+                {
+                    "schema_version": 2,
+                    "groups": [
+                        {
+                            "group_id": "g_hook",
+                            "summary": "hook",
+                            "clip_ids": ["c2", "c0"],
+                            "duration_ms": 4000,
+                        },
+                        {
+                            "group_id": "g_core",
+                            "summary": "core",
+                            "clip_ids": ["c5", "c3"],
+                            "duration_ms": 4000,
+                        },
+                        {
+                            "group_id": "g_end",
+                            "summary": "end",
+                            "clip_ids": ["c1", "c4"],
+                            "duration_ms": 4000,
+                        },
+                    ],
+                    "dropped_clip_ids": [],
+                    "total_planned_duration_ms": 12000,
+                }
+            )
+
+    res = group_clips(filtered_clips=clips, group_size=2, client=_Client())
+    assert res["method"] == "llm_group_plan"
+    assert [g["group_id"] for g in res["groups"]] == ["g_hook", "g_core", "g_end"]
+    assert [g["clip_ids"] for g in res["groups"]] == [
+        ["c2", "c0"],
+        ["c5", "c3"],
+        ["c1", "c4"],
+    ]
+    all_ids = [cid for g in res["groups"] for cid in g["clip_ids"]]
+    assert sorted(all_ids) == [f"c{i}" for i in range(6)]
+    assert all(g["duration_ms"] == 4000 for g in res["groups"])
+
+
+def test_group_clips_missing_clip_degrades() -> None:
+    """所有输入 clip 必须有去向;漏掉 clip 时显式丢弃并固定切片。"""
+    clips = [
+        {
+            "clip_id": f"c{i}",
+            "media_id": "media_0001",
+            "source_in_ms": 0,
+            "source_out_ms": 2000,
+            "caption": f"clip {i}",
+        }
+        for i in range(3)
+    ]
+
+    class _Client:
+        def chat(self, *, system_prompt: str, user_prompt: str, json_schema=None, **_kw) -> str:
+            return json.dumps(
+                {
+                    "schema_version": 2,
+                    "groups": [
+                        {
+                            "group_id": "g1",
+                            "summary": "x",
+                            "clip_ids": ["c0", "c1"],
+                            "duration_ms": 4000,
+                        }
+                    ],
+                    "dropped_clip_ids": [],
+                    "total_planned_duration_ms": 4000,
+                }
+            )
+
+    res = group_clips(filtered_clips=clips, group_size=3, client=_Client())
+    assert res["method"] == "fixed_grouping"
+    assert "missing_clip_ids" in (res.get("discard_reason") or "")
+    assert res["grouping_plan_discarded"] is True
+
+
 def test_group_clips_accepts_dropped_clip_ids() -> None:
     """第19期 P0-2:预算舍弃的 clip 必须列入 dropped_clip_ids 且不出现在组内。"""
     clips = [

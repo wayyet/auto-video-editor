@@ -334,11 +334,9 @@ def _categories_digest(categories: dict[str, dict[str, Any]]) -> dict[str, dict[
             # 第19期:blocking 为权威阻断口径(必需且 failed/degraded);
             # 前端优先使用;旧事件缺失时回退 required。
             "blocking": bool(cat.get("blocking")),
+            "counts": cat.get("counts") if isinstance(cat.get("counts"), dict) else {},
+            "note": cat.get("note"),
         }
-        if cat.get("counts"):
-            entry["counts"] = cat["counts"]
-        if cat.get("note"):
-            entry["note"] = cat["note"]
         digest[key] = entry
     return digest
 
