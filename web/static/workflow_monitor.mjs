@@ -9,6 +9,9 @@
 //   2. Last-Event-ID 补发去重(cursor 单调,重放不重复应用);
 //   3. 并行:多个节点可同时处于 running(绝不强制单线程流水线);
 //   4. 重试:同一 node_id 多次执行按 attempt 保留历史,不覆盖(设计 §11.1);
+//      第20期:每次 attempt 一条记录(``node.history``),另从 storyline_qa_gate 的
+//      qa_route 进度事件归纳「QA 轮次」(``state.cycles``)—— 节点执行 attempt 与
+//      QA 业务轮次是两个口径,分开计数、互不替代;
 //   5. 布局缓存 key 纳入 workflow_id + mode + schema_version(§6.2-F 第 7 条),
 //      主图与 14 节点子流程、human 与 auto 互不污染;
 //   6. API 路径与 SSE URL 构造;运行状态派生(与后端 _derive_state 同规则)。
@@ -137,6 +140,7 @@ export function createMonitorState() {
     run: { state: RUN_STATE.NO_EVENTS, startedAt: null, lastEvent: null },
     nodes: {},          // id -> nodeState
     branches: [],       // {from:[], to, label, inferred}
+    cycles: [],         // QA 关卡逐轮裁决(第20期):{cycle_id, signal, actual_ms, ...},按 cycle_id 去重
   };
 }
 
@@ -149,6 +153,7 @@ function ensureNode(state, id) {
       startedAt: null,
       durationMs: null,
       durations: [],      // 每次 attempt 的耗时(重试历史,§11.1)
+      history: [],        // 每次执行 attempt 一条记录(第20期;最后一条 = 当前 attempt)
       lastError: null,
       businessOutcome: null,
       businessDetail: null,
@@ -161,6 +166,64 @@ function ensureNode(state, id) {
     };
   }
   return state.nodes[id];
+}
+
+/**
+ * 第20期:节点「当前执行 attempt」的历史记录。
+ *
+ * ``create`` 为真且该 attempt 还没有记录时追加一条;同一 attempt 的后续事件
+ * (进度 / 终态 / 恢复)只更新这一条 —— 所以事件补发、重放都不会重复追加,
+ * attempt 变化(节点被重新启动)才产生新记录。找不到时返回 null,调用方跳过。
+ */
+function attemptRecord(n, attempt, at, create = false) {
+  const last = n.history[n.history.length - 1];
+  if (last && last.attempt === attempt) return last;
+  if (!create) return null;
+  const record = {
+    attempt, startedAt: at, endedAt: null, status: "running", durationMs: null, lastProgress: null,
+  };
+  n.history.push(record);
+  return record;
+}
+
+/** QA 轮次记录数量上限(重试本身有上限;这里只防异常情况下无限增长)。 */
+const MAX_CYCLES = 50;
+
+/**
+ * 第20期:storyline_qa_gate 的 qa_route 进度事件 → 一轮裁决记录。
+ *
+ * 只取数值与短枚举(事件已经过后端白名单清洗,这里再做一次类型归一);
+ * 同一 ``cycle_id`` 重放只覆盖不追加;没有 cycle_id 的旧事件按到达顺序保留。
+ */
+function recordQaCycle(state, summary, at) {
+  if (!summary || summary.event !== "qa_route") return;
+  const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : null);
+  const text = (v, max) => (typeof v === "string" ? v.slice(0, max) : "");
+  const cycle = {
+    cycle_id: num(summary.cycle_id),
+    at,
+    signal: text(summary.signal, 40),
+    reason: text(summary.reason, 60),
+    stop_reason: text(summary.stop_reason, 40),
+    duration_status: text(summary.duration_status, 24),
+    actual_ms: num(summary.actual_ms),
+    target_ms: num(summary.target_ms),
+    min_acceptable_ms: num(summary.min_acceptable_duration_ms),
+    max_acceptable_ms: num(summary.max_acceptable_duration_ms),
+    retry_count: num(summary.retry_count),
+    retry_limit: num(summary.retry_limit),
+    distance_ms: num(summary.distance_ms),
+    previous_actual_ms: num(summary.previous_actual_ms),
+    improvement_ms: num(summary.improvement_ms),
+    no_improvement_streak: num(summary.no_improvement_streak),
+  };
+  if (!Array.isArray(state.cycles)) state.cycles = [];
+  const index = cycle.cycle_id === null
+    ? -1
+    : state.cycles.findIndex((c) => c.cycle_id === cycle.cycle_id);
+  if (index >= 0) state.cycles[index] = cycle;
+  else state.cycles.push(cycle);
+  if (state.cycles.length > MAX_CYCLES) state.cycles.splice(0, state.cycles.length - MAX_CYCLES);
 }
 
 /**
@@ -179,6 +242,8 @@ function convergeUnfinished(state, payload, at, reason) {
     n.attempt = Number(item.attempt) || n.attempt || 1;
     n.interruptedAt = at;
     n.interruptedReason = reason;
+    const record = attemptRecord(n, n.attempt, at);
+    if (record) { record.status = "interrupted"; record.endedAt = at; }
   }
 }
 
@@ -265,6 +330,13 @@ export function applyEvent(state, event) {
   if (type.startsWith("node.") && event.node_id) {
     const n = ensureNode(state, event.node_id);
     state.run.lastEvent = event;
+    const attemptNo = Number(event.attempt) || n.attempt || 1;
+    // 第20期:按执行 attempt 留历史。新记录只在节点被启动/重跑/恢复时产生,
+    // 进度与终态事件只更新当前这条;找不到对应记录(订阅晚于节点启动)则跳过。
+    const record = attemptRecord(
+      n, attemptNo, at,
+      type === "node.started" || type === "node.retrying" || type === "node.resumed",
+    );
     switch (type) {
       case "node.started":
         n.status = "running";
@@ -278,12 +350,14 @@ export function applyEvent(state, event) {
         n.businessDetail = null;
         n.interruptedAt = null;
         n.interruptedReason = null;
+        if (record) { record.startedAt = at; record.status = "running"; }
         break;
       case "node.retrying":
         n.status = "retrying";
         n.attempt = Number(event.attempt) || n.attempt + 1;
         n.businessOutcome = null;
         n.businessDetail = null;
+        if (record) { record.attempt = n.attempt; record.status = "retrying"; record.startedAt = at; }
         break;
       case "node.resumed":
         n.status = "running";
@@ -295,14 +369,18 @@ export function applyEvent(state, event) {
         n.businessDetail = null;
         n.interruptedAt = null;
         n.interruptedReason = null;
+        if (record) { record.status = "running"; record.endedAt = null; }
         break;
       case "node.progress":
         n.lastProgress = payload.summary || null;
+        if (record) record.lastProgress = payload.summary || null;
+        recordQaCycle(state, payload.summary, at);
         break;
       case "node.succeeded": {
         n.status = "done";
         n.durationMs = Number.isFinite(payload.duration_ms) ? payload.duration_ms : n.durationMs;
         if (Number.isFinite(payload.duration_ms)) n.durations.push(payload.duration_ms);
+        if (record) { record.status = "done"; record.endedAt = at; record.durationMs = n.durationMs; }
         const business = payload.summary?.business_result;
         n.businessOutcome = business && typeof business.outcome === "string"
           ? business.outcome
@@ -316,6 +394,11 @@ export function applyEvent(state, event) {
         n.businessOutcome = null;
         n.businessDetail = null;
         if (Number.isFinite(payload.duration_ms)) n.durations.push(payload.duration_ms);
+        if (record) {
+          record.status = "failed";
+          record.endedAt = at;
+          record.durationMs = Number.isFinite(payload.duration_ms) ? payload.duration_ms : null;
+        }
         break;
       case "node.waiting_input":
         n.status = "waiting";
@@ -323,6 +406,7 @@ export function applyEvent(state, event) {
         n.waitingDetail = payload.detail || null;
         n.businessOutcome = null;
         n.businessDetail = null;
+        if (record) { record.status = "waiting"; record.endedAt = null; }
         break;
       default:
         break; // 未知 node.*:忽略但不破坏状态
@@ -345,10 +429,10 @@ export function finalizeSkipped(state, schemaNodes) {
       state.nodes[n.id] = {
         id: n.id, status: "skipped", attempt: 0, startedAt: null, durationMs: null,
         durations: [], lastError: null, waitingKind: null, waitingDetail: null,
-        resumed: false, lastProgress: null,
+        resumed: false, lastProgress: null, history: [],
         interruptedAt: null, interruptedReason: null,
       };
-      marked += 1;
+        marked += 1;
     }
   }
   return marked;
@@ -369,6 +453,77 @@ export function computeCounts(state) {
     if (n.status !== "idle" && n.status !== "skipped") counts.touched += 1;
   }
   return counts;
+}
+
+/** QA 关卡路由信号的中文名称(未收录回退英文 signal)。 */
+export const QA_SIGNAL_LABELS = Object.freeze({
+  storyline_qa_retry: "时长重试",
+  storyline_qa_done: "通过",
+  storyline_qa_done_with_stop: "停止重试(放行到下一节点)",
+  storyline_qa_stopped: "提前终止重试",
+  storyline_qa_done_empty: "无时间线(放行)",
+  storyline_qa_failed: "检查失败",
+});
+
+const QA_STOP_REASON_LABELS = Object.freeze({
+  retry_limit: "重试次数已用尽",
+  no_improvement: "继续重试也不会更接近目标时长",
+  script_unreachable: "文案时长不可达",
+});
+
+/**
+ * 第20期:单轮 QA 裁决的展示名称与说明。
+ *
+ * ``storyline_qa_done`` 只表示「QA 关卡放行」:时长在区间内才是真正通过;带
+ * ``stop_reason`` 的是重试耗尽/不可达后放行(已留不可达记录,由最终交付 QA 再裁决),
+ * 不能显示成「通过」。色调沿用节点状态的 token(done / wait / fail)。
+ */
+export function qaCyclePresentation(cycle) {
+  const signal = String(cycle?.signal || "");
+  const stop = String(cycle?.stop_reason || "");
+  const key = signal === "storyline_qa_done" && stop ? "storyline_qa_done_with_stop" : signal;
+  const label = QA_SIGNAL_LABELS[key] || signal || "未知";
+  const tone = signal === "storyline_qa_failed" ? "fail"
+    : (key === "storyline_qa_done" || signal === "storyline_qa_done_empty" ? "done" : "wait");
+  let detail = QA_STOP_REASON_LABELS[stop] || stop;
+  if (signal === "storyline_qa_retry") detail = String(cycle?.reason || "");
+  else if (key === "storyline_qa_done" || signal === "storyline_qa_done_empty") detail = "";
+  else if (signal === "storyline_qa_failed") detail = String(cycle?.reason || "");
+  return { label, detail, tone };
+}
+
+/**
+ * 第20期:QA 轮次概览 —— 与节点状态计数分开。
+ *
+ * 「QA 轮次」= storyline_qa_gate 已裁决的业务轮次(首轮 = 1,每次时长重试 +1),
+ * 不是节点执行 attempt,也不是登录确认轮次。
+ */
+export function computeCycleCounts(state) {
+  const decided = (Array.isArray(state?.cycles) ? state.cycles : [])
+    .filter((c) => c && typeof c.signal === "string" && c.signal.startsWith("storyline_qa_"));
+  return {
+    decided: decided.length,
+    current_cycle: decided.reduce(
+      (max, c) => (Number.isFinite(c.cycle_id) ? Math.max(max, c.cycle_id) : max), 0,
+    ),
+    retries: decided.filter((c) => c.signal === "storyline_qa_retry").length,
+    stopped: decided.filter((c) => c.signal === "storyline_qa_stopped" || !!c.stop_reason).length,
+    last: decided.length ? decided[decided.length - 1] : null,
+  };
+}
+
+/** QA 轮次表行(按轮次升序;没有 cycle_id 的旧事件排在最后,按到达顺序)。 */
+export function qaCycleRows(state) {
+  const cycles = Array.isArray(state?.cycles) ? state.cycles.slice() : [];
+  cycles.sort((a, b) => (
+    (Number.isFinite(a?.cycle_id) ? a.cycle_id : Number.MAX_SAFE_INTEGER)
+    - (Number.isFinite(b?.cycle_id) ? b.cycle_id : Number.MAX_SAFE_INTEGER)
+  ));
+  return cycles.map((c, i) => ({
+    ...c,
+    seq: Number.isFinite(c?.cycle_id) ? c.cycle_id : i + 1,
+    ...qaCyclePresentation(c),
+  }));
 }
 
 /** 当前活动节点(可能多个 —— 并行超步,§11.2)。

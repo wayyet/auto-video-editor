@@ -122,6 +122,130 @@ def _dir_of(draft_file: str | None) -> str | None:
     return str(p.parent if p.suffix == ".json" else p)
 
 
+#: 第20期:QA 时长重试重入登录关卡时,「自动复用人工确认」被拒的原因码 → 给操作者的
+#: 一句话解释。只解释为什么没能自动通过,不含会话 ID / Profile 路径 / 账号信息。
+APPROVAL_REUSE_REJECT_HINTS: dict[str, str] = {
+    "APPROVAL_MISSING": "本任务没有可复用的人工确认记录(确认发生在本功能上线前,或检查点较旧)",
+    "APPROVAL_EXPIRED": "之前的人工确认已超过有效期(有效期自确认通过起算,不自动续期)",
+    "APPROVAL_CLOCK_SKEW": "确认记录的通过时刻晚于当前时钟(服务器时钟可能发生过回拨)",
+    "APPROVAL_REVOKED": "之前的确认已被撤销",
+    "APPROVAL_THREAD_MISMATCH": "确认记录不属于当前任务",
+    "APPROVAL_MODE_MISMATCH": "登录关卡模式与确认时不一致",
+    "APPROVAL_CHAIN_MISMATCH": "检索平台链与确认时不一致",
+    "APPROVAL_SCOPE_MISMATCH": "登录关卡覆盖的平台范围与确认时不一致",
+    "APPROVAL_SCHEMA_MISMATCH": "确认记录的数据格式版本与当前不一致",
+    "APPROVAL_POLICY_MISMATCH": "确认记录的授权策略版本与当前不一致",
+    "APPROVAL_INVALID": "确认记录不完整或已损坏",
+    "APPROVAL_PROFILE_UNKNOWN": "确认通过时未能识别任务专用浏览器的身份,无法证明是同一登录环境",
+    "PROFILE_MISMATCH": "当前任务专用浏览器与确认通过时的不是同一个,之前的确认不再适用",
+    "SESSION_UNAVAILABLE": "登录浏览器会话不可用",
+    "SESSION_UNHEALTHY": "登录浏览器会话健康检查未通过",
+    "FRESH_PREFLIGHT_FAILED": "重新检测登录态时并非全部平台都已登录(请看下方各平台最新状态)",
+}
+
+#: 节点写进 payload 的合法枚举值(其余一律归一为 unknown / 空,不把任意字符串渲染到页面)
+_QA_REENTRY_REASONS = frozenset({"qa_duration_retry"})
+#: qa_gate 判定重试时写入的 reason 文案(nodes/storyline/qa_gate.py)
+_QA_RETRY_REASONS = frozenset({"总时长超限", "总时长不足"})
+_QA_DURATION_STATUSES = frozenset({
+    "within_tolerance", "too_long", "too_short", "unreachable", "unknown",
+})
+#: reason 文案缺失(旧检查点)时用时长状态枚举兜底,不把英文枚举直接甩给操作者
+_QA_DURATION_STATUS_LABELS = {
+    "within_tolerance": "时长在可接受区间内", "too_long": "总时长超限", "too_short": "总时长不足",
+    "unreachable": "时长不可达", "unknown": "时长状态未知",
+}
+_REUSE_REJECT_CODES = frozenset(APPROVAL_REUSE_REJECT_HINTS)
+
+
+def _fmt_seconds(ms: int) -> str:
+    return f"{ms / 1000:.1f} 秒"
+
+
+def _qa_reentry_explanation(v: dict[str, Any]) -> list[str]:
+    """「为什么又回到登录关卡」的解释行(服务端生成,前端只渲染)。"""
+    last = v["last_qa"]
+    retry, limit = v["qa_retry_count"], v["qa_retry_limit"]
+    if retry and limit:
+        progress = f"第 {retry}/{limit} 次时长重试"
+    elif retry:
+        progress = f"第 {retry} 次时长重试"
+    else:
+        progress = "时长重试"
+    if last["actual_ms"] and last["max_acceptable_ms"]:
+        verdict = last["reason"] or _QA_DURATION_STATUS_LABELS.get(last["duration_status"], "时长状态未知")
+        lines = [
+            f"为什么又回到登录关卡:上一轮成片 {_fmt_seconds(last['actual_ms'])}不在可接受区间 "
+            f"{_fmt_seconds(last['min_acceptable_ms'])}~{_fmt_seconds(last['max_acceptable_ms'])}"
+            f"(目标 {_fmt_seconds(last['target_ms'])}),QA 关卡判定「{verdict}」,"
+            f"安排{progress}。"
+        ]
+    else:
+        lines = [
+            f"为什么又回到登录关卡:上一轮未通过 QA 时长检查,安排{progress}。"
+        ]
+    lines.append(
+        "时长重试要从「画面分组」重新生成文案和配音,而这条路径会再次经过登录关卡;"
+        "再次停下不代表登录已失效,以关卡里各平台的最新检测状态为准。"
+    )
+    if v["login_gate_pass_count"] >= 1:
+        lines.append(
+            f"你已在本任务确认通过 {v['login_gate_pass_count']} 次;"
+            "每次经过登录关卡都需要一份有效的通过记录,上一次的通过只对上一轮生效。"
+        )
+    reject = v["approval_reuse_rejected_reason"]
+    if not v["approval_reuse_enabled"]:
+        lines.append(
+            "当前未开启「时长重试自动复用人工确认」(STORYLINE_LOGIN_GATE_REUSE_ON_QA_RETRY),"
+            "每一轮时长重试都会再次停下等你确认。"
+        )
+    elif reject:
+        lines.append(
+            "本次已尝试自动复用你之前的确认,但未通过:"
+            f"{APPROVAL_REUSE_REJECT_HINTS[reject]}({reject}),所以仍需要你再次确认。"
+        )
+    else:
+        lines.append("本次不满足自动复用条件,仍需要你再次确认。")
+    return lines
+
+
+def qa_reentry_view(payload: dict[str, Any]) -> dict[str, Any] | None:
+    """第20期:把节点平铺在 payload 顶层的「QA 时长重试重入」上下文归一成展示形态。
+
+    返回 ``None`` = 不是 QA 时长重试重入,或旧检查点没有这些字段 —— 前端不展示
+    解释块。所有字段按白名单 / 非负整数清洗;解释文案在服务端生成,前端不自行推断原因。
+    """
+    raw_reason = str(payload.get("reentry_reason") or "").strip()
+    if not raw_reason:
+        return None
+    reason = raw_reason if raw_reason in _QA_REENTRY_REASONS else "unknown"
+    raw_status = str(payload.get("last_qa_duration_status") or "").strip()
+    last_reason = str(payload.get("last_qa_reason") or "").strip()
+    reject = str(payload.get("approval_reuse_rejected_reason") or "").strip()
+    view: dict[str, Any] = {
+        "reentry_reason": reason,
+        "workflow_cycle_id": _as_nonneg_int(payload.get("workflow_cycle_id")),
+        "qa_retry_count": _as_nonneg_int(payload.get("qa_retry_count")),
+        "qa_retry_limit": _as_nonneg_int(payload.get("qa_retry_limit")),
+        "login_gate_pass_count": _as_nonneg_int(payload.get("login_gate_pass_count")),
+        "last_qa": {
+            "reason": last_reason if last_reason in _QA_RETRY_REASONS else "",
+            "duration_status": (
+                raw_status if raw_status in _QA_DURATION_STATUSES
+                else ("unknown" if raw_status else "")
+            ),
+            "actual_ms": _as_nonneg_int(payload.get("last_qa_actual_ms")),
+            "target_ms": _as_nonneg_int(payload.get("last_qa_target_ms")),
+            "min_acceptable_ms": _as_nonneg_int(payload.get("last_qa_min_acceptable_ms")),
+            "max_acceptable_ms": _as_nonneg_int(payload.get("last_qa_max_acceptable_ms")),
+        },
+        "approval_reuse_enabled": payload.get("approval_reuse_enabled") is True,
+        "approval_reuse_rejected_reason": reject if reject in _REUSE_REJECT_CODES else "",
+    }
+    view["explanation"] = _qa_reentry_explanation(view)
+    return view
+
+
 def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[str, Any]:
     """把一个挂起 interrupt 归一成 UI 展示形态(纯函数;不抛异常)。
 
@@ -297,6 +421,8 @@ def build_gate_view(item: dict[str, Any], state_values: dict[str, Any]) -> dict[
         gate["action_hint"] = login_gate_action_hint(
             gate["phase"], schema_version, gate["reason_code"]
         )
+        # 第20期:QA 时长重试重入时「为什么又回到登录关卡」的解释(None = 不展示)
+        gate["qa_reentry"] = qa_reentry_view(payload)
         # 不展示草稿路径等无关字段(登录关卡无草稿)
         gate["draft_paths"] = []
         gate["draft_dirs"] = []
@@ -326,4 +452,5 @@ __all__ = [
     "build_gate_view",
     "build_gate_views",
     "login_gate_action_hint",
+    "qa_reentry_view",
 ]

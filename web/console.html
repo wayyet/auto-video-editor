@@ -1461,6 +1461,22 @@
       const lead = raw.split(/[\[:]/, 1)[0].trim();
       return lead && lead !== raw && LOGIN_CODE_HINTS[lead] ? `${LOGIN_CODE_HINTS[lead]}(${raw})` : raw;
     }
+    // 第20期:QA 时长重试重入时解释「为什么又回到登录关卡」。文案全部由服务端
+    // (web/human_gate_payload.qa_reentry_view)生成并清洗,这里只渲染、不自行推断原因;
+    // 字段缺失(首次经过 / 旧检查点 / 非 QA 时长重试)时不渲染。
+    function loginReentryBlock(g) {
+      const q = g && g.qa_reentry;
+      if (!q || typeof q !== "object" || !Array.isArray(q.explanation)) return "";
+      const lines = q.explanation
+        .filter((t) => typeof t === "string" && t.trim())
+        .map((t) => `<div class="hint">${esc(t)}</div>`).join("");
+      if (!lines) return "";
+      const cycle = Number(q.workflow_cycle_id) || 0;
+      return `<div style="margin-top:6px;padding:6px;border:1px dashed var(--st-wait);border-radius:4px" data-login-reentry="${esc(String(q.reentry_reason || ""))}">` +
+        `<div><strong>为什么又回到登录关卡</strong>` +
+        (cycle ? ` <span class="hint">QA 时长重试 · 第 ${cycle} 轮</span>` : "") +
+        `</div>${lines}</div>`;
+    }
     function renderLoginGateCard(g, single) {
       const card = document.createElement("fieldset");
       card.style.cssText = "margin:6px 0;padding:8px;border:1px solid var(--st-wait);border-radius:6px";
@@ -1544,6 +1560,7 @@
         `</div>` +
         metaRow +
         unavailableHint +
+        loginReentryBlock(g) +
         webTopicEnStatusBlock(g) +
         rows +
         `<div style="margin-top:6px">` +

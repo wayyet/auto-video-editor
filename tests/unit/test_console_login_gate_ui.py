@@ -110,7 +110,8 @@ def test_login_gate_card_shows_web_topic_en_status_block():
     # 字段缺失/不可读时不渲染,不影响原有登录关卡
     assert 'if (!s || typeof s !== "object") return "";' in HTML
     # 插入点在登录卡片 metaRow/unavailableHint 之后、平台状态行之前
-    assert "metaRow +\n        unavailableHint +\n        webTopicEnStatusBlock(g) +\n        rows +" in HTML
+    # (第20期在它与英文线状态块之间加入了「为什么又回到登录关卡」解释块)
+    assert "metaRow +\n        unavailableHint +\n        loginReentryBlock(g) +\n        webTopicEnStatusBlock(g) +\n        rows +" in HTML
 
 
 def test_web_topic_en_status_block_is_readonly():
@@ -123,3 +124,28 @@ def test_web_topic_en_status_block_is_readonly():
     assert "submitLoginGateAction" not in block
     assert "gate_nonce" not in block
     assert "available_actions" not in block
+
+
+def test_login_gate_card_explains_qa_retry_reentry():
+    """第20期:QA 时长重试重入时,卡片解释「为什么又回到登录关卡」(事故:操作者只看到又要确认)。"""
+    assert "function loginReentryBlock(g)" in HTML
+    assert "为什么又回到登录关卡" in HTML
+    assert "g.qa_reentry" in HTML
+    assert 'data-login-reentry=' in HTML
+    # 字段缺失(首次经过 / 旧检查点 / 非 QA 时长重试)时不渲染
+    assert 'if (!q || typeof q !== "object" || !Array.isArray(q.explanation)) return "";' in HTML
+    # 解释文案由服务端生成(web/human_gate_payload.qa_reentry_view),前端不自己编原因
+    assert "时长重试要从" not in HTML
+    assert "STORYLINE_LOGIN_GATE_REUSE_ON_QA_RETRY" not in HTML
+
+
+def test_login_reentry_block_is_readonly():
+    start = HTML.index("function loginReentryBlock(g)")
+    end = HTML.index("function renderLoginGateCard(g, single)", start)
+    block = HTML[start:end]
+    for token in ("lg-action", "fetch(", "postJson", "submitLoginGateAction",
+                  "gate_nonce", "available_actions"):
+        assert token not in block, token
+    # 所有进入 HTML 的文本都经 esc 转义
+    assert "esc(t)" in block
+    assert 'esc(String(q.reentry_reason || ""))' in block

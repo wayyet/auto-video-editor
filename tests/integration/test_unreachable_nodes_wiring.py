@@ -602,6 +602,12 @@ def run_auto(
             "nodes.storyline.qa_gate.target_duration_ms",
             lambda _state, default=0: qa_target_ms,
         )
+        # 第20期:qa_gate 新增「重试必须有改善」判定(距可交付区间没有更近的重试达到
+        # 阈值即提前终止)。这里用不可能达到的目标强制每轮重试,验证的是**回路屏障
+        # 机制**;stub 每轮时长完全相同,必然被判无改善。该判定不属于这些用例的
+        # 覆盖对象,显式关闭,保证回路按 retry_limit 跑满(判定本身见
+        # tests/unit/test_qa_retry_convergence.py)。
+        monkeypatch.setenv("STORYLINE_DURATION_RETRY_NO_IMPROVEMENT_LIMIT", "0")
     if ai_provider:
         from storyline_capabilities.ai_transition_provider import (
             PROVIDER_STATUS_FAILED,

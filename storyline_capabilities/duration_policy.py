@@ -21,6 +21,10 @@ from typing import Any
 DEFAULT_TARGET_DURATION_MS: int = 35_000
 DEFAULT_TOLERANCE_MS: int = 3_000
 DEFAULT_RETRY_LIMIT: int = 3
+#: 第20期:连续多少次重试"没有更接近可交付区间"后不再重跑整条回路。0 = 关闭
+#: (恢复旧的"只按 retry_limit 封顶");默认 1 = 第一次没有改善的重试即终止。
+#: 这是**次数**阈值(不含毫秒常量):改善与否只比较"距可交付区间的距离"是否变小。
+DEFAULT_NO_IMPROVEMENT_LIMIT: int = 1
 DEFAULT_UNREACHABLE_POLICY: str = "block"
 _VALID_POLICIES = ("block", "warning", "require_operator")
 
@@ -165,7 +169,31 @@ def target_duration_ms_from_targets(targets: Any) -> tuple[int, bool]:
     return (value, True) if value > 0 else (0, False)
 
 
+def resolve_no_improvement_limit() -> int:
+    """重试无改善停止阈值(第20期;``STORYLINE_DURATION_RETRY_NO_IMPROVEMENT_LIMIT``)。"""
+    return max(
+        0, _env_int("STORYLINE_DURATION_RETRY_NO_IMPROVEMENT_LIMIT", DEFAULT_NO_IMPROVEMENT_LIMIT)
+    )
+
+
+def distance_outside_ms(actual_duration_ms: int | float | None, policy: DurationTolerancePolicy) -> int:
+    """实际时长距可交付区间的距离(毫秒):区间内 = 0;过短 = 距下限,过长 = 距上限。
+
+    QA 重试的"是否有改善"只比较本值是否变小 —— 不引入任何毫秒阈值常量。
+    """
+    try:
+        actual = int(actual_duration_ms or 0)
+    except (TypeError, ValueError):
+        return 0
+    if actual < policy.min_acceptable_duration_ms:
+        return policy.min_acceptable_duration_ms - actual
+    if actual > policy.max_acceptable_duration_ms:
+        return actual - policy.max_acceptable_duration_ms
+    return 0
+
+
 __all__ = [
+    "DEFAULT_NO_IMPROVEMENT_LIMIT",
     "DEFAULT_RETRY_LIMIT",
     "DEFAULT_TARGET_DURATION_MS",
     "DEFAULT_TOLERANCE_MS",
@@ -176,6 +204,8 @@ __all__ = [
     "DURATION_STATUS_UNREACHABLE",
     "DURATION_STATUS_WITHIN",
     "DurationTolerancePolicy",
+    "distance_outside_ms",
     "resolve_duration_policy",
+    "resolve_no_improvement_limit",
     "target_duration_ms_from_targets",
 ]

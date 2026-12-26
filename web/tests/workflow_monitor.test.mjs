@@ -14,8 +14,11 @@ import {
   activeNodeIds,
   applyEvent,
   computeCounts,
+  computeCycleCounts,
   computeNodeOrder,
   createMonitorState,
+  qaCyclePresentation,
+  qaCycleRows,
   deriveRunState,
   edgeStates,
   finalizeSkipped,
@@ -558,4 +561,179 @@ test("interrupted 的边投影:touched 但不 active;重放去重后状态一致
   assert.equal(replay.applied, false);
   assert.equal(s.nodes.b.status, NODE_STATUS.INTERRUPTED);
   assert.equal(computeCounts(s).interrupted, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 第20期:执行 attempt 历史 + QA 轮次(与节点状态计数分开)
+// ---------------------------------------------------------------------------
+test("第20期:每个执行 attempt 一条历史记录;同一 attempt 的事件只更新不追加", () => {
+  const s = createMonitorState();
+  assert.deepEqual(s.cycles, []);
+  applyEvent(s, ev("node.started", { id: 1, node_id: "gate", attempt: 1 }));
+  applyEvent(s, ev("node.progress", {
+    id: 2, node_id: "gate", attempt: 1, payload: { summary: { event: "login_gate.approval_reuse_candidate" } },
+  }));
+  applyEvent(s, ev("node.waiting_input", { id: 3, node_id: "gate", attempt: 1, payload: { waiting_kind: "interrupt" } }));
+  applyEvent(s, ev("node.resumed", { id: 4, node_id: "gate", attempt: 1 }));
+  applyEvent(s, ev("node.succeeded", { id: 5, node_id: "gate", attempt: 1, payload: { duration_ms: 900 } }));
+  assert.equal(s.nodes.gate.history.length, 1, "恢复(resumed)不是新的执行 attempt");
+  assert.deepEqual(s.nodes.gate.history[0], {
+    attempt: 1,
+    startedAt: "2026-11-01T07:20:30.000Z",
+    endedAt: "2026-11-01T07:20:30.000Z",
+    status: "done",
+    durationMs: 900,
+    lastProgress: { event: "login_gate.approval_reuse_candidate" },
+  });
+
+  // 下一轮:节点被重新启动 → 追加新记录,旧记录保留
+  applyEvent(s, ev("node.retrying", { id: 6, node_id: "gate", attempt: 2 }));
+  assert.equal(s.nodes.gate.history[1].status, "retrying");
+  applyEvent(s, ev("node.started", { id: 7, node_id: "gate", attempt: 2 }));
+  applyEvent(s, ev("node.failed", {
+    id: 8, node_id: "gate", attempt: 2, payload: { duration_ms: 300, error: { type: "X" } },
+  }));
+  assert.deepEqual(s.nodes.gate.history.map((h) => [h.attempt, h.status]), [[1, "done"], [2, "failed"]]);
+  assert.deepEqual(s.nodes.gate.durations, [900, 300]);
+  // 节点计数仍按 node_id 聚合,不因 attempt 历史翻倍
+  assert.equal(computeCounts(s).failed, 1);
+  assert.equal(computeCounts(s).done, 0);
+  assert.equal(computeCounts(s).touched, 1);
+});
+
+test("第20期:终态/中断事件没有对应 attempt 记录时不凭空补历史", () => {
+  const s = createMonitorState();
+  // 订阅晚于节点启动:只收到终态
+  applyEvent(s, ev("node.waiting_input", { id: 1, node_id: "late", payload: { waiting_kind: "interrupt" } }));
+  assert.equal(s.nodes.late.status, NODE_STATUS.WAITING);
+  assert.deepEqual(s.nodes.late.history, []);
+  // finalizeSkipped 新建的节点与 ensureNode 同形
+  const s2 = createMonitorState();
+  s2.run.state = RUN_STATE.COMPLETED;
+  finalizeSkipped(s2, [{ id: "never", kind: "task" }]);
+  assert.deepEqual(s2.nodes.never.history, []);
+});
+
+test("第20期:run 终态收敛时,当前 attempt 记录标为 interrupted", () => {
+  const s = createMonitorState();
+  applyEvent(s, ev("node.started", { id: 1, node_id: "b", attempt: 2 }));
+  applyEvent(s, ev("run.interrupted", {
+    id: 2,
+    payload: { detail: { unfinished_nodes: [{ node_id: "b", attempt: 2 }] } },
+  }));
+  assert.equal(s.nodes.b.status, NODE_STATUS.INTERRUPTED);
+  assert.deepEqual(s.nodes.b.history.map((h) => h.status), ["interrupted"]);
+  applyEvent(s, ev("node.resumed", { id: 3, node_id: "b", attempt: 2 }));
+  assert.deepEqual(s.nodes.b.history.map((h) => [h.status, h.endedAt]), [["running", null]]);
+});
+
+function qaRoute(id, summary) {
+  const s = createMonitorState();
+  applyEvent(s, ev("node.progress", {
+    id, node_id: "storyline_qa_gate", attempt: 1,
+    payload: { summary: { monitor_event: "progress", event: "qa_route", ...summary } },
+  }));
+  return s;
+}
+
+test("第20期:qa_route 进度事件归纳 QA 轮次,与节点执行 attempt 分开计数", () => {
+  const s = createMonitorState();
+  const first = {
+    signal: "storyline_qa_retry", reason: "总时长超限", actual_ms: 47314, target_ms: 35000,
+    min_acceptable_duration_ms: 32000, max_acceptable_duration_ms: 38000, retry_count: 1,
+    retry_limit: 3, duration_status: "too_long", cycle_id: 1, next_cycle_id: 2,
+    distance_ms: 9314, previous_actual_ms: null, improvement_ms: null, no_improvement_streak: 0,
+  };
+  // 事故回放:第 1 轮 47.3s 超限 → 时长重试
+  applyEvent(s, ev("node.progress", {
+    id: 1, node_id: "storyline_qa_gate", attempt: 1,
+    payload: { summary: { monitor_event: "progress", event: "qa_route", ...first } },
+  }));
+  assert.deepEqual(pick(computeCycleCounts(s)), { decided: 1, current_cycle: 1, retries: 1, stopped: 0 });
+  assert.equal(s.nodes.storyline_qa_gate.lastProgress.signal, "storyline_qa_retry");
+  // 其它节点的进度事件不产生 QA 轮次
+  applyEvent(s, ev("node.progress", {
+    id: 2, node_id: "storyline_generate_voiceover", attempt: 1,
+    payload: { summary: { monitor_event: "progress", event: "voiceover.duration_fit_accepted" } },
+  }));
+  assert.equal(s.cycles.length, 1);
+  // 第 2 轮:qa_gate 被重新启动(执行 attempt 2)后再次裁决;仍是 47.3s、没有改善 → 提前终止
+  applyEvent(s, ev("node.started", { id: 3, node_id: "storyline_qa_gate", attempt: 2 }));
+  applyEvent(s, ev("node.progress", {
+    id: 4, node_id: "storyline_qa_gate", attempt: 2,
+    payload: { summary: { monitor_event: "progress", event: "qa_route", ...first,
+      signal: "storyline_qa_stopped", retry_count: 1, cycle_id: 2, previous_actual_ms: 47314,
+      improvement_ms: 0, no_improvement_streak: 1, stop_reason: "no_improvement" } },
+  }));
+  assert.deepEqual(pick(computeCycleCounts(s)), { decided: 2, current_cycle: 2, retries: 1, stopped: 1 });
+  const rows = qaCycleRows(s);
+  assert.deepEqual(rows.map((r) => [r.seq, r.label, r.tone]),
+    [[1, "时长重试", "wait"], [2, "提前终止重试", "wait"]]);
+  assert.equal(rows[0].detail, "总时长超限");
+  assert.match(rows[1].detail, /不会更接近/);
+  assert.equal(rows[1].actual_ms, 47314);
+  // SSE 重连补发同一轮(新 event id、同一 cycle_id):覆盖而不是重复计数
+  applyEvent(s, ev("node.progress", {
+    id: 5, node_id: "storyline_qa_gate", attempt: 2,
+    payload: { summary: { monitor_event: "progress", event: "qa_route", ...first,
+      signal: "storyline_qa_stopped", cycle_id: 2, stop_reason: "no_improvement" } },
+  }));
+  assert.equal(s.cycles.length, 2);
+  // 节点状态计数不受 QA 轮次影响:两轮裁决只对应一个 qa_gate 节点(按 node_id 聚合)
+  assert.equal(Object.keys(s.nodes).length, 2);
+  assert.equal(s.nodes.storyline_qa_gate.attempt, 2);
+  assert.equal(computeCounts(s).running, 1);
+  assert.deepEqual(s.nodes.storyline_qa_gate.history.map((h) => h.attempt), [2]);
+});
+
+function pick(c) {
+  return { decided: c.decided, current_cycle: c.current_cycle, retries: c.retries, stopped: c.stopped };
+}
+
+test("第20期:QA 放行不等于通过 —— 带 stop_reason 的 done 显示为停止重试", () => {
+  assert.deepEqual(
+    { ...qaCyclePresentation({ signal: "storyline_qa_done", duration_status: "within_tolerance" }) },
+    { label: "通过", detail: "", tone: "done" },
+  );
+  const exhausted = qaCyclePresentation({
+    signal: "storyline_qa_done", duration_status: "too_long", stop_reason: "retry_limit",
+  });
+  assert.equal(exhausted.label, "停止重试(放行到下一节点)");
+  assert.equal(exhausted.detail, "重试次数已用尽");
+  assert.equal(exhausted.tone, "wait");
+  assert.equal(qaCyclePresentation({ signal: "storyline_qa_done_empty" }).tone, "done");
+  const failed = qaCyclePresentation({ signal: "storyline_qa_failed", reason: "CLIP_SPEED_INVALID" });
+  assert.deepEqual([failed.label, failed.detail, failed.tone], ["检查失败", "CLIP_SPEED_INVALID", "fail"]);
+  assert.equal(qaCyclePresentation({ signal: "storyline_qa_new_signal" }).label, "storyline_qa_new_signal");
+  assert.deepEqual(qaCycleRows(createMonitorState()), []);
+  assert.deepEqual(pick(computeCycleCounts(createMonitorState())),
+    { decided: 0, current_cycle: 0, retries: 0, stopped: 0 });
+});
+
+test("第20期:没有 cycle_id 的旧 qa_route 事件按到达顺序保留,排在有轮次的记录之后", () => {
+  const s = qaRoute(1, { signal: "storyline_qa_failed", reason: "PLAN_CONTRACT_INVALID" });
+  applyEvent(s, ev("node.progress", {
+    id: 2, node_id: "storyline_qa_gate", attempt: 1,
+    payload: { summary: { event: "qa_route", signal: "storyline_qa_retry", cycle_id: 2 } },
+  }));
+  applyEvent(s, ev("node.progress", {
+    id: 3, node_id: "storyline_qa_gate", attempt: 1,
+    payload: { summary: { event: "qa_route", signal: "storyline_qa_retry", cycle_id: 1 } },
+  }));
+  const rows = qaCycleRows(s);
+  assert.deepEqual(rows.map((r) => [r.seq, r.cycle_id]), [[1, 1], [2, 2], [3, null]]);
+  assert.equal(rows[2].label, "检查失败");
+  assert.equal(computeCycleCounts(s).current_cycle, 2);
+});
+
+test("第20期:QA 轮次记录有上限,异常情况下不会无限增长", () => {
+  const s = createMonitorState();
+  for (let i = 1; i <= 60; i += 1) {
+    applyEvent(s, ev("node.progress", {
+      id: i, node_id: "storyline_qa_gate", attempt: i,
+      payload: { summary: { event: "qa_route", signal: "storyline_qa_retry", cycle_id: i } },
+    }));
+  }
+  assert.equal(s.cycles.length, 50);
+  assert.equal(computeCycleCounts(s).current_cycle, 60, "当前轮次仍取最大 cycle_id");
 });

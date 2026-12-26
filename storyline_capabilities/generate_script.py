@@ -10,7 +10,8 @@ narration(配音/字幕源头断裂且零痕迹)。现改走 :func:`chat_json_wi
 """
 from __future__ import annotations
 
-from dataclasses import dataclass
+import datetime as _dt
+from dataclasses import dataclass, replace
 from typing import Any, Iterable, Optional
 
 from storyline_capabilities.duration_policy import (
@@ -50,6 +51,16 @@ class SpeechRateProfile:
     median_chars_per_second: Optional[float] = None
     slowest_chars_per_second: Optional[float] = None
     measured_at: Optional[str] = None
+    #: 预算速率的来源(第20期审计字段):
+    #:   lang_profile                = 语言级档案中位数(未指定音色时的默认);
+    #:   voice_profile               = 按「语言 + provider + 音色 + 语速」选档的已校准
+    #:                                档案,预算取保守分位(最慢样本);
+    #:   lang_profile_voice_unknown  = 指定了音色/语速但没有该组合的实测样本,回落语言档案;
+    #:   uncalibrated_default / no_samples = 没有任何实测;
+    #:   tts_measured                = 本轮真实 TTS 实测语速。
+    rate_source: str = "lang_profile"
+    #: 指定的「音色 + 语速」组合是否有自己的实测样本;None = 未指定音色(无从判断)。
+    voice_calibrated: Optional[bool] = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -64,6 +75,8 @@ class SpeechRateProfile:
             "median_chars_per_second": self.median_chars_per_second,
             "slowest_chars_per_second": self.slowest_chars_per_second,
             "measured_at": self.measured_at,
+            "rate_source": self.rate_source,
+            "voice_calibrated": self.voice_calibrated,
         }
 
 
@@ -81,6 +94,7 @@ SPEECH_RATE_PROFILES: dict[str, SpeechRateProfile] = {
         median_chars_per_second=4.96,
         slowest_chars_per_second=3.91,
         measured_at="2026-12-20",
+        rate_source="lang_profile",
     ),
     "en": SpeechRateProfile(
         lang="en",
@@ -91,8 +105,22 @@ SPEECH_RATE_PROFILES: dict[str, SpeechRateProfile] = {
         provider="unknown",
         voice="unknown",
         speed_multiplier=1.0,
+        rate_source="uncalibrated_default",
     ),
 }
+
+#: 按「语言 + provider + 音色 + 语速」选档的已校准档案(第20期 7.5.1)。
+#:
+#: key = (lang, provider 小写, voice 小写, speed_multiplier);value 由
+#: :func:`calibrate_speech_rate_profile` 用**同一组合的多个真实 TTS 样本**产出。
+#: 命中时预算取保守分位(``slowest_chars_per_second``),中位数只用于报告。
+#:
+#: 目前**没有**任何已校准条目:仓库里唯一的真实观测是事故任务
+#: console-31c744750d4a 的一段剪映配音(萌萌小龙 zh_male_nailong、语速 1.0、
+#: 177 字 / 47.314 秒 ≈ 3.74 字/秒),单次样本不足以认定为该音色的稳态语速,
+#: 因此不入表。真实合成会在配音产物里写 ``speech_rate_measurement``,积累到
+#: 多样本后再按上面的 key 登记。
+SPEECH_RATE_PROFILES_BY_VOICE: dict[tuple[str, str, str, float], SpeechRateProfile] = {}
 
 
 def _lang_key(lang: str) -> str:
@@ -106,15 +134,36 @@ def speech_rate_profile(
     voice: str | None = None,
     speed_multiplier: float = 1.0,
 ) -> SpeechRateProfile:
-    """返回指定语言的语速档案;显式 provider/voice/speed 覆盖写入审计字段。"""
+    """返回语速档案:先按「语言 + provider + 音色 + 语速」选档,无专属档案再回落语言档案。
+
+    第20期:选档结果与回落原因写进 ``rate_source`` / ``voice_calibrated`` —— 指定了
+    音色却没有该音色的实测样本时,不得把语言级档案冒充成该音色的已校准语速
+    (此前 voice 只被写进元数据,速率不变却看起来像「按音色选过档」)。
+    """
     key = _lang_key(lang)
     base = SPEECH_RATE_PROFILES[key]
     try:
         speed = max(0.25, float(speed_multiplier or 1.0))
     except (TypeError, ValueError):
         speed = 1.0
+    provider_text = str(provider or "").strip()
+    voice_text = str(voice or "").strip()
+    voice_profile = SPEECH_RATE_PROFILES_BY_VOICE.get(
+        (key, provider_text.lower(), voice_text.lower(), round(speed, 4))
+    )
+    if voice_profile is not None:
+        # 已校准音色:预算取保守分位(最慢样本),中位数仅用于报告
+        budget_rate = voice_profile.slowest_chars_per_second or voice_profile.chars_per_second
+        return replace(
+            voice_profile,
+            chars_per_second=round(budget_rate, 4),
+            speed_multiplier=speed,
+            rate_source="voice_profile",
+            voice_calibrated=True,
+        )
     if provider is None and voice is None and abs(speed - 1.0) < 1e-9:
         return base
+    voice_known = bool(provider_text or voice_text)
     return SpeechRateProfile(
         lang=base.lang,
         chars_per_second=round(base.chars_per_second * speed, 4),
@@ -127,7 +176,52 @@ def speech_rate_profile(
         median_chars_per_second=base.median_chars_per_second,
         slowest_chars_per_second=base.slowest_chars_per_second,
         measured_at=base.measured_at,
+        rate_source="lang_profile_voice_unknown" if voice_known else "lang_profile",
+        voice_calibrated=False if voice_known else None,
     )
+
+
+def measured_speech_rate_profile(
+    *,
+    lang: str,
+    provider: str | None,
+    voice: str | None,
+    speed_multiplier: float = 1.0,
+    chars_per_second: float,
+    sample_count: int = 1,
+) -> SpeechRateProfile:
+    """用**本轮真实 TTS** 的实测语速构造档案(第20期时长闭环)。
+
+    这是同一音色、同一批文案上直接量出来的速率,是下一次重写字数预算最可靠的
+    依据;``sample_count`` 如实记录样本段数,不假装是多样本校准结果。
+    """
+    rate = round(max(0.01, float(chars_per_second)), 4)
+    try:
+        speed = max(0.25, float(speed_multiplier or 1.0))
+    except (TypeError, ValueError):
+        speed = 1.0
+    return SpeechRateProfile(
+        lang=_lang_key(lang),
+        chars_per_second=rate,
+        calibrated=True,
+        source="tts_measured",
+        sample_count=max(1, int(sample_count)),
+        provider=str(provider or ""),
+        voice=str(voice or ""),
+        speed_multiplier=speed,
+        median_chars_per_second=rate,
+        slowest_chars_per_second=rate,
+        measured_at=_dt.datetime.now(_dt.timezone.utc).date().isoformat(),
+        rate_source="tts_measured",
+        voice_calibrated=True,
+    )
+
+
+def _rate_of(lang: str, rate_profile: Optional[SpeechRateProfile]) -> SpeechRateProfile:
+    """显式传入的档案优先;没有则按语言取默认档案。"""
+    if isinstance(rate_profile, SpeechRateProfile):
+        return rate_profile
+    return speech_rate_profile(lang)
 
 
 def calibrate_speech_rate_profile(
@@ -155,6 +249,8 @@ def calibrate_speech_rate_profile(
             provider=provider,
             voice=voice,
             speed_multiplier=speed_multiplier,
+            rate_source="no_samples",
+            voice_calibrated=False,
         )
     mid = len(values) // 2
     median = (
@@ -176,6 +272,8 @@ def calibrate_speech_rate_profile(
         speed_multiplier=float(speed_multiplier or 1.0),
         median_chars_per_second=round(median, 4),
         slowest_chars_per_second=round(conservative, 4),
+        rate_source="measured_samples",
+        voice_calibrated=True,
     )
 
 
@@ -200,18 +298,22 @@ def _single_line(raw: object, max_chars: int) -> str:
 
 
 def build_chars_budget_for_group(
-    group_duration_ms: int, lang: str
+    group_duration_ms: int, lang: str, *, rate_profile: Optional[SpeechRateProfile] = None
 ) -> tuple[int, int]:
-    """按单组真实时长(GroupPlan 的 ``duration_ms``)推算该组字数区间。"""
+    """按单组真实时长(GroupPlan 的 ``duration_ms``)推算该组字数区间。
+
+    ``rate_profile`` 显式给定(例如本轮真实 TTS 实测语速)时按它计算;缺省按语言档案。
+    """
     ms = max(1, int(group_duration_ms or 0))
-    rate = speech_rate_profile(lang).chars_per_second
+    rate = _rate_of(lang, rate_profile).chars_per_second
     upper = max(1, int(ms / 1000.0 * rate))
     lower = max(1, int(upper * SCRIPT_CHARS_BUDGET_MIN_RATIO))
     return lower, upper
 
 
 def build_chars_budget(
-    target_duration_ms: int, n_groups: int, lang: str
+    target_duration_ms: int, n_groups: int, lang: str,
+    *, rate_profile: Optional[SpeechRateProfile] = None,
 ) -> tuple[int, int]:
     """按成片目标总时长**均摊**推算每组文案的字数区间,返回 ``(下限, 上限)``。
 
@@ -224,7 +326,7 @@ def build_chars_budget(
     if total_ms <= 0:
         total_ms = TimeLine.DEFAULT_MAX_DURATION_MS
     per_group_ms = total_ms / max(1, int(n_groups))
-    return build_chars_budget_for_group(int(per_group_ms), lang)
+    return build_chars_budget_for_group(int(per_group_ms), lang, rate_profile=rate_profile)
 
 
 def validate_script_duration(
@@ -234,12 +336,15 @@ def validate_script_duration(
     *,
     groups: list[dict[str, Any]] | None = None,
     tolerance_ms: int | None = None,
+    rate_profile: Optional[SpeechRateProfile] = None,
 ) -> dict[str, Any]:
     """校验"目标时长 ↔ 文案总字数预计朗读时长"是否落在统一容差内。
 
     第19期 P0-1:语速使用可校准档案(中文 4.96 实测中位、英文 12 待校准),
     目标/容差使用 ``duration_policy`` 统一策略(默认 ±3000ms),并产出机器可读
     的 ``duration_status``(``within_tolerance`` / ``too_short`` / ``too_long``)。
+    第20期:``rate_profile`` 可显式传入(如本轮真实 TTS 实测语速),并随
+    ``rate_profile`` 字段落盘供对账。
     """
     raw_target = int(target_duration_ms or 0)
     total_ms = raw_target if raw_target > 0 else TimeLine.DEFAULT_MAX_DURATION_MS
@@ -253,12 +358,12 @@ def validate_script_duration(
         if isinstance(g, dict)
     ]
     total_chars = sum(len(n) for n in narrations if n)
-    profile = speech_rate_profile(lang)
+    profile = _rate_of(lang, rate_profile)
     rate = profile.chars_per_second
     estimated_ms = int(total_chars / rate * 1000) if total_chars > 0 else 0
     diff_ms = estimated_ms - total_ms
     budget_lower, budget_upper = build_chars_budget(
-        total_ms, max(1, len(narrations)), lang
+        total_ms, max(1, len(narrations)), lang, rate_profile=profile
     )
     group_budgets: list[dict[str, Any]] = []
     if groups:
@@ -276,7 +381,7 @@ def validate_script_duration(
                     }
                 )
                 continue
-            lo, hi = build_chars_budget_for_group(raw_ms, lang)
+            lo, hi = build_chars_budget_for_group(raw_ms, lang, rate_profile=profile)
             gid = str((g or {}).get("group_id") or f"group_{idx}") if isinstance(g, dict) else f"group_{idx}"
             group_budgets.append(
                 {
@@ -336,6 +441,7 @@ def _render_groups_block(
     *,
     target_duration_ms: int,
     lang: str,
+    rate_profile: Optional[SpeechRateProfile] = None,
 ) -> str:
     """把分组渲染成提示词 ``[group_infos]`` 约定的字段(文档 9.3 序号 1,2026-12-20)。
 
@@ -351,7 +457,7 @@ def _render_groups_block(
     none_text = "（无）" if zh else "(none)"
     no_clips_text = "（无画面描述）" if zh else "(no visual descriptions)"
     default_lower, default_upper = build_chars_budget(
-        target_duration_ms, len(groups), lang
+        target_duration_ms, len(groups), lang, rate_profile=rate_profile
     )
     blocks: list[str] = []
     for g in groups:
@@ -370,7 +476,9 @@ def _render_groups_block(
         except (TypeError, ValueError):
             group_ms = 0
         if group_ms > 0:
-            lower, upper = build_chars_budget_for_group(group_ms, lang)
+            lower, upper = build_chars_budget_for_group(
+                group_ms, lang, rate_profile=rate_profile
+            )
         else:
             lower, upper = default_lower, default_upper
         blocks.append(
@@ -432,9 +540,14 @@ def _build_duration_rewrite_suffix(
     *,
     lang: str,
 ) -> str:
-    """脚本预计时长偏差超容差时的定向扩写/压缩指令(P0-1 闭环)。"""
-    profile = speech_rate_profile(lang)
-    rate = profile.chars_per_second
+    """脚本预计时长偏差超容差时的定向扩写/压缩指令(P0-1 闭环)。
+
+    字数目标一律按 ``check`` 里**实际用于估算的速率**换算(第20期):该速率可能
+    是语言档案,也可能是本轮真实 TTS 实测语速,指令与估算必须同一口径。
+    """
+    rate = float(check.get("estimated_rate_chars_per_second") or 0) or speech_rate_profile(
+        lang
+    ).chars_per_second
     target_ms = int(check.get("target_duration_ms") or 0)
     min_ms = int(check.get("min_acceptable_duration_ms") or target_ms)
     max_ms = int(check.get("max_acceptable_duration_ms") or target_ms)
@@ -484,6 +597,7 @@ def generate_script(
     target_duration_ms: int = 0,
     client: Optional[LLMClient] = None,
     script_duration_retry_limit: int = 1,
+    rate_profile: Optional[SpeechRateProfile] = None,
 ) -> dict[str, Any]:
     """为每个 group 生成一段文案 + 配音脚本。
 
@@ -493,6 +607,9 @@ def generate_script(
       定向扩写/压缩重写,只接受更接近目标的版本,全程记录在 ``duration_rewrite``;
     - 结果带 ``duration_budget_check`` / ``duration_status``,仍不达标由节点层
       标成 unreachable 交 QA gate 裁决。
+
+    第20期:``rate_profile`` 可显式指定语速档案(缺省按语言档案)。真实 TTS 之后
+    用实测语速重新生成本函数的输出,字数预算与纠偏目标即按真实语速换算。
     """
     if not groups:
         return {
@@ -522,7 +639,8 @@ def generate_script(
         web_research=str(web_research or "").strip() or "（无外部检索资料）",
         script_template=template_body,
         groups=_render_groups_block(
-            groups, target_duration_ms=target_duration_ms, lang=lang
+            groups, target_duration_ms=target_duration_ms, lang=lang,
+            rate_profile=rate_profile,
         ),
     )
 
@@ -563,7 +681,8 @@ def generate_script(
         groups, _extract_scripts(obj), lang=lang, voiceover_style=voiceover_style
     )
     duration_check = validate_script_duration(
-        {"group_scripts": out}, target_duration_ms, lang, groups=groups
+        {"group_scripts": out}, target_duration_ms, lang, groups=groups,
+        rate_profile=rate_profile,
     )
 
     rewrite_audit: dict[str, Any] = {
@@ -596,7 +715,8 @@ def generate_script(
             voiceover_style=voiceover_style,
         )
         check2 = validate_script_duration(
-            {"group_scripts": out2}, target_duration_ms, lang, groups=groups
+            {"group_scripts": out2}, target_duration_ms, lang, groups=groups,
+            rate_profile=rate_profile,
         )
         rewrite_audit["rewritten"] = {
             "total_chars": check2["total_chars"],
@@ -639,9 +759,11 @@ __all__ = [
     "build_chars_budget_for_group",
     "validate_script_duration",
     "speech_rate_profile",
+    "measured_speech_rate_profile",
     "calibrate_speech_rate_profile",
     "SpeechRateProfile",
     "SPEECH_RATE_PROFILES",
+    "SPEECH_RATE_PROFILES_BY_VOICE",
     "SCRIPT_CHARS_PER_SECOND",
     "SCRIPT_ESTIMATED_TTS_CHARS_PER_SECOND",
     "SCRIPT_DURATION_GAP_WARN_MS",

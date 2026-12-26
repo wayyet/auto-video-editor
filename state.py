@@ -344,6 +344,23 @@ class WorkflowState(TypedDict, total=False):
     # 细分错误写入;graph._route_after_search_web_topic 读取)。NotRequired,
     # 旧 checkpoint 缺字段时 .get 默认不回 gate。
     login_gate_reentry: NotRequired[Optional[dict]]
+    # 第20期(2026-12-26):操作者**业务授权**记录,与 state.login_gate(本轮会话验证
+    # 记录,pass 被下游消费后即失效)分离。人工确认且服务端复核通过时由登录关卡
+    # 写入;QA 时长重试重入关卡时,授权范围一致且未过期、并在**新会话**里 fresh
+    # preflight 全部 LOGGED_IN 才可复用(免除重复点击,不免除登录验证)。
+    # 只存可序列化审计字段(范围指纹/时刻/操作者标签),不存 nonce/Cookie/Token;
+    # 旧 checkpoint 缺字段 = 无授权可复用,走原人工确认路径。
+    login_gate_approval: NotRequired[Optional[dict]]
+    # 第20期:本 Thread 登录关卡累计通过次数(确认通过 / 自动通过 / 授权复用各计 1;
+    # 登录关卡是唯一写入者)。仅用于展示与审计,不参与任何放行判断。
+    login_gate_pass_count: NotRequired[int]
+    # 第20期:工作流轮次与业务重入原因。qa_gate 决定时长重试时写
+    # workflow_cycle_id(首轮 = 1,每次重试 +1)与 workflow_reentry_reason
+    # (枚举 "qa_duration_retry");登录关卡处理后把 reason 清回 None,确保检索
+    # 异常回关卡等其它重入路径不会被误判成 QA 重试。旧 checkpoint 缺字段按
+    # 「首轮 / 非业务重入」处理。
+    workflow_cycle_id: NotRequired[int]
+    workflow_reentry_reason: NotRequired[Optional[str]]
     # 2026-11-20 第九期:reach-mcp 英文检索产物(独立节点,审查修订版 §4.2)。
     # 清除语义(审查 P0-04):_last_wins 对 None 保持旧值,**空字符串 tombstone
     # 才能清除旧引用**;读侧统一经 _read_json_artifact(空值安全返回 None)。
@@ -361,6 +378,9 @@ class WorkflowState(TypedDict, total=False):
     # 第19期 P0-1:qa_gate 双向时长判定结果(actual/target/容差/状态与是否可达)
     storyline_qa_duration_status: NotRequired[Optional[str]]
     storyline_qa_duration_check: NotRequired[Optional[dict]]
+    # 第20期:逐轮时长裁决留痕(每轮一条,只保留最近若干条;qa_gate 唯一写入者),
+    # 供「重试必须有改善」判定与 UI 对账。旧 checkpoint 缺字段按无历史处理。
+    storyline_qa_duration_history: NotRequired[list[dict]]
     # storyline_targets:{ target_duration_ms, ratio, ... },qa_gate 用
     storyline_targets: NotRequired[Optional[dict]]
 

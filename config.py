@@ -381,6 +381,31 @@ if not 0 <= _raw_login_gate_reentry_max <= 5:
     )
 STORYLINE_LOGIN_GATE_REENTRY_MAX: int = _raw_login_gate_reentry_max
 
+# 第20期(2026-12-26,console-31c744750d4a):QA 时长重试回到 storyline_group_clips 后
+# 会再次进入人工登录关卡。开关开启时,同一 Thread 的 QA 重试重入可复用操作者授权
+# (state.login_gate_approval),**只免除重复人工点击,不免除登录验证**:
+#   必须同时满足 —— QA 重试重入标记 / 授权范围一致(Thread、完整平台链、关卡范围、
+#   关卡模式、浏览器 Profile 指纹)/ 未过有效期 / **新会话**健康检查通过 /
+#   新会话内 fresh preflight 全部 LOGGED_IN / 清单 CAS 写入成功;
+#   任一不满足一律回到现有人工确认路径。默认关闭 = 旧行为(每次重新到达都重新
+#   人工确认),灰度与回退只切本开关,不动 STORYLINE_LOGIN_HUMAN_GATE。
+_raw_login_gate_reuse = os.environ.get(
+    "STORYLINE_LOGIN_GATE_REUSE_ON_QA_RETRY", "0"
+).strip().lower()
+STORYLINE_LOGIN_GATE_REUSE_ON_QA_RETRY: bool = _raw_login_gate_reuse in ("1", "true", "yes")
+
+# 操作者授权有效期(分钟,1..240):自人工确认且服务端复核通过的时刻起算(UTC),
+# 超时即失效;QA 重试一轮通常只需几分钟,默认与登录窗口租约同量级(30)。
+_raw_login_gate_approval_ttl_min = int(
+    os.environ.get("STORYLINE_LOGIN_GATE_APPROVAL_TTL_MIN", "30").strip() or "30"
+)
+if not 1 <= _raw_login_gate_approval_ttl_min <= 240:
+    raise ValueError(
+        f"STORYLINE_LOGIN_GATE_APPROVAL_TTL_MIN={_raw_login_gate_approval_ttl_min} 非法；"
+        "允许范围 1..240"
+    )
+STORYLINE_LOGIN_GATE_APPROVAL_TTL_MIN: int = _raw_login_gate_approval_ttl_min
+
 STORYLINE_WEB_TOPIC_SOCKS5_PROXY: str = os.environ.get(
     "STORYLINE_WEB_TOPIC_SOCKS5_PROXY", ""
 ).strip()
@@ -960,6 +985,24 @@ CONSOLE_SPEED_MULTIPLIER_DEFAULT: float = 1.0
 CONSOLE_SPEED_MULTIPLIER_MAX: float = float(
     os.environ.get("CONSOLE_SPEED_MULTIPLIER_MAX", "4.0").strip() or "4.0"
 )
+
+# ---------------------------------------------------------------------------
+# 第20期(2026-12-26) — 配音时长当轮纠偏(真实 TTS 时长闭环)
+# ---------------------------------------------------------------------------
+# 文案阶段按通用语速档案估字数,真实 TTS 语速因音色而异(console-31c744750d4a:
+# 估 35.7s、实测 47.3s)。配音节点在真实合成后测出**本次音色**的实际语速,按它
+# 重算字数预算重写文案并用**同一音色**重新合成;只有新版本更接近目标区间才采纳。
+# 本项是最大纠偏次数(0..3):0 = 关闭(旧行为);默认 1。仅对真实 TTS + 真实 LLM
+# 生效(stub 联调不触发),任何纠偏异常都不影响首轮合成结果。
+_raw_voiceover_duration_fit_attempts = int(
+    os.environ.get("STORYLINE_VOICEOVER_DURATION_FIT_ATTEMPTS", "1").strip() or "1"
+)
+if not 0 <= _raw_voiceover_duration_fit_attempts <= 3:
+    raise ValueError(
+        f"STORYLINE_VOICEOVER_DURATION_FIT_ATTEMPTS={_raw_voiceover_duration_fit_attempts} 非法；"
+        "允许范围 0..3"
+    )
+STORYLINE_VOICEOVER_DURATION_FIT_ATTEMPTS: int = _raw_voiceover_duration_fit_attempts
 
 
 # ---------------------------------------------------------------------------

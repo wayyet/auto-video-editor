@@ -27,18 +27,30 @@
 依赖注入 seam(模块级函数)便于单测注入 fake,不触碰真实浏览器:
   - _get_supervisor_client() → 带 .call(command, payload) 的对象;
   - _run_session_preflight() → {"preflight": ..., "verdict": ...}。
+
+第20期(2026-12-26,console-31c744750d4a)——操作者授权与本轮会话验证分离:
+  QA 时长重试回到 group_clips 后会再次进入本节点,旧逻辑一律重新要求人工确认。
+  现在人工确认通过时额外写一份独立的**操作者授权**(state.login_gate_approval,
+  记录任务/完整平台链/关卡范围/关卡模式/浏览器 Profile 指纹/有效期,不含 nonce);
+  QA 重试重入(qa_gate 写的 workflow_reentry_reason)且开关开启时,授权范围一致、
+  未过期,并在**新会话**里健康检查通过、fresh preflight 全部 LOGGED_IN、清单 CAS
+  写入成功,才复用授权直接通过 —— 复用的只是「操作者的确认」,不是旧登录态或旧
+  浏览器会话;任何一项不满足都回到原人工确认路径(fail-closed,开关默认关闭)。
 """
 from __future__ import annotations
 
+import datetime as _dt
 import hashlib
 import json
 import os
 import time
+import uuid
 from pathlib import Path
 from typing import Any, Optional
 
 from langgraph.types import interrupt
 
+from nodes.storyline.qa_gate import QA_RETRY_REENTRY_REASON
 from state import WorkflowState
 from nodes.storyline._common import (
     _resolve_outputs_root,
@@ -149,6 +161,23 @@ STATUS_TAG_PREFIX = "storyline_login_gate"
 #: 当前值 3 = 前 2 次连续失败仍挂起等人,第 3 次连续失败抛 RuntimeError。
 #: 注意:这是 manifest 获取失败计数,**不是** attempt_no(确认复核轮次),二者不可互相比较。
 _MANIFEST_FAIL_LIMIT = 3
+
+# ---------------------------------------------------------------------------
+# 第20期:操作者授权(approval)与 QA 重试重入时的授权复用
+# ---------------------------------------------------------------------------
+APPROVAL_SCHEMA_VERSION = 1
+#: 授权范围判定的算法/语义版本:任何影响「范围一致」口径的改动都递增它,让此前
+#: 写进 checkpoint 的授权记录整体失效(fail-closed),不做隐式迁移。
+APPROVAL_POLICY_VERSION = 1
+
+#: state.login_gate 的通过来源(审计字段;verify_human_gate 只认本轮 pass 记录本身)
+VERIFICATION_SOURCE_OPERATOR_CONFIRM = "operator_confirm"
+VERIFICATION_SOURCE_AUTO_PASS = "auto_pass"
+VERIFICATION_SOURCE_APPROVAL_REUSE = "approval_reuse"
+
+#: 节点内部信号:清单 CAS 失败 → 本次执行放弃复用,取权威清单重走一遍状态机
+_REFETCH_MANIFEST = "__login_gate_refetch_manifest__"
+_REFETCH_SENTINEL = ("stale_manifest", {})
 
 
 def _emit(event: str, *, detail: dict | None = None) -> None:
@@ -618,11 +647,13 @@ def build_gate_manifest(
     }
 
 
-def build_login_gate_payload(manifest: dict) -> dict:
+def build_login_gate_payload(manifest: dict, *, context: dict | None = None) -> dict:
     """构造 interrupt payload(checkpoint 契约键逐字固定)。
 
     schema 版本与勾选项**取自任务 manifest**,不得用模块常量覆盖存量 payload;
     manifest 缺字段(极老任务)按 v1 处理,保证老 checkpoint 仍可恢复。
+    ``context`` 是节点从 state 派生的附加上下文(第20期:QA 重入原因/轮次/上一轮
+    时长),只应含枚举与数值,不得覆盖下面的关卡契约键。
     """
     version = int(
         manifest.get("checklist_schema_version") or CHECKLIST_SCHEMA_VERSION_V1
@@ -658,6 +689,11 @@ def build_login_gate_payload(manifest: dict) -> dict:
     ):
         if key in manifest:
             payload[key] = manifest[key]
+    if isinstance(context, dict):
+        for key, value in context.items():
+            # 关卡契约键与展示字段以 manifest 为准,上下文只补充它没有的键
+            if key not in payload:
+                payload[key] = value
     return payload
 
 
@@ -699,6 +735,14 @@ def verify_human_gate(
         _gate_platforms(platform_chain)
     ):
         return "GATE_SCOPE_MISMATCH"
+
+    # 第20期:授权复用产生的 pass 记录必须自带「本轮 fresh preflight 通过」证据与
+    # 非空关卡范围;授权记录(login_gate_approval)本身永远不能单独放行检索。
+    if str(rec.get("verification_source") or "") == VERIFICATION_SOURCE_APPROVAL_REUSE and (
+        str(rec.get("fresh_preflight_verdict") or "") != "pass"
+        or not rec.get("required_platforms")
+    ):
+        return "GATE_NOT_PASSED"
 
     import datetime as _dt
     import config
@@ -1207,11 +1251,379 @@ def _reopen_passed_manifest(
     return reopened
 
 
+# ---------------------------------------------------------------------------
+# 第20期:操作者授权 —— 记录构造 / 范围与时效校验 / QA 重试重入时的复用
+# ---------------------------------------------------------------------------
+def _reuse_enabled() -> bool:
+    import config
+
+    return bool(getattr(config, "STORYLINE_LOGIN_GATE_REUSE_ON_QA_RETRY", False))
+
+
+def _approval_ttl_min() -> int:
+    import config
+
+    return int(getattr(config, "STORYLINE_LOGIN_GATE_APPROVAL_TTL_MIN", 30))
+
+
+def _current_cycle_id(state: WorkflowState) -> int:
+    """当前工作流轮次(首轮 = 1;旧 checkpoint 缺字段按首轮)。"""
+    return max(1, _as_count(state.get("workflow_cycle_id")) or 1)
+
+
+def _next_pass_count(state: WorkflowState) -> int:
+    """本 Thread 累计通过次数 +1(节点是唯一写入者;崩溃重放时 state 未提交,不重复计数)。"""
+    return _as_count(state.get("login_gate_pass_count")) + 1
+
+
+def _profile_fingerprint(profile_id: Any) -> str:
+    """浏览器 Profile 身份指纹:对 supervisor 已脱敏的 profile_id 再做一次 SHA-256。
+
+    ``profile_id`` 由 supervisor 以 ``_short_id`` 脱敏得到(不含 Cookie/Token/绝对
+    路径);指纹为空 = 身份未知,调用方必须按「不可证明」处理,不得复用授权。
+    """
+    text = str(profile_id or "").strip()
+    return hashlib.sha256(text.encode("utf-8")).hexdigest() if text else ""
+
+
+def _is_qa_retry_reentry(state: WorkflowState) -> bool:
+    """本次进入是否为「同一任务的 QA 时长重试业务重入」。
+
+    只认 qa_gate 写入的显式标记;崩溃重放(标记不存在、清单已 passed)与检索节点
+    要求回关卡(``login_gate_reentry.required``,登录验证已失效)都不算 ——
+    后者必须重新人工确认。
+    """
+    if str(state.get("workflow_reentry_reason") or "") != QA_RETRY_REENTRY_REASON:
+        return False
+    marker = (
+        state.get("login_gate_reentry")
+        if isinstance(state.get("login_gate_reentry"), dict)
+        else {}
+    )
+    return not bool(marker.get("required"))
+
+
+def _expected_gate_scope(platform_chain: tuple[str, ...], gate_platforms: tuple[str, ...]) -> list[str]:
+    """关卡复核的平台范围(与 build_gate_manifest 的 required_platforms 同口径)。"""
+    return [p for p in platform_chain if p in PLATFORM_URLS and p in gate_platforms]
+
+
+def _approval_rejection(
+    approval: Any, *, thread_id: str, platform_chain: tuple[str, ...],
+    gate_platforms: tuple[str, ...], mode: str,
+) -> str:
+    """授权记录的范围与时效校验;返回空串表示可用于本次重入。
+
+    fail-closed:记录缺失、版本不符、任何字段畸形、范围(任务/平台链/关卡范围/
+    关卡模式)不一致、已撤销、已过期或通过时刻晚于当前时钟,一律给出拒绝码。
+    不含任何需要浏览器会话的检查 —— 那些在 :func:`_reuse_approval_on_qa_retry` 里。
+    """
+    if not isinstance(approval, dict):
+        return "APPROVAL_MISSING"
+    try:
+        if int(approval.get("schema_version") or 0) != APPROVAL_SCHEMA_VERSION:
+            return "APPROVAL_SCHEMA_MISMATCH"
+        if int(approval.get("approval_policy_version") or 0) != APPROVAL_POLICY_VERSION:
+            return "APPROVAL_POLICY_MISMATCH"
+        if int(approval.get("gate_scope_version") or 0) != GATE_SCOPE_VERSION:
+            return "APPROVAL_SCOPE_MISMATCH"
+    except (TypeError, ValueError):
+        return "APPROVAL_INVALID"
+    if not str(approval.get("approval_id") or "").strip():
+        return "APPROVAL_INVALID"
+    if approval.get("revoked"):
+        return "APPROVAL_REVOKED"
+    if str(approval.get("thread_id") or "") != thread_id:
+        return "APPROVAL_THREAD_MISMATCH"
+    if str(approval.get("mode") or "") != str(mode):
+        return "APPROVAL_MODE_MISMATCH"
+    chain = approval.get("platform_chain")
+    if not isinstance(chain, list) or chain != list(platform_chain):
+        return "APPROVAL_CHAIN_MISMATCH"
+    if str(approval.get("platform_chain_hash") or "") != platform_chain_hash(platform_chain):
+        return "APPROVAL_CHAIN_MISMATCH"
+    scope = approval.get("required_platforms")
+    expected_scope = _expected_gate_scope(platform_chain, gate_platforms)
+    if (
+        not isinstance(scope, list)
+        or not scope
+        or scope != expected_scope
+    ):
+        return "APPROVAL_SCOPE_MISMATCH"
+    fingerprint = str(approval.get("profile_fingerprint") or "")
+    if len(fingerprint) != 64 or any(c not in "0123456789abcdef" for c in fingerprint):
+        return "APPROVAL_PROFILE_UNKNOWN"
+    # 时钟语义:approved_at / expires_at 均为同一台 worker 的 UTC 墙上时钟,
+    # 有效期自人工确认通过时刻起算(不滑动续期);通过时刻晚于当前 = 时钟回拨,拒绝。
+    approved_at = _parse_stamp(str(approval.get("approved_at") or ""))
+    expires_at = _parse_stamp(str(approval.get("expires_at") or ""))
+    if approved_at is None or expires_at is None or expires_at <= approved_at:
+        return "APPROVAL_INVALID"
+    now = time.time()
+    if approved_at > now:
+        return "APPROVAL_CLOCK_SKEW"
+    if now >= expires_at:
+        return "APPROVAL_EXPIRED"
+    return ""
+
+
+def _build_approval(
+    manifest: dict, *, thread_id: str, profile_id: str, operator_label: str,
+    cycle_id: int, ttl_min: int,
+) -> dict:
+    """人工确认且服务端复核通过后写出的操作者授权记录(全部为可序列化审计字段)。
+
+    不含 gate_nonce(它只是当前这一次确认请求的短期校验凭据)、Cookie、Token、
+    Profile 绝对路径;``profile_fingerprint`` 为空表示 Profile 身份未知,
+    这种记录永远不会被复用(见 ``_approval_rejection``)。
+    """
+    chain = tuple(str(p) for p in (manifest.get("platform_chain") or []))
+    now = time.time()
+
+    def _stamp(ts: float) -> str:
+        return _dt.datetime.fromtimestamp(ts, _dt.timezone.utc).isoformat(timespec="seconds")
+
+    return {
+        "schema_version": APPROVAL_SCHEMA_VERSION,
+        "approval_policy_version": APPROVAL_POLICY_VERSION,
+        "approval_id": uuid.uuid4().hex,
+        "thread_id": str(thread_id),
+        "mode": str(manifest.get("mode") or ""),
+        "platform_chain": list(chain),
+        "platform_chain_hash": platform_chain_hash(chain),
+        "gate_scope_version": GATE_SCOPE_VERSION,
+        "required_platforms": [str(p) for p in (manifest.get("required_platforms") or [])],
+        "profile_fingerprint": _profile_fingerprint(profile_id),
+        "operator_label": str(operator_label or "anonymous")[:120],
+        "approved_at": _stamp(now),
+        "expires_at": _stamp(now + max(1, int(ttl_min)) * 60),
+        "source_cycle_id": int(cycle_id),
+        "source_manifest_attempt_id": str(manifest.get("workflow_attempt_id") or "")[:64],
+        "reuse_count": 0,
+    }
+
+
+def _qa_reentry_context(state: WorkflowState, *, reuse_reject_reason: str = "") -> dict:
+    """interrupt 载荷里的「为什么又回到登录关卡」上下文(第20期)。
+
+    全部由服务端 state 派生,只含枚举与数值:当前轮次、QA 重试次数/上限、上一轮
+    QA 的实际/目标时长与原因、本 Thread 登录关卡累计通过次数;前端不自行猜测。
+    """
+    context: dict = {}
+    reason = str(state.get("workflow_reentry_reason") or "")
+    if reason:
+        raw_check = state.get("storyline_qa_duration_check")
+        check = raw_check if isinstance(raw_check, dict) else {}
+        context.update(
+            {
+                "reentry_reason": (
+                    QA_RETRY_REENTRY_REASON if reason == QA_RETRY_REENTRY_REASON else "unknown"
+                ),
+                "workflow_cycle_id": _current_cycle_id(state),
+                "qa_retry_count": _as_count(state.get("storyline_qa_retry_count")),
+                "qa_retry_limit": _as_count(check.get("retry_limit")),
+                "login_gate_pass_count": _as_count(state.get("login_gate_pass_count")),
+                "last_qa_reason": str(check.get("reason") or "")[:60],
+                "last_qa_duration_status": str(check.get("duration_status") or "")[:40],
+                "last_qa_actual_ms": _as_count(check.get("actual_duration_ms")),
+                "last_qa_target_ms": _as_count(check.get("target_duration_ms")),
+                "last_qa_min_acceptable_ms": _as_count(check.get("min_acceptable_duration_ms")),
+                "last_qa_max_acceptable_ms": _as_count(check.get("max_acceptable_duration_ms")),
+                # 关卡裁决时「QA 重试自动复用确认」开关是否开启:创建台据此区分
+                # 「没开开关」与「开了但复用被拒」,不靠前端猜
+                "approval_reuse_enabled": _reuse_enabled(),
+            }
+        )
+    if reuse_reject_reason:
+        context["approval_reuse_rejected_reason"] = str(reuse_reject_reason)[:60]
+    return context
+
+
+def _reuse_approval_on_qa_retry(
+    state: WorkflowState, client: Any, manifest: dict, *,
+    thread_id: str, platform_chain: tuple[str, ...], gate_platforms: tuple[str, ...],
+    mode: str, workflow_attempt_id: str,
+) -> Optional[tuple[str, dict]]:
+    """QA 时长重试重入时尝试复用操作者授权(第20期核心)。
+
+    只在「QA 重试业务重入 + 开关开启」时评估。复用的是**操作者的确认**,不是旧
+    登录态或旧浏览器会话,所以必须依次满足:
+      1. 授权记录范围一致且未过期(``_approval_rejection``);
+      2. 取得/新建关卡会话,其 Profile 指纹与授权时一致,且健康检查通过;
+      3. 在**这个会话**里对全部关卡平台 fresh preflight,全部 LOGGED_IN;
+      4. 本轮通过时刻与终态经清单 CAS 写入成功。
+    任何一步不满足都不放行,由调用方走现有人工确认路径。
+
+    Returns:
+        None — 不适用(非 QA 重试重入 / 开关关闭);
+        ``("passed", {login_gate, login_gate_approval, login_gate_pass_count})`` — 复用成功;
+        ``("stale_manifest", {})`` — 清单 CAS 失败,调用方应取权威清单重走状态机;
+        ``(<拒绝码>, {})`` — 复用被拒。
+    """
+    if not _reuse_enabled() or not _is_qa_retry_reentry(state):
+        return None
+    cycle_id = _current_cycle_id(state)
+    approval = state.get("login_gate_approval")
+    _emit(STATUS_TAG_PREFIX + "_approval_reuse_candidate", detail={"cycle_id": cycle_id})
+
+    def _reject(reason: str, **extra: Any) -> tuple[str, dict]:
+        _emit(
+            STATUS_TAG_PREFIX + "_approval_reuse_rejected",
+            detail={"reason": reason, "cycle_id": cycle_id, **extra},
+        )
+        return reason, {}
+
+    rejection = _approval_rejection(
+        approval, thread_id=thread_id, platform_chain=platform_chain,
+        gate_platforms=gate_platforms, mode=mode,
+    )
+    if rejection:
+        return _reject(rejection)
+    assert isinstance(approval, dict)  # 已通过 _approval_rejection 的类型校验
+
+    session = _create_or_get_gate_session(
+        client, thread_id=thread_id, platform_chain=platform_chain,
+        save_root=str(state.get("storyline_outputs_root") or "outputs"),
+    )
+    if not session.get("ok"):
+        return _reject(
+            "SESSION_UNAVAILABLE", failure_code=str(session.get("error") or "")[:60]
+        )
+    session_id = str(session.get("session_id") or "")
+    identity_token = str(session.get("identity_token") or "")
+    profile_id = str(session.get("profile_id") or "")
+    if not session_id or not identity_token:
+        return _reject("SESSION_UNAVAILABLE")
+    if _profile_fingerprint(profile_id) != str(approval.get("profile_fingerprint") or ""):
+        # 浏览器 Profile 变了 = 授权时的登录环境不再成立;会话留给后续人工路径使用
+        return _reject("PROFILE_MISMATCH")
+
+    healthy, diag = _session_health(
+        client, thread_id=thread_id, gate_id=GATE_ID,
+        session_id=session_id, identity_token=identity_token,
+    )
+    if not healthy:
+        return _reject("SESSION_UNHEALTHY", failure_code=str(diag.get("failure_code") or "")[:60])
+
+    try:
+        evidence = _run_session_preflight(
+            gate_platforms, client=client, thread_id=thread_id,
+            session_id=session_id, identity_token=identity_token,
+        )
+        preflight = dict(evidence.get("preflight") or {})
+    except Exception as exc:  # noqa: BLE001 — 探针异常按结构化失败处理,不静默放行
+        preflight = _normalized_preflight_error(exc, gate_platforms)
+    rows = [r for r in (preflight.get("results") or []) if isinstance(r, dict)]
+    states = {str(r.get("platform") or ""): str(r.get("state") or "") for r in rows}
+    fresh_pass = (
+        bool(gate_platforms)
+        and len(rows) == len(gate_platforms)
+        and [str(r.get("platform") or "") for r in rows] == list(gate_platforms)
+        and all(state == "LOGGED_IN" for state in states.values())
+        and classify_preflight(preflight) == CLASS_ALL_LOGGED_IN
+    )
+    if not fresh_pass:
+        _emit(
+            STATUS_TAG_PREFIX + "_fresh_preflight_failed",
+            detail={"cycle_id": cycle_id, "states": states},
+        )
+        return _reject("FRESH_PREFLIGHT_FAILED")
+    _emit(
+        STATUS_TAG_PREFIX + "_fresh_preflight_passed",
+        detail={"cycle_id": cycle_id, "platforms": list(gate_platforms)},
+    )
+
+    # 新清单尚未写入关卡范围:用本轮 fresh preflight 构造完整关卡视图,pass 记录与
+    # 清单都必须带上 required_platforms(检索节点的 verify_human_gate 据此做范围校验)
+    view = build_gate_manifest(
+        platform_chain=platform_chain, preflight=preflight, mode=mode,
+        nonce=manifest.get("gate_nonce"),
+        checklist_schema_version=int(
+            manifest.get("checklist_schema_version") or CHECKLIST_SCHEMA_VERSION_V1
+        ),
+        gate_platforms=gate_platforms,
+    )
+    manifest = {
+        **manifest,
+        "required_platforms": view["required_platforms"],
+        "platform_urls": view["platform_urls"],
+    }
+    rec = _verified_record(manifest, session_id=session_id, profile_id=profile_id)
+    rec["verification_source"] = VERIFICATION_SOURCE_APPROVAL_REUSE
+    rec["approval_id"] = str(approval.get("approval_id") or "")
+    rec["fresh_preflight_verdict"] = "pass"
+    rec["preflight_states"] = states
+    nonce = str(manifest.get("gate_nonce") or "")
+    if not _persist_manifest_patch(
+        client, thread_id=thread_id, gate_id=GATE_ID,
+        workflow_attempt_id=workflow_attempt_id, nonce=nonce,
+        patch={
+            "checked_at": rec["checked_at"],
+            "preflight": view["preflight"],
+            "required_platforms": view["required_platforms"],
+            "platform_urls": view["platform_urls"],
+            "reason_code": "",
+            "blocker_platforms": [],
+        },
+    ):
+        return _REFETCH_SENTINEL
+    terminal = _safe_call(client, "mark_gate_terminal", {
+        "thread_id": thread_id, "gate_id": GATE_ID,
+        "workflow_attempt_id": workflow_attempt_id,
+        "expected_nonce": nonce,
+        "verdict": VERDICT_PASS, "phase": PHASE_PASSED,
+    })
+    if not terminal.get("ok"):
+        return _REFETCH_SENTINEL
+    # 关卡已通过:按 Profile 独占写锁规则释放登录浏览器会话(检索节点要起自己的会话)
+    _close_gate_session(
+        client, thread_id=thread_id, session_id=session_id,
+        identity_token=identity_token, reason="gate_passed_approval_reuse",
+    )
+    used = dict(approval)
+    used["reuse_count"] = _as_count(approval.get("reuse_count")) + 1
+    used["last_used_at"] = rec["checked_at"]
+    used["last_used_cycle_id"] = cycle_id
+    _emit(
+        STATUS_TAG_PREFIX + "_approval_reuse_passed",
+        detail={
+            "cycle_id": cycle_id,
+            "approval_id": rec["approval_id"],
+            "reuse_count": used["reuse_count"],
+            "platforms": list(gate_platforms),
+        },
+    )
+    return "passed", {
+        "login_gate": rec,
+        "login_gate_approval": used,
+        "login_gate_pass_count": _next_pass_count(state),
+    }
+
+
 
 # ---------------------------------------------------------------------------
 # 节点主函数(manifest 驱动的可重放状态机)
 # ---------------------------------------------------------------------------
 def storyline_login_gate_node(state: WorkflowState) -> dict:
+    """登录人工关卡节点入口(公开名;LangGraph 节点函数)。
+
+    相对 :func:`_storyline_login_gate_node_impl` 只多做两件事(第20期):
+
+    1. 内部状态机要求「取权威清单重走」(授权复用时清单 CAS 失败)时,禁用复用
+       再跑一遍 —— 最多一次,不会无界循环;
+    2. 关卡处理完毕后把 ``workflow_reentry_reason`` 清回 None:QA 重试重入标记
+       只应被消费一次,之后检索异常回关卡等路径不会被误判成 QA 重试。
+    """
+    result = _storyline_login_gate_node_impl(state, allow_reuse=True)
+    if result.get(_REFETCH_MANIFEST):
+        result = _storyline_login_gate_node_impl(state, allow_reuse=False)
+    result.pop(_REFETCH_MANIFEST, None)
+    if state.get("workflow_reentry_reason"):
+        result = {**result, "workflow_reentry_reason": None}
+    return result
+
+
+def _storyline_login_gate_node_impl(state: WorkflowState, *, allow_reuse: bool) -> dict:
     mode = _mode()
     tags: list[str] = []
     thread_id = _thread_key(state)
@@ -1291,7 +1703,7 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
         tags.append(f"{STATUS_TAG_PREFIX}_waiting_human")
         _emit(STATUS_TAG_PREFIX + "_waiting_human",
               detail={"reason_code": synth["reason_code"], "attempt_no": 0})
-        payload = build_login_gate_payload(synth)
+        payload = build_login_gate_payload(synth, context=_qa_reentry_context(state))
         resume_value = interrupt(payload)
         action, verr = validate_action_resume(resume_value, manifest=synth)
         if action == ACTION_CANCEL and verr is None:
@@ -1353,7 +1765,11 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
             rec = _state_record_from_manifest(manifest)
             rec["checked_at"] = str(manifest.get("checked_at") or rec["checked_at"])
             tags.append(f"{STATUS_TAG_PREFIX}_recheck_passed")
-            return {"status_log": append_status_tag(state, *tags), "login_gate": rec}
+            return {
+                "status_log": append_status_tag(state, *tags),
+                "login_gate": rec,
+                "login_gate_pass_count": _next_pass_count(state),
+            }
         manifest = _reopen_passed_manifest(
             client, thread_id=thread_id, workflow_attempt_id=workflow_attempt_id,
             manifest=manifest, reason=why,
@@ -1363,8 +1779,31 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
     profile_id = ""
     identity_token = ""
 
+    # 本清单的首次执行(新建 / 重开后尚无预检结果)。授权复用只在这个时点评估一次:
+    # 之后 manifest 已带预检结果,人工挂起后的 resume 重放走原确认路径,不会被
+    # 「重放时再评估一次复用」绕过操作者本次提交的动作。
+    first_execution = bool(created) or not (manifest.get("preflight") or {}).get("results")
+    reuse_reject_reason = ""
+    if first_execution and allow_reuse:
+        reuse = _reuse_approval_on_qa_retry(
+            state, client, manifest, thread_id=thread_id,
+            platform_chain=platform_chain, gate_platforms=gate_platforms, mode=mode,
+            workflow_attempt_id=workflow_attempt_id,
+        )
+        if reuse is not None:
+            outcome, reuse_result = reuse
+            if outcome == "passed":
+                tags.append(f"{STATUS_TAG_PREFIX}_approval_reused")
+                return {
+                    **reuse_result,
+                    "status_log": append_status_tag(state, *tags),
+                }
+            if outcome == _REFETCH_SENTINEL[0]:
+                return {_REFETCH_MANIFEST: True}
+            reuse_reject_reason = outcome
+
     # 首次执行:建 session + 检测一次登录状态,写入 manifest。重放时跳过(稳定 nonce/preflight)。
-    if created or not (manifest.get("preflight") or {}).get("results"):
+    if first_execution:
         # 真机实测冷启动约 40~60 秒(起浏览器会话 + 逐平台复核):先发进度,让监控页
         # 看得到节点在做什么,而不是只显示"执行中"。
         _emit(STATUS_TAG_PREFIX + "_session_starting")
@@ -1464,6 +1903,7 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
             # auto_on_fail + 全绿:写 pass 终态,不进入人工
             if decision == DECISION_AUTO_PASS:
                 rec = _verified_record(manifest, session_id=session_id, profile_id=profile_id)
+                rec["verification_source"] = VERIFICATION_SOURCE_AUTO_PASS
                 _safe_call(client, "mark_gate_terminal", {
                     "thread_id": thread_id, "gate_id": GATE_ID,
                     "workflow_attempt_id": workflow_attempt_id,
@@ -1476,7 +1916,11 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
                 )
                 tags.append(f"{STATUS_TAG_PREFIX}_auto_passed")
                 _emit(STATUS_TAG_PREFIX + "_recheck_passed")
-                return {"status_log": append_status_tag(state, *tags), "login_gate": rec}
+                return {
+                    "status_log": append_status_tag(state, *tags),
+                    "login_gate": rec,
+                    "login_gate_pass_count": _next_pass_count(state),
+                }
 
             # 配置错误:不诱导扫码
             if decision == DECISION_CONFIGURATION_ERROR:
@@ -1601,7 +2045,10 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
                   "attempt_no": int(manifest.get("attempt_no", 0))})
 
     # interrupt:首次挂起抛 GraphInterrupt;resume 后返回 resume value
-    payload = build_login_gate_payload(manifest)
+    payload = build_login_gate_payload(
+        manifest,
+        context=_qa_reentry_context(state, reuse_reject_reason=reuse_reject_reason),
+    )
     resume_value = interrupt(payload)
 
     # ---- resume 后:按 action 分支处理 ----
@@ -1966,7 +2413,22 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
         )
         tags.append(f"{STATUS_TAG_PREFIX}_recheck_passed")
         _emit(STATUS_TAG_PREFIX + "_recheck_passed")
-        return {"status_log": append_status_tag(state, *tags), "login_gate": rec}
+        rec["verification_source"] = VERIFICATION_SOURCE_OPERATOR_CONFIRM
+        return {
+            "status_log": append_status_tag(state, *tags),
+            "login_gate": rec,
+            # 第20期:人工确认 + 服务端同会话复核全部通过 → 记录操作者授权,供本任务
+            # 后续 QA 时长重试在范围一致且重新验证通过时复用。任何持久化失败都不
+            # 影响本次放行结论,但授权只在全部复核通过时才产生(上面 all_ok 分支)。
+            "login_gate_approval": _build_approval(
+                manifest, thread_id=thread_id, profile_id=profile_id,
+                operator_label=normalize_operator_label(
+                    resume_value.get("operator_label") if isinstance(resume_value, dict) else None
+                ),
+                cycle_id=_current_cycle_id(state), ttl_min=_approval_ttl_min(),
+            ),
+            "login_gate_pass_count": _next_pass_count(state),
+        }
 
     # 复核失败:把**最新**登录状态写回清单(窗口直接显示哪个平台仍未登录),
     # 轮换 nonce + 更新 attempt + 同一节点再次 interrupt(非终态)
@@ -2014,6 +2476,7 @@ def storyline_login_gate_node(state: WorkflowState) -> dict:
 
 __all__ = [
     "CHECKPOINT", "GATE_ID", "SCHEMA_VERSION", "GATE_SCOPE_VERSION",
+    "APPROVAL_SCHEMA_VERSION", "APPROVAL_POLICY_VERSION",
     "PLATFORM_URLS", "CHECKLIST_ITEMS",
     "VALID_ACTIONS", "PHASE_TERMINAL", "VERDICT_PASS", "VERDICT_CANCELLED",
     "VERDICT_CONFIGURATION_ERROR", "platform_chain_hash", "decide_gate_action",

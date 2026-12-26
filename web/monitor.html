@@ -211,11 +211,18 @@
         <div class="hint" id="resumeErr"></div>
       </div>
       <h2>节点状态</h2>
-      <div class="hint" id="projectionNote">当前状态是按 node_id 聚合的「最新事件投影」:同一节点只保留最近一次事件。QA 重试或恢复后,本轮尚未重新执行的节点会继续显示上一轮的「已完成」,不代表本轮已执行;「拓扑号」只是依赖深度排序,不是执行顺序;「节点执行 attempt」不是登录确认轮次。</div>
+      <div class="hint" id="projectionNote">当前状态是按 node_id 聚合的「最新事件投影」:同一节点只保留最近一次事件。QA 重试或恢复后,本轮尚未重新执行的节点会继续显示上一轮的「已完成」,不代表本轮已执行;「拓扑号」只是依赖深度排序,不是执行顺序;「节点执行 attempt」不是登录确认轮次;业务上的重试到第几轮看下方「QA 时长轮次」。</div>
       <div id="nodeEmpty">—(订阅后显示)</div>
       <table id="ndTable" style="display:none">
         <thead><tr><th style="width:56px" title="按依赖深度和节点名称排序,仅用于在节点图中定位;不代表实际执行时序(同深度节点是并行超步)">拓扑号</th><th>node</th><th style="width:90px">状态</th><th style="width:110px" title="LangGraph 节点被启动/重跑的次数(节点执行 attempt);不是登录确认轮次 attempt_no,也不是 QA 重试轮次">节点执行 attempt</th></tr></thead>
         <tbody id="ndBody"></tbody>
+      </table>
+      <h2>QA 时长轮次</h2>
+      <div class="hint">「QA 轮次」= storyline_qa_gate 每裁决一次记一轮(首轮为 1,每次时长重试 +1),数据来自该节点的 qa_route 进度事件;与上表的「节点执行 attempt」、登录关卡的确认轮次都不是同一个口径。时长重试要从「画面分组」重新生成文案和配音,所以同一批节点会再次执行(上表的 attempt 随之增加)。</div>
+      <div id="qaCycleEmpty">—(尚无 QA 裁决事件)</div>
+      <table id="qaCycleTable" style="display:none">
+        <thead><tr><th style="width:56px" title="首轮 = 1,每次时长重试 +1">轮次</th><th style="width:190px" title="QA 关卡的裁决:时长重试 / 通过 / 停止重试后放行 / 提前终止 / 检查失败">裁决</th><th style="width:100px">实际时长</th><th style="width:210px" title="目标时长 / 可接受区间">目标 / 可接受区间</th><th style="width:100px" title="实际时长距可接受区间还差多少(区间内为 0)">距区间</th><th style="width:100px" title="相对上一轮,距区间缩短了多少;0 或 — 表示没有改善">较上一轮</th><th>说明</th></tr></thead>
+        <tbody id="qaCycleBody"></tbody>
       </table>
     </div>
   </div>
@@ -223,7 +230,7 @@
   <script type="module">
     import {
       API_PATHS, applyEvent, computeNodeOrder, createMonitorState, computeCounts,
-      eventFromSse, nodeStatusPresentation,
+      computeCycleCounts, eventFromSse, nodeStatusPresentation, qaCycleRows,
     } from "/static/workflow_monitor.mjs";
     import {
       CONSOLE_API_PATHS, friendlyError, HISTORY_STATE_LABEL,
@@ -248,6 +255,7 @@
     const $ = (id) => document.getElementById(id);
     const chip = $("chip"), counts = $("counts"), meta = $("meta");
     const ndBody = $("ndBody"), ndTable = $("ndTable"), nodeEmpty = $("nodeEmpty");
+    const qaCycleBody = $("qaCycleBody"), qaCycleTable = $("qaCycleTable"), qaCycleEmpty = $("qaCycleEmpty");
     const threadInput = $("threadInput");
     const historySearch = $("historySearch"), btnHistoryRefresh = $("btnHistoryRefresh");
     const btnCleanCache = $("btnCleanCache"), historyBody = $("historyBody");
@@ -328,10 +336,33 @@
       // 第16期 §8 阶段 4:execution_cycle_id 上线前,计数只是「按 node_id 聚合的投影」,
       // 「已完成」含上一轮遗留,不得命名为「本轮完成」。
       const total = Object.keys(monitor.nodes).length;
-      counts.textContent = total
+      // 第20期:QA 轮次单独计数(业务重试到第几轮),不改写上面按 node_id 聚合的口径
+      const cy = computeCycleCounts(monitor);
+      const qaPart = cy.decided
+        ? ` · QA 轮次 ${cy.current_cycle || "-"}(时长重试 ${cy.retries}${cy.stopped ? `,停止 ${cy.stopped}` : ""})`
+        : "";
+      counts.textContent = (total
         ? `投影节点 ${total} · 已完成(含历史轮次) ${c.done} · 执行中 ${c.running} · 等待 ${c.waiting} · 失败 ${c.failed}`
-          + (c.interrupted ? ` · 本轮中断 ${c.interrupted}` : "") : "";
-      counts.title = "按 node_id 聚合的最新事件投影;「已完成」可能包含上一轮 QA/恢复遗留的完成状态,不等于本轮已执行";
+          + (c.interrupted ? ` · 本轮中断 ${c.interrupted}` : "")
+        : "") + qaPart;
+      counts.title = "按 node_id 聚合的最新事件投影;「已完成」可能包含上一轮 QA/恢复遗留的完成状态,不等于本轮已执行;「QA 轮次」= storyline_qa_gate 的裁决轮次(首轮 1,每次时长重试 +1)";
+    }
+    const fmtSeconds = (ms) => (Number.isFinite(ms) ? `${(ms / 1000).toFixed(1)} 秒` : "—");
+    // 第20期:QA 时长轮次表(数据来自 qa_route 进度事件,纯展示,不提供任何操作)
+    function renderQaCycles() {
+      const rows = qaCycleRows(monitor);
+      qaCycleBody.innerHTML = "";
+      if (!rows.length) { qaCycleTable.style.display = "none"; qaCycleEmpty.style.display = ""; return; }
+      qaCycleTable.style.display = ""; qaCycleEmpty.style.display = "none";
+      for (const r of rows) {
+        const range = Number.isFinite(r.min_acceptable_ms) && Number.isFinite(r.max_acceptable_ms)
+          ? `${fmtSeconds(r.target_ms)} / ${fmtSeconds(r.min_acceptable_ms)}~${fmtSeconds(r.max_acceptable_ms)}` : "—";
+        const statusClass = r.tone === "done" ? "done" : (r.tone === "fail" ? "failed" : "waiting");
+        const retryNote = r.signal === "storyline_qa_retry" && Number.isFinite(r.retry_count)
+          ? ` · 第 ${r.retry_count}${Number.isFinite(r.retry_limit) ? `/${r.retry_limit}` : ""} 次` : "";
+        qaCycleBody.insertAdjacentHTML("beforeend",
+          `<tr><td>${r.seq}</td><td><span class="st ${statusClass}">${escapeHtml(r.label)}</span>${escapeHtml(retryNote)}</td><td>${fmtSeconds(r.actual_ms)}</td><td>${range}</td><td>${fmtSeconds(r.distance_ms)}</td><td>${fmtSeconds(r.improvement_ms)}</td><td>${escapeHtml(r.detail || "")}</td></tr>`);
+      }
     }
     function renderNodes() {
       const ids = Object.keys(monitor.nodes);
@@ -353,8 +384,14 @@
         const seq = NODE_ORDER.get(id);
         const detail = n.businessDetail || {};
         const title = [detail.error_code, detail.message].filter(Boolean).join(" · ");
+        // 第20期:鼠标悬停显示每个执行 attempt 的历史(状态 / 耗时),区分「历史 attempt」与当前状态
+        const historyTitle = (n.history || []).length
+          ? "执行历史(每次 attempt 一条):" + n.history.map((h) =>
+              `#${h.attempt} ${h.status}${Number.isFinite(h.durationMs) ? ` ${h.durationMs} ms` : ""}`,
+            ).join(";")
+          : "节点执行 attempt(LangGraph),不是登录确认轮次 attempt_no";
         ndBody.insertAdjacentHTML("beforeend",
-          `<tr><td title="拓扑号:按依赖深度和节点名称排序,不代表执行时序">${seq != null ? seq : "—"}</td><td>${escapeHtml(name)}</td><td><span class="st ${n.status || ""}${present.warning ? " business-warning" : ""}" title="${escapeHtml(title)}">${escapeHtml(label)}</span></td><td title="节点执行 attempt(LangGraph),不是登录确认轮次 attempt_no">${n.attempt || 1}</td></tr>`);
+          `<tr><td title="拓扑号:按依赖深度和节点名称排序,不代表执行时序">${seq != null ? seq : "—"}</td><td>${escapeHtml(name)}</td><td><span class="st ${n.status || ""}${present.warning ? " business-warning" : ""}" title="${escapeHtml(title)}">${escapeHtml(label)}</span></td><td title="${escapeHtml(historyTitle)}">${n.attempt || 1}</td></tr>`);
       }
     }
     function handleEvent(esEvent) {
@@ -378,6 +415,7 @@
       setChip(monitor.run.state, monitor.cursor ? `#${monitor.cursor}` : "");
       renderCounts();
       renderNodes();
+      renderQaCycles();
       const st = monitor.run.state;
       if (st === "waiting_human" && !resumeGuidanceShown) {
         resumeGuidanceShown = true;
@@ -398,7 +436,7 @@
       monitor = createMonitorState();
       resumeGuidanceShown = false;
       resumeBox.classList.remove("active");
-      renderNodes(); renderCounts();
+      renderNodes(); renderCounts(); renderQaCycles();
       setChip("running", "连接中…");
       renderMeta(`thread=${tid}`);
       source = new EventSource(API_PATHS.runEvents(tid));
@@ -691,7 +729,23 @@
       const phase = String(gate.phase || "");
       const allow = Array.isArray(gate.available_actions) ? gate.available_actions : [];
       const allowText = allow.length ? allow.map((a) => LOGIN_ACTION_TEXT[a] || a).join(" / ") : "无";
+      // 第20期:QA 时长重试重入时先说明「为什么又回来」(文案数据来自服务端 qa_reentry;
+      // 首次经过 / 旧检查点没有该字段 → 不显示,不自行推断)
+      const q = gate.qa_reentry;
+      const qaText = q && typeof q === "object"
+        ? "为什么又回到登录关卡:QA 时长重试(第 " + (q.workflow_cycle_id || "-") + " 轮)" +
+          (q.last_qa && q.last_qa.actual_ms
+            ? ",上一轮成片 " + (q.last_qa.actual_ms / 1000).toFixed(1) + " 秒 / 目标 "
+              + (q.last_qa.target_ms / 1000).toFixed(1) + " 秒"
+            : "") +
+          (q.approval_reuse_enabled
+            ? (q.approval_reuse_rejected_reason
+              ? ";已尝试自动复用之前的确认但未通过,需要再次人工确认"
+              : ";需要再次人工确认")
+            : ";未开启自动复用确认,每轮时长重试都会再次停下") + "。"
+        : "";
       resumeText.textContent =
+        qaText +
         "该任务停在「登录态人工确认」:监控页不能恢复登录关卡(不提供通用放行,禁止提交 value=true)。" +
         "请前往创建台,只使用服务端授权的动作处理。" +
         (phase === "session_unavailable"
